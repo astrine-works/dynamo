@@ -26,6 +26,7 @@ import { createHash } from 'node:crypto';
 import { join, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCodec } from '../src/shared/url.js';
+import { acceptWebSocket, serveMux } from './mux.js';
 
 export const distPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
 
@@ -298,6 +299,61 @@ export function dynamo(opts = {}) {
 		});
 	}
 
+	// --- the multiplexed relay (one WebSocket, many requests) --------------
+	function muxStart(req, meta, body, out) {
+		let url;
+		try {
+			url = new URL(meta.u);
+		} catch {
+			return out.error('bad url');
+		}
+		if (url.protocol !== 'http:' && url.protocol !== 'https:') return out.error('bad scheme');
+		if (opts.filter && opts.filter(url, req) === false) return out.error('refused');
+		const host = url.hostname.replace(/^\[|\]$/g, '');
+		if (!allowPrivate && isIP(host) && isPrivate(host)) return out.error('refusing private address');
+		const headers = {};
+		for (const [k0, v] of meta.h || []) {
+			const k = String(k0).toLowerCase();
+			if (HOP.has(k) || k.startsWith('x-dy')) continue;
+			if (k === 'cookie' && headers.cookie) headers.cookie += `; ${v}`;
+			else headers[k] = String(v);
+		}
+		if (!headers['user-agent'] && req.headers['user-agent']) headers['user-agent'] = req.headers['user-agent'];
+		if (!headers['accept-language'] && req.headers['accept-language']) headers['accept-language'] = req.headers['accept-language'];
+		headers['accept-encoding'] = meta.ae || 'gzip, deflate';
+		if (body) headers['content-length'] = String(body.length);
+		headers.host = url.host;
+		const secure = url.protocol === 'https:';
+		const up = (secure ? httpsRequest : httpRequest)({
+			method: meta.m || 'GET',
+			host,
+			port: url.port || (secure ? 443 : 80),
+			path: url.pathname + url.search,
+			headers,
+			agent: secure ? https : http,
+			servername: isIP(url.hostname) ? undefined : url.hostname,
+			lookup,
+			timeout,
+		});
+		out.onabort = () => up.destroy();
+		up.on('timeout', () => up.destroy(new Error('upstream timeout')));
+		up.on('error', (e) => out.error(e.code === 'EDYPRIVATE' ? 'refusing private address' : `upstream: ${e.code || e.message}`));
+		up.on('response', (r) => {
+			const raw = [];
+			for (let k = 0; k < r.rawHeaders.length; k += 2) raw.push([r.rawHeaders[k], r.rawHeaders[k + 1]]);
+			out.head({ s: r.statusCode, t: r.statusMessage || '', h: raw });
+			r.on('data', (chunk) => {
+				if (out.data(chunk) === false) {
+					r.pause();
+					out.drain(() => r.resume());
+				}
+			});
+			r.on('end', () => out.end());
+			r.on('error', (e) => out.error(String(e.message)));
+		});
+		up.end(body ?? undefined);
+	}
+
 	// --- websockets: a socket splice after the upstream handshake ----------
 	function wsUpgrade(req, socket, head, params) {
 		let url;
@@ -399,6 +455,11 @@ export function dynamo(opts = {}) {
 	/** handle an upgrade under base; returns false when it is not ours */
 	function upgrade(req, socket, head) {
 		const u = req.url;
+		if (u === `${base}m` || u.startsWith(`${base}m?`)) {
+			const ws = acceptWebSocket(req, socket);
+			if (ws) serveMux(ws, (meta, body, out) => muxStart(req, meta, body, out));
+			return true;
+		}
 		if (!u.startsWith(`${base}w?`)) return false;
 		wsUpgrade(req, socket, head, new URLSearchParams(u.slice(base.length + 2)));
 		return true;

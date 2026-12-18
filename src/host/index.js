@@ -10,7 +10,7 @@ const SEARCH = 'https://duckduckgo.com/?q=%s';
 
 export class Dynamo {
 	/**
-	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string }} [opts]
+	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'auto' | 'http' | 'mux' }} [opts]
 	 */
 	constructor(opts = {}) {
 		this.base = opts.base ?? '/dynamo/';
@@ -20,6 +20,7 @@ export class Dynamo {
 		const params = new URLSearchParams();
 		if (opts.codec && opts.codec !== 'plain') params.set('codec', opts.codec);
 		if (opts.debug) params.set('debug', '1');
+		if (opts.transport && opts.transport !== 'auto') params.set('transport', opts.transport);
 		const q = params.size ? `?${params}` : '';
 		this.ready = Dynamo.register(`${this.base}sw.js${q}`, this.prefix);
 	}

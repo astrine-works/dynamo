@@ -25,7 +25,11 @@ const prefix = `${base}~/`;
 const opts = Object.fromEntries(swUrl.searchParams);
 const codec = createCodec({ prefix, origin, codec: opts.codec || 'plain' });
 const clientUrl = `${origin}${base}client.js?v=${typeof __CLIENT_VERSION__ === 'string' ? __CLIENT_VERSION__ : Date.now()}`;
-const transport = createTransport({ relay: `${origin}${base}r` });
+const transport = createTransport({
+	relay: `${origin}${base}r`,
+	mux: `${origin.replace(/^http/, 'ws')}${base}m`,
+	mode: opts.transport || 'auto',
+});
 
 const config = (extra) => ({ p: prefix, b: base, s: clientUrl, x: opts.codec || 'plain', ...extra });
 const injectFor = (url, extra) =>

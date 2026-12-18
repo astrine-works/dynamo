@@ -1,0 +1,152 @@
+# dynamo
+
+A service-worker web proxy engine that is small, fast, and faithful to the web platform.
+
+- **169 / 169** web-platform fidelity checks and **0 / 80** escape vectors on
+  [powerMouse's benchmark battery](https://github.com/Fracital/powerMouse/tree/master/bench)
+  (the best published proxy, STomp, is at 159 / 169; Scramjet 120; Ultraviolet 90)
+- **~37 KB** brotli shipped to the browser, all of it (Scramjet: 861 KB, STomp: 2.7 MB)
+- **~375 MB/s** JavaScript rewriting on the bench's 15 MB script corpus
+  (Scramjet 3.0: 65 MB/s, Ultraviolet: 12 MB/s), with every output still parsing
+- no WebAssembly, no TLS in JavaScript, no AST, no dependencies at run time
+
+```js
+// server
+import { dynamo } from 'dynamo-proxy';
+const dy = dynamo();
+http.createServer((req, res) => dy.handle(req, res) || app(req, res))
+	.on('upgrade', (req, socket, head) => dy.upgrade(req, socket, head) || socket.destroy());
+```
+
+```html
+<!-- page -->
+<script src="/dynamo/host.js"></script>
+<iframe id="view"></iframe>
+<script>
+	const dy = new Dynamo();
+	dy.frame(document.getElementById('view')).go('https://example.com');
+</script>
+```
+
+That's the whole integration. `demo/` has a small browser UI: `node build.js && node demo/server.js`.
+
+## Why it's different
+
+Every other proxy rewrites every URL it can find in HTML, CSS and JavaScript, and then hooks every
+getter in the DOM to hide what it did. dynamo starts from a different observation: **a service worker
+already sees every request a controlled page makes**, cross-origin ones included. So:
+
+- **URLs stay as the page wrote them.** Proxied pages live at
+  `/dynamo/~/https:example.com/real/path?real=query#frag`: only the origin is encoded (optionally
+  xor-obfuscated with `codec: 'xor'`), so relative URLs, `..`, GET forms and fragments resolve
+  correctly in the browser itself. Subresource URLs, CSS, `srcset`, import specifiers and import maps
+  are never rewritten; getters return real values because they were never changed.
+- **The JavaScript rewriter only touches what can't be done any other way**: `location`, `top`, direct
+  `eval`, `import.meta`, `postMessage` (so the browser attributes messages to the right realm), and
+  computed access on `window`/`document`. It doesn't parse: V8's own regex engine jumps between quotes,
+  slashes and those names, and the few context questions (is this `/` a regex? is this `location` an
+  object key?) look backwards over recorded string/comment spans. Scripts that need nothing come back as
+  the same string. Every edit is reversible, so `script.textContent` reads back the original.
+- **HTML is rewritten as a stream, byte-for-byte.** Only navigation targets (`a`/`form`/`iframe`/…),
+  inline scripts, `on*` handlers and `srcdoc` change. Legacy encodings are preserved by working on bytes.
+- **The network is the browser's.** The relay is an HTTP endpoint the service worker calls with normal
+  `fetch()`: upstream `Cache-Control`/`ETag`/`Content-Encoding` come back as real headers, so the
+  browser's own HTTP cache, revalidation and native decompression do the work. Over HTTP/2 or HTTP/3
+  everything multiplexes on one connection. WebSockets are spliced as raw sockets after the upstream
+  handshake (no frame parsing anywhere).
+
+What the runtime does emulate, it emulates properly: location and document URLs, `origin`,
+`top`/`parent`/`frameElement`/`opener` with a cross-origin membrane, `postMessage` origins and sources,
+per-origin storage partitions (keyed by top-level site like Chrome), a cookie jar with SameSite/Secure/
+`__Host-` rules, CORS (preflights included), `Origin`/`Referer`/`Sec-Fetch-*`/client hints, redirects
+with real `response.url`/`redirected`/`type`, workers (blob and module included), blob URL origins,
+history and the Navigation API, `Function.prototype.toString` of everything it hooks, and stack traces.
+
+## Benchmarks
+
+Measured with [powerMouse's harness](https://github.com/Fracital/powerMouse/tree/master/bench) on an
+AMD Ryzen 7 5800X3D, Chrome 160, through its fidelity battery and offline rewriter scenario. dynamo's
+adapter is in `bench/contender/`.
+
+| | dynamo | STomp* | Scramjet | Ultraviolet | powerMouseV1 |
+|---|---|---|---|---|---|
+| fidelity checks equal to native (of 169) | **169** | 159 | 120 | 90 | 36 |
+| escape vectors leaked (of 80) | **0** | 0 | 2 | 10 | 37 |
+| rewriter alone, MB/s (same machine) | **~375–445** | 62* | 65 | 12 | 258† |
+| shipped to the browser, brotli | **37 KB** | 2,712 KB | 861 KB | 702 KB | 1 KB‡ |
+
+\* STomp's numbers are from powerMouse's published RESULTS.md (a different machine); the others ran here.
+† powerMouseV1's "rewriter" is a single string replace that parses nothing.
+‡ powerMouseV1 rewrites on its server.
+
+`node bench/rewrite-speed.mjs <corpus-dir> <powerMouse>/bench/lib/scripts.mjs` reproduces the rewriter
+numbers; `bench/contender/` plugs dynamo into the full harness.
+
+Real sites checked by hand while building: YouTube (watch pages play, MSE/SABR streaming), GitHub
+(Turbo navigation), Reddit (including its JS challenge), Wikipedia, Discord's login, Twitch (UI, chat
+over WebSocket, GraphQL), Google's homepage.
+
+## Integration
+
+### Server
+
+`dynamo(options)` returns `{ handle(req, res), upgrade(req, socket, head), middleware }`. Everything is
+under one directory (`/dynamo/` by default): the built files, the relay (`/dynamo/r`), the WebSocket
+splice (`/dynamo/w`) and the proxied URLs (`/dynamo/~/…`, which the service worker answers; the server
+answers them too for the few contexts no service worker controls, and registers the worker if a proxied
+link is opened cold).
+
+| option | default | |
+|---|---|---|
+| `base` | `'/dynamo/'` | the URL directory |
+| `allowPrivate` | `false` | let pages reach loopback/private addresses (needed for local testing) |
+| `filter(url, req)` | | return `false` to refuse a destination (auth, allow-lists, rate limits) |
+| `timeout` | `30000` | upstream timeout, ms |
+| `dist` | `dist/` | where the built files are |
+
+With express: `app.use(dy.middleware)` and `server.on('upgrade', dy.upgrade)`.
+
+The relay is an open HTTP proxy for whoever can reach it. Put `filter` (or your own auth in front of
+`handle`) to use on anything public.
+
+### Page
+
+`new Dynamo({ base, codec, search, debug })`:
+
+- `dy.ready`: resolves once the service worker controls proxied pages
+- `dy.encode(url)` / `dy.decode(url)`: real ⇄ proxied
+- `dy.resolve(input)`: what an address bar's text means (URL or search)
+- `dy.frame(iframe)`: `{ go(input), url, back(), forward(), reload(), onnavigate(fn) }` (`onnavigate`
+  also fires on same-document navigations)
+
+`codec: 'xor'` hides the origin in proxied URLs. `debug: true` makes the service worker report every
+request it refuses on the `dynamo-debug` BroadcastChannel and keep a log at `/dynamo/~/!/log`.
+
+### Custom transports
+
+The service worker's transport is one function. Set `self.dynamoTransport = { request(url, init) }`
+before the worker's first fetch to route requests elsewhere; it returns
+`{ status, statusText, headers: [name, value][], body, arrayBuffer() }`.
+
+## Building
+
+```sh
+npm install
+node build.js        # dist/client.js, dist/sw.js, dist/host.js, dist/host.mjs
+npm test
+```
+
+## Limits
+
+- The relay fetches from the server, so services that score the client's TLS fingerprint
+  (Cloudflare bot management on some endpoints, Google search's abuse checks, Twitch's Kasada playback
+  tokens) can refuse it. Wisp-based proxies hit the same walls for the same reason. dynamo doesn't try
+  to disguise its fingerprint.
+- WebRTC is fenced off (no ICE candidates leave the proxy) rather than proxied.
+- `el.style.prop = 'url(blob:…)'` through a named CSS property isn't mapped (Chrome answers those
+  through an interceptor); `setProperty`, `cssText`, stylesheets and markup are.
+- Service workers registered by proxied pages are emulated as registrations that never activate.
+
+## License
+
+MIT
