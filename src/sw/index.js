@@ -121,7 +121,11 @@ sw.addEventListener('message', (e) => {
 	}
 	if (d.dy === 'hello' && e.source?.id) {
 		clientMeta.set(e.source.id, { url: d.url, origin: d.origin, top: !!d.top });
-		if (d.top) topUrls.set(d.url, true);
+		if (clientMeta.size > 512) clientMeta.delete(clientMeta.keys().next().value);
+		if (d.top) {
+			topUrls.set(d.url, true);
+			if (topUrls.size > 256) topUrls.delete(topUrls.keys().next().value);
+		}
 	}
 });
 
@@ -530,6 +534,7 @@ async function preflight(target, originValue, method, headers, withCredentials, 
 	for (const h of list) if (!allowH.includes(h) && !(allowH.includes('*') && !withCredentials)) return false;
 	const age = Math.min(Number(header(raw, 'access-control-max-age') ?? 5) || 5, 7200);
 	preflights.set(key, Date.now() + age * 1000);
+	if (preflights.size > 1024) preflights.delete(preflights.keys().next().value);
 	return true;
 }
 

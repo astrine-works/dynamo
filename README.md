@@ -52,8 +52,11 @@ already sees every request a controlled page makes**, cross-origin ones included
 - **The network is the browser's.** The relay is an HTTP endpoint the service worker calls with normal
   `fetch()`: upstream `Cache-Control`/`ETag`/`Content-Encoding` come back as real headers, so the
   browser's own HTTP cache, revalidation and native decompression do the work. Over HTTP/2 or HTTP/3
-  everything multiplexes on one connection. WebSockets are spliced as raw sockets after the upstream
-  handshake (no frame parsing anywhere).
+  everything multiplexes on one connection; when the relay is reached over HTTP/1.1 (six connections
+  per host), the service worker notices and moves overflow onto one multiplexed WebSocket
+  (`server/mux.js`, decompressed natively with `DecompressionStream`). Upstream, the relay speaks
+  HTTP/2 to servers that offer it, one connection per origin. Page WebSockets are spliced as raw
+  sockets after the upstream handshake (no frame parsing anywhere).
 
 What the runtime does emulate, it emulates properly: location and document URLs, `origin`,
 `top`/`parent`/`frameElement`/`opener` with a cross-origin membrane, `postMessage` origins and sources,
@@ -102,6 +105,7 @@ link is opened cold).
 | `allowPrivate` | `false` | let pages reach loopback/private addresses (needed for local testing) |
 | `filter(url, req)` | | return `false` to refuse a destination (auth, allow-lists, rate limits) |
 | `timeout` | `30000` | upstream timeout, ms |
+| `http2` | `true` | speak HTTP/2 to upstream servers that offer it |
 | `dist` | `dist/` | where the built files are |
 
 With express: `app.use(dy.middleware)` and `server.on('upgrade', dy.upgrade)`.
@@ -111,7 +115,7 @@ The relay is an open HTTP proxy for whoever can reach it. Put `filter` (or your 
 
 ### Page
 
-`new Dynamo({ base, codec, search, debug })`:
+`new Dynamo({ base, codec, search, debug, transport })`:
 
 - `dy.ready`: resolves once the service worker controls proxied pages
 - `dy.encode(url)` / `dy.decode(url)`: real ⇄ proxied
@@ -119,7 +123,7 @@ The relay is an open HTTP proxy for whoever can reach it. Put `filter` (or your 
 - `dy.frame(iframe)`: `{ go(input), url, back(), forward(), reload(), onnavigate(fn) }` (`onnavigate`
   also fires on same-document navigations)
 
-`codec: 'xor'` hides the origin in proxied URLs. `debug: true` makes the service worker report every
+`codec: 'xor'` hides the origin in proxied URLs. `transport` is `'auto'` (default), `'http'` or `'mux'`. `debug: true` makes the service worker report every
 request it refuses on the `dynamo-debug` BroadcastChannel and keep a log at `/dynamo/~/!/log`.
 
 ### Custom transports
@@ -138,10 +142,10 @@ npm test
 
 ## Limits
 
-- The relay fetches from the server, so services that score the client's TLS fingerprint
-  (Cloudflare bot management on some endpoints, Google search's abuse checks, Twitch's Kasada playback
-  tokens) can refuse it. Wisp-based proxies hit the same walls for the same reason. dynamo doesn't try
-  to disguise its fingerprint.
+- The relay fetches from the server, so CDNs that score the client itself (its TLS and HTTP/2
+  fingerprints: Cloudflare bot management on some endpoints, some Akamai/Fastly news sites, Twitch's
+  Kasada playback tokens) can refuse it. Wisp-based proxies run into the same walls for the same
+  reason. dynamo does not disguise its fingerprint.
 - WebRTC is fenced off (no ICE candidates leave the proxy) rather than proxied.
 - `el.style.prop = 'url(blob:…)'` through a named CSS property isn't mapped (Chrome answers those
   through an interceptor); `setProperty`, `cssText`, stylesheets and markup are.
