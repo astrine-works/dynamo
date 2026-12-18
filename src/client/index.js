@@ -411,9 +411,13 @@ export function install(win, cfg, parentEnv) {
 
 	// a same-origin window the page reached before it ran any code of its
 	// own (an about:blank frame, a window.open('') popup)
+	// windows adoption was tried on: once is enough (a sandboxed frame
+	// without allow-scripts refuses the eval every time)
+	const tried = parentEnv?.tried ?? new WeakSet();
+	env.tried = tried;
 	env.adopt = (w) => {
 		try {
-			if (w[KEY] || w === win) return;
+			if (w === win || tried.has(w) || w[KEY]) return;
 			const href = w.location.href;
 			if (codec.isProxied(href)) {
 				// an HTML document boots its own runtime; an image, a PDF or a
@@ -421,12 +425,21 @@ export function install(win, cfg, parentEnv) {
 				const d = w.document;
 				if (/html|xml/i.test(d.contentType) && d.readyState === 'loading') return;
 			}
-			const src = env.runtimeSource();
+			tried.add(w);
 			const next = { ...env.cfg, u: codec.decode(href) ?? href, c: undefined };
+			let scripts = true;
+			try {
+				const fe = Object.getOwnPropertyDescriptor(w, 'frameElement')?.get?.call(w);
+				const sb = fe && fe.getAttribute ? win.Element.prototype.getAttribute.call(fe, 'sandbox') : null;
+				if (sb !== null && sb !== undefined && !/(?:^|\s)allow-scripts(?:\s|$)/i.test(sb)) scripts = false;
+			} catch {}
+			const src = scripts ? env.runtimeSource() : '';
 			if (src) {
 				Object.defineProperty(w, '$dy$adopt', { value: { cfg: next, parent: env }, configurable: true });
 				// the child's own eval, before anything can have replaced it
-				w.eval(src);
+				try {
+					w.eval(src);
+				} catch {}
 			}
 			if (!w[KEY]) install(w, next, env);
 		} catch {}
