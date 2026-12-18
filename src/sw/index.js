@@ -24,18 +24,25 @@ const base = swUrl.pathname.replace(/[^/]*$/, '');
 const prefix = `${base}~/`;
 const opts = Object.fromEntries(swUrl.searchParams);
 const codec = createCodec({ prefix, origin, codec: opts.codec || 'plain' });
-const clientUrl = `${origin}${base}client.js`;
+const clientUrl = `${origin}${base}client.js?v=${typeof __CLIENT_VERSION__ === 'string' ? __CLIENT_VERSION__ : Date.now()}`;
 const transport = createTransport({ relay: `${origin}${base}r` });
 
-const config = (extra) => ({ p: prefix, b: base, x: opts.codec || 'plain', ...extra });
+const config = (extra) => ({ p: prefix, b: base, s: clientUrl, x: opts.codec || 'plain', ...extra });
 const injectFor = (url, extra) =>
 	`<script src="${clientUrl}" data-dy="${escapeAttr(JSON.stringify(config({ u: url, ...extra })))}"></script>`;
 const rw = createRewriter(codec, { inject: injectFor });
 // ?debug=1 on the worker's URL: every refused request says why on the
 // "dynamo-debug" BroadcastChannel
 const debug = opts.debug ? new BroadcastChannel('dynamo-debug') : null;
+const log = [];
+const note = (entry) => {
+	if (!debug) return;
+	log.push(entry);
+	if (log.length > 300) log.shift();
+};
 const fail = (why, url) => {
 	debug?.postMessage({ why, url: String(url) });
+	note({ fail: why, url: String(url) });
 	return Response.error();
 };
 
@@ -225,6 +232,15 @@ const ACCEPT = {
 	script: '*/*',
 };
 
+const clientHints = (() => {
+	const d = sw.navigator.userAgentData;
+	if (!d?.brands) return null;
+	return [
+		['sec-ch-ua', d.brands.map((b) => `"${b.brand}";v="${b.version}"`).join(', ')],
+		['sec-ch-ua-mobile', d.mobile ? '?1' : '?0'],
+		['sec-ch-ua-platform', `"${d.platform}"`],
+	];
+})();
 const isSecure = (u) => u.protocol === 'https:' || u.hostname === 'localhost' || u.hostname === '127.0.0.1';
 
 function referrerFor(policy, refUrl, target) {
@@ -338,6 +354,9 @@ async function proxy(e, real, cl) {
 		if (nav && fetchSite === 'none') loose.push(['sec-fetch-user', '?1']);
 	}
 	if (nav) loose.push(['upgrade-insecure-requests', '1']);
+	// the low-entropy client hints this browser sends on every secure request;
+	// a service worker never sees them on navigations
+	if (isSecure(target) && clientHints && !req.headers.has('sec-ch-ua')) for (const h of clientHints) keyed.push(h);
 
 	const body = method === 'GET' || method === 'HEAD' ? undefined : await req.arrayBuffer();
 
@@ -394,6 +413,7 @@ async function proxy(e, real, cl) {
 		}
 	}
 
+	note({ url: real, mode: req.mode, dest, cors, status, initiator, cred: credentials, acao: header(raw, 'access-control-allow-origin') });
 	if (isCorsFail) return fail(`cors refused (origin ${initiator}, acao ${header(raw, 'access-control-allow-origin')}, credentials ${credentials})`, real);
 
 	const statusText = res.statusText;
@@ -631,6 +651,8 @@ async function internal(e) {
 				const ss = o && o !== 'null' && site(new URL(o).hostname) === site(t.hostname);
 				return text(jar.header(t, { sameSite: ss ? 'strict' : 'none' }));
 			}
+			case 'log':
+				return new Response(JSON.stringify(log), { headers: { 'content-type': 'application/json' } });
 			case 'data': {
 				// a data: document in a frame: served under the proxy, opaque origin
 				const r = await fetch(target);

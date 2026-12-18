@@ -17,7 +17,6 @@ import { installMisc } from './misc.js';
 
 function boot() {
 	const g = self;
-	if (g[KEY]) return;
 	const isWindow = typeof g.window !== 'undefined' && g.window === g;
 	let cfg;
 	if (isWindow) {
@@ -28,7 +27,15 @@ function boot() {
 			return;
 		}
 		s.remove();
+		if (g[KEY]) {
+			// an iframe's initial about:blank Window is kept when the frame
+			// navigates to a same-origin document (every proxied URL is): the
+			// hooks are still in place, only the document is new
+			g[KEY].reboot(cfg);
+			return;
+		}
 	} else {
+		if (g[KEY]) return;
 		cfg = g.$dy$cfg;
 		try {
 			delete g.$dy$cfg;
@@ -66,35 +73,51 @@ export function install(win, cfg, parentEnv) {
 	};
 	// the service worker, before the page's navigator.serviceWorker is replaced
 	try {
-		env.swc = parentEnv ? parentEnv.swc : isWindow ? win.navigator.serviceWorker?.controller : null;
+		// (each realm's own: a message's source client is the realm the
+		// ServiceWorker object belongs to)
+		env.swc = isWindow ? win.navigator.serviceWorker?.controller : null;
 	} catch {}
 	win[KEY] = env;
 	Object.defineProperty(win, KEY, { enumerable: false });
 
 	// --- where this realm is -------------------------------------------------
-	let opaque = cfg.o === 'null';
-	if (isWindow && !opaque) {
-		try {
-			const fe = Object.getOwnPropertyDescriptor(win, 'frameElement')?.get?.call(win);
-			const sb = fe && win.Element.prototype.getAttribute.call(fe, 'sandbox');
-			if (sb && sb.includes(SANDBOX_MARK)) opaque = true;
-		} catch {}
-	}
-	const fallback = cfg.u;
+	let opaque = false;
+	let fallback = cfg.u;
+	const nFrameEl = isWindow ? Object.getOwnPropertyDescriptor(win, 'frameElement')?.get : null;
+	const nGetAttr = isWindow ? win.Element.prototype.getAttribute : null;
+	const where = (c) => {
+		opaque = c.o === 'null';
+		fallback = c.u;
+		if (isWindow && !opaque) {
+			try {
+				const fe = nFrameEl?.call(win);
+				const sb = fe && nGetAttr.call(fe, 'sandbox');
+				if (sb && sb.includes(SANDBOX_MARK)) opaque = true;
+			} catch {}
+		}
+	};
+	where(cfg);
+	env.reboot = (next) => {
+		env.cfg = next;
+		where(next);
+		inheritedOrigin = null;
+		env.onreboot?.();
+		hello();
+	};
 	env.href = () => {
 		const r = codec.decode(nativeLocation.href);
 		if (r !== null) return r;
-		if (!isWindow && cfg.u) return cfg.u;
+		if (!isWindow && env.cfg.u) return env.cfg.u;
 		return nativeLocation.href.startsWith('about:') ? nativeLocation.href : fallback;
 	};
-	const inheritedOrigin = parentEnv ? parentEnv.origin() : null;
+	let inheritedOrigin = parentEnv ? parentEnv.origin() : null;
 	env.origin = () => {
 		if (opaque) return 'null';
 		const href = env.href();
 		if (href.startsWith('about:') || href.startsWith('blob:') || href.startsWith('data:')) {
 			if (href.startsWith('data:')) return 'null';
 			if (inheritedOrigin) return inheritedOrigin;
-			if (cfg.base) return new URL(cfg.base).origin;
+			if (env.cfg.base) return new URL(env.cfg.base).origin;
 			try {
 				return new URL(href.slice(5)).origin;
 			} catch {
@@ -130,7 +153,7 @@ export function install(win, cfg, parentEnv) {
 			const b = Object.getOwnPropertyDescriptor(win.Node.prototype, 'baseURI').get.call(win.document);
 			const r = codec.decode(b);
 			if (r !== null) return r;
-			if (b.startsWith('about:') || b.startsWith('blob:')) return parentEnv ? parentEnv.baseHref() : (cfg.base ?? env.href());
+			if (b.startsWith('about:') || b.startsWith('blob:')) return parentEnv && inheritedOrigin ? parentEnv.baseHref() : (env.cfg.base ?? env.href());
 			return b;
 		} catch {
 			return env.href();
@@ -292,7 +315,7 @@ export function install(win, cfg, parentEnv) {
 					case '$dy$loc$':
 						return env.view(te.location, env);
 					case 'postMessage':
-						return fn('postMessage', (...a) => te.postMessageFrom(env, ...a));
+						return fn('postMessage', h.disguise((...a) => env.postTo(w, ...a), null, 'postMessage'));
 					case 'close':
 						return fn('close', () => w.close());
 					case 'focus':
@@ -305,6 +328,12 @@ export function install(win, cfg, parentEnv) {
 						return undefined;
 				}
 				if (typeof p === 'string' && /^\d+$/.test(p)) return env.view(w[p], env);
+				if (typeof p === 'symbol') {
+					// x[$dy$pm]: postMessage, from whichever realm the code runs in
+					const owner = env.symFor?.(p);
+					if (owner) return owner.postFrom(w);
+					return undefined;
+				}
 				throw securityError(p);
 			},
 			set(_, p, v) {
@@ -381,11 +410,12 @@ export function install(win, cfg, parentEnv) {
 	installStorage(env);
 	installMisc(env);
 
-	if (isWindow && !parentEnv) {
+	function hello() {
 		try {
 			env.swc?.postMessage({ dy: 'hello', url: env.href(), origin: env.origin(), top: env.isTop() });
 		} catch {}
 	}
+	if (isWindow && !parentEnv) hello();
 	return env;
 }
 

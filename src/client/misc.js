@@ -120,30 +120,49 @@ export function installMisc(env) {
 				null,
 				'get postMessage',
 			);
+		const setter = h.disguise(
+			function (v) {
+				// x.postMessage = f (rewritten to x[$dy$pm] = f): an own property, as before
+				Object.defineProperty(this, 'postMessage', { value: v, writable: true, enumerable: true, configurable: true });
+			},
+			null,
+			'set postMessage',
+		);
 		const define = (realmEnv, owner) => {
 			try {
-				Object.defineProperty(realmEnv.win.Object.prototype, owner.pmSym, { get: getterFor(owner), configurable: true, enumerable: false });
+				Object.defineProperty(realmEnv.win.Object.prototype, owner.pmSym, { get: getterFor(owner), set: setter, configurable: true, enumerable: false });
 			} catch {}
 		};
-		for (const ref of reg) {
-			const other = ref.deref();
-			if (!other) continue;
-			define(other, env);
-			define(env, other);
-		}
-		define(env, env);
 		const me = new WeakRef(env);
-		reg.push(me);
+		const join = () => {
+			for (let i = reg.length - 1; i >= 0; i--) if (!reg[i].deref()) reg.splice(i, 1);
+			for (const ref of reg) {
+				const other = ref.deref();
+				if (!other || other === env) continue;
+				define(other, env);
+				define(env, other);
+			}
+			define(env, env);
+			if (!reg.includes(me)) reg.push(me);
+		};
+		join();
 		win.addEventListener('pagehide', (e) => {
 			if (e.persisted) return;
 			for (const ref of reg) {
 				const other = ref.deref();
 				try {
-					if (other) delete other.win.Object.prototype[sym];
+					if (other && other !== env) delete other.win.Object.prototype[sym];
 				} catch {}
 			}
-			reg.splice(reg.indexOf(me), 1);
+			const i = reg.indexOf(me);
+			if (i !== -1) reg.splice(i, 1);
 		});
+		// a reused Window (about:blank -> a document) joins again
+		const prev = env.onreboot;
+		env.onreboot = () => {
+			prev?.();
+			join();
+		};
 		env.symFor = (s) => {
 			for (const ref of reg) {
 				const o = ref.deref();
@@ -156,6 +175,9 @@ export function installMisc(env) {
 		Object.defineProperty(win.Object.prototype, sym, {
 			get() {
 				return this.postMessage;
+			},
+			set(v) {
+				Object.defineProperty(this, 'postMessage', { value: v, writable: true, enumerable: true, configurable: true });
 			},
 			configurable: true,
 		});

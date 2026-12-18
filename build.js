@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import { mkdirSync, statSync } from 'node:fs';
 import { brotliCompressSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 
 const dev = process.argv.includes('--dev');
 mkdirSync('dist', { recursive: true });
@@ -14,9 +15,12 @@ const common = {
 	legalComments: 'none',
 	logLevel: 'warning',
 };
+// the client first: its hash goes into the worker, which asks for
+// client.js?v=<hash> (so the file can be cached forever)
+await build({ ...common, entryPoints: ['src/client/index.js'], outfile: 'dist/client.js', format: 'iife' });
+const version = createHash('sha256').update(readFileSync('dist/client.js')).digest('hex').slice(0, 12);
 await Promise.all([
-	build({ ...common, entryPoints: ['src/client/index.js'], outfile: 'dist/client.js', format: 'iife' }),
-	build({ ...common, entryPoints: ['src/sw/index.js'], outfile: 'dist/sw.js', format: 'iife' }),
+	build({ ...common, entryPoints: ['src/sw/index.js'], outfile: 'dist/sw.js', format: 'iife', define: { __CLIENT_VERSION__: JSON.stringify(version) } }),
 	build({ ...common, entryPoints: ['src/host/index.js'], outfile: 'dist/host.js', format: 'iife' }),
 	build({ ...common, entryPoints: ['src/host/index.js'], outfile: 'dist/host.mjs', format: 'esm' }),
 ]);

@@ -132,14 +132,17 @@ export function dynamo(opts = {}) {
 		files.set(name, f);
 		return f;
 	}
-	function serveFile(req, res, name) {
+	function serveFile(req, res, name, versioned) {
 		const f = file(name);
 		if (!f) return false;
 		res.setHeader('content-type', f.type);
 		res.setHeader('etag', f.etag);
 		res.setHeader('vary', 'accept-encoding');
 		// the service worker must always be checked; the rest is versioned by etag
-		res.setHeader('cache-control', name === 'sw.js' ? 'no-cache' : 'public, max-age=300, stale-while-revalidate=86400');
+		res.setHeader(
+			'cache-control',
+			name === 'sw.js' ? 'no-cache' : versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=60, stale-while-revalidate=3600',
+		);
 		if (name === 'sw.js') res.setHeader('service-worker-allowed', base);
 		if (req.headers['if-none-match'] === f.etag) {
 			res.statusCode = 304;
@@ -341,7 +344,7 @@ export function dynamo(opts = {}) {
 			relay(req, res, params.get('u'));
 			return true;
 		}
-		if (req.method === 'GET' || req.method === 'HEAD') return serveFile(req, res, name);
+		if (req.method === 'GET' || req.method === 'HEAD') return serveFile(req, res, name, q !== -1 && u.includes('v=', q));
 		return false;
 	}
 

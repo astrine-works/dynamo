@@ -101,7 +101,7 @@ export function installNet(env) {
 			// code the service worker never sees: wrap it here
 			const code = syncText(u.href);
 			const cfg = { ...env.cfg, u: u.href, w: 1, c: '', ck: env.cookies?.jar.dump() ?? [], o: u.protocol === 'data:' ? 'null' : env.origin(), base: env.baseHref() };
-			const runtime = syncText(`${win.location.origin}${env.base}client.js`);
+			const runtime = syncText(env.cfg.s ?? `${win.location.origin}${env.base}client.js`);
 			const blob = new win.Blob([`self.$dy$cfg=${JSON.stringify(cfg)};${runtime}\n${rw.js(code)}`], { type: 'text/javascript' });
 			return win.URL.createObjectURL(blob);
 		}

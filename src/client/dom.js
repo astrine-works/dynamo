@@ -32,7 +32,7 @@ export function installDom(env) {
 		`(?:${esc(codec.full)}|//${esc(codec.host + codec.prefix)}|${esc(codec.prefix)})([^/?#\\s"'<>]+)`,
 		'g',
 	);
-	const injectRe = /<script src="[^"]*\/client\.js" data-dy="[^"]*"><\/script>/g;
+	const injectRe = /<script src="[^"]*\/client\.js(?:\?v=\w+)?" data-dy="[^"]*"><\/script>/g;
 
 	/** markup as the page wrote it, from what the rewriters made of it */
 	const unHtml = (s) => {
@@ -68,7 +68,7 @@ export function installDom(env) {
 			: String(html);
 	const srcdocRewrite = (html) => {
 		const cfg = JSON.stringify({ ...env.cfg, u: 'about:srcdoc', base: env.baseHref(), c: undefined, r: undefined, t: 0 });
-		const inject = `<script src="${win.location.origin}${env.base}client.js" data-dy="${cfg.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"></script>`;
+		const inject = `<script src="${env.cfg.s ?? `${win.location.origin}${env.base}client.js`}" data-dy="${cfg.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"></script>`;
 		const r = rw.document('about:srcdoc', { inject });
 		return r.write(html) + r.end();
 	};
@@ -253,12 +253,15 @@ export function installDom(env) {
 		if (v.startsWith('about:') && this.ownerDocument === win.document) return env.baseHref();
 		return unwrap(v);
 	});
-	let referrer = env.cfg.r;
 	accessor(h, D, 'referrer', function (g) {
+		const referrer = env.cfg.r;
 		if (this === win.document && referrer !== undefined) return referrer;
 		return unwrap(g.call(this));
 	});
 	let domain = null;
+	env.onreboot = () => {
+		domain = null;
+	};
 	accessor(
 		h,
 		D,
@@ -384,6 +387,25 @@ export function installDom(env) {
 				s.call(this, srcdocMarkup(v));
 			},
 		);
+	}
+
+	// integrity: rewritten scripts would never match it; keep what was set
+	const integrity = new WeakMap();
+	for (const iface of ['HTMLScriptElement', 'HTMLLinkElement']) {
+		const P = win[iface]?.prototype;
+		if (P)
+			accessor(
+				h,
+				P,
+				'integrity',
+				function (g) {
+					return integrity.get(this) ?? g.call(this);
+				},
+				function (s, v) {
+					if (iface === 'HTMLLinkElement' && !/(?:^|\s)(?:modulepreload|preload)(?:\s|$)/i.test(nGetAttr.call(this, 'rel') ?? '')) return s.call(this, v);
+					integrity.set(this, String(v));
+				},
+			);
 	}
 
 	// script text
