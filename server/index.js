@@ -27,6 +27,7 @@ import { join, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCodec } from '../src/shared/url.js';
 import { acceptWebSocket, serveMux } from './mux.js';
+import { createUpstream } from './upstream.js';
 
 export const distPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
 
@@ -122,6 +123,7 @@ export function dynamo(opts = {}) {
 		});
 	const http = new HttpAgent({ ...agentOpts, lookup });
 	const https = new HttpsAgent({ ...agentOpts, lookup });
+	const upstream = createUpstream({ httpAgent: http, httpsAgent: https, lookup, timeout, http2: opts.http2 !== false });
 
 	// --- static files ------------------------------------------------------
 	const files = new Map();
@@ -226,22 +228,11 @@ export function dynamo(opts = {}) {
 		const browserConditional = !!(req.headers['if-none-match'] || req.headers['if-modified-since']);
 		if (req.headers['if-none-match']) headers['if-none-match'] = req.headers['if-none-match'];
 		if (req.headers['if-modified-since']) headers['if-modified-since'] = req.headers['if-modified-since'];
-		if (req.headers['content-length']) headers['content-length'] = req.headers['content-length'];
+		if (req.headers['content-length'] && req.method !== 'GET' && req.method !== 'HEAD') headers['content-length'] = req.headers['content-length'];
 		if (req.headers['content-type'] && !headers['content-type']) headers['content-type'] = req.headers['content-type'];
 		headers.host = url.host;
 
-		const secure = url.protocol === 'https:';
-		const up = (secure ? httpsRequest : httpRequest)({
-			method: req.method,
-			host: url.hostname.replace(/^\[|\]$/g, ''),
-			port: url.port || (secure ? 443 : 80),
-			path: url.pathname + url.search,
-			headers,
-			agent: secure ? https : http,
-			servername: isIP(url.hostname) ? undefined : url.hostname,
-			lookup,
-			timeout,
-		});
+		const up = upstream(url, req.method, headers);
 		up.on('timeout', () => up.destroy(new Error('upstream timeout')));
 		up.on('error', (e) => fail(res, 502, e.code === 'EDYPRIVATE' ? 'refusing private address' : `upstream: ${e.code || e.message}`));
 		up.on('response', (r) => {
@@ -293,7 +284,13 @@ export function dynamo(opts = {}) {
 			r.pipe(res);
 			r.on('error', () => res.destroy());
 		});
-		req.pipe(up);
+		// (bodies are small enough to hand over whole, which HTTP/2 prefers)
+		if (req.method === 'GET' || req.method === 'HEAD') up.end();
+		else {
+			const chunks = [];
+			req.on('data', (c) => chunks.push(c));
+			req.on('end', () => up.end(Buffer.concat(chunks)));
+		}
 		res.on('close', () => {
 			if (!res.writableFinished) up.destroy();
 		});
@@ -323,18 +320,7 @@ export function dynamo(opts = {}) {
 		headers['accept-encoding'] = meta.ae || 'gzip, deflate';
 		if (body) headers['content-length'] = String(body.length);
 		headers.host = url.host;
-		const secure = url.protocol === 'https:';
-		const up = (secure ? httpsRequest : httpRequest)({
-			method: meta.m || 'GET',
-			host,
-			port: url.port || (secure ? 443 : 80),
-			path: url.pathname + url.search,
-			headers,
-			agent: secure ? https : http,
-			servername: isIP(url.hostname) ? undefined : url.hostname,
-			lookup,
-			timeout,
-		});
+		const up = upstream(url, meta.m || 'GET', headers);
 		out.onabort = () => up.destroy();
 		up.on('timeout', () => up.destroy(new Error('upstream timeout')));
 		up.on('error', (e) => out.error(e.code === 'EDYPRIVATE' ? 'refusing private address' : `upstream: ${e.code || e.message}`));
