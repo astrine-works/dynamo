@@ -110,3 +110,19 @@ test('more contexts', () => {
 	];
 	for (const [input, expected] of more) assert.equal(rewriteJs(input), expected, `input: ${input}`);
 });
+
+test('postMessage', () => {
+	const pm = [
+		['parent.postMessage(x, "*")', 'parent[$dy$pm](x, "*")'],
+		['a?.postMessage(1)', 'a?.[$dy$pm](1)'],
+		['postMessage(1)', '$dy$post(1)'],
+		['class W { postMessage(m) {} }', 'class W { postMessage(m) {} }'],
+		['({postMessage(m) {}, postMessage: 1})', '({postMessage(m) {}, postMessage: 1})'],
+		['"postMessage"', '"postMessage"'],
+		['f(a, postMessage(x))', 'f(a, $dy$post(x))'],
+	];
+	for (const [input, expected] of pm) {
+		assert.equal(rewriteJs(input), expected, input);
+		assert.equal(unrewriteJs(rewriteJs(input)), input, input);
+	}
+});

@@ -1,0 +1,290 @@
+// Networking: what fetch/XHR responses say about their URL, WebSockets (the
+// one request kind a service worker never sees), workers, popups, WebRTC.
+import { KEY, accessor, method, domException } from './core.js';
+
+export function installNet(env) {
+	const { win, h, codec, rw } = env;
+	const unwrap = env.unwrap;
+
+	for (const [iface, prop] of [
+		['Response', 'url'],
+		['Request', 'url'],
+		['XMLHttpRequest', 'responseURL'],
+		['EventSource', 'url'],
+	]) {
+		const P = win[iface]?.prototype;
+		if (P) accessor(h, P, prop, function (g) {
+			return unwrap(g.call(this));
+		});
+	}
+	if (win.Request) {
+		accessor(h, win.Request.prototype, 'referrer', function (g) {
+			return unwrap(g.call(this));
+		});
+	}
+
+	// a synchronous question to the service worker
+	const ask = (op, params) => {
+		try {
+			const x = new win.XMLHttpRequest();
+			x.open('GET', `${codec.full}!/${op}?${new URLSearchParams(params)}`, false);
+			x.send();
+			return x.status === 200 ? x.responseText : '';
+		} catch {
+			return '';
+		}
+	};
+	env.ask = ask;
+
+	// --- WebSocket: to the relay, which splices the socket to the real server --
+	const NWS = win.WebSocket;
+	if (NWS) {
+		const urls = new WeakMap();
+		const wsBase = `${win.location.origin.replace(/^http/, 'ws')}${env.base}w?`;
+		const WS = function WebSocket(url, protocols) {
+			if (!new.target) throw new win.TypeError("Failed to construct 'WebSocket': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+			let u;
+			try {
+				u = new URL(String(url), env.baseHref());
+			} catch {
+				throw domException(win, `Failed to construct 'WebSocket': The URL '${url}' is invalid.`, 'SyntaxError');
+			}
+			if (u.protocol === 'http:') u.protocol = 'ws:';
+			else if (u.protocol === 'https:') u.protocol = 'wss:';
+			if (u.protocol !== 'ws:' && u.protocol !== 'wss:')
+				throw domException(win, `Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol}' is not allowed.`, 'SyntaxError');
+			if (u.hash)
+				throw domException(win, `Failed to construct 'WebSocket': The URL contains a fragment identifier ('${u.hash}'). Fragment identifiers are not allowed in WebSocket URLs.`, 'SyntaxError');
+			const o = env.origin();
+			let cookie = '';
+			if (o !== 'null') {
+				try {
+					const hu = new URL(u.href);
+					hu.protocol = hu.protocol === 'wss:' ? 'https:' : 'http:';
+					cookie = env.cookieHeader(hu);
+				} catch {}
+			}
+			const q = new URLSearchParams({ u: u.href, o });
+			if (cookie) q.set('c', cookie);
+			const ws = protocols === undefined ? Reflect.construct(NWS, [wsBase + q], new.target) : Reflect.construct(NWS, [wsBase + q, protocols], new.target);
+			urls.set(ws, u.href);
+			return ws;
+		};
+		h.disguise(WS, NWS);
+		WS.prototype = NWS.prototype;
+		for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) Object.defineProperty(WS, k, { value: NWS[k], enumerable: true });
+		Object.setPrototypeOf(WS, Object.getPrototypeOf(NWS));
+		Object.defineProperty(NWS.prototype, 'constructor', { value: WS, writable: true, configurable: true });
+		Object.defineProperty(win, 'WebSocket', { value: WS, writable: true, configurable: true, enumerable: false });
+		accessor(h, NWS.prototype, 'url', function (g) {
+			return urls.get(this) ?? g.call(this);
+		});
+		env.wsUrl = (ws) => urls.get(ws);
+	}
+
+	// --- workers ------------------------------------------------------------------
+	const syncText = (url) => {
+		const x = new win.XMLHttpRequest();
+		x.open('GET', url, false);
+		x.send();
+		return x.responseText;
+	};
+	const workerUrl = (url, kind) => {
+		const s = String(url);
+		let u;
+		try {
+			u = new URL(s, env.baseHref());
+		} catch {
+			throw domException(win, `Failed to construct '${kind}': The URL '${s}' is invalid.`, 'SyntaxError');
+		}
+		if (u.protocol === 'blob:' || u.protocol === 'data:') {
+			// code the service worker never sees: wrap it here
+			const code = syncText(u.href);
+			const cfg = { ...env.cfg, u: u.href, w: 1, c: '', ck: env.cookies?.jar.dump() ?? [], o: u.protocol === 'data:' ? 'null' : env.origin(), base: env.baseHref() };
+			const runtime = syncText(`${win.location.origin}${env.base}client.js`);
+			const blob = new win.Blob([`self.$dy$cfg=${JSON.stringify(cfg)};${runtime}\n${rw.js(code)}`], { type: 'text/javascript' });
+			return win.URL.createObjectURL(blob);
+		}
+		if (u.protocol !== 'http:' && u.protocol !== 'https:') return s;
+		if (u.origin !== env.origin())
+			throw domException(win, `Failed to construct '${kind}': Script at '${u.href}' cannot be accessed from origin '${env.origin()}'.`, 'SecurityError');
+		return codec.encode(u);
+	};
+	for (const kind of ['Worker', 'SharedWorker']) {
+		const NW = win[kind];
+		if (!NW) continue;
+		const W = {
+			[kind]: function (url, opts) {
+				if (!new.target) throw new win.TypeError(`Failed to construct '${kind}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.`);
+				const args = [workerUrl(url, kind)];
+				if (opts !== undefined) args.push(opts);
+				return Reflect.construct(NW, args, new.target);
+			},
+		}[kind];
+		h.disguise(W, NW);
+		W.prototype = NW.prototype;
+		Object.setPrototypeOf(W, Object.getPrototypeOf(NW));
+		Object.defineProperty(NW.prototype, 'constructor', { value: W, writable: true, configurable: true });
+		Object.defineProperty(win, kind, { value: W, writable: true, configurable: true, enumerable: false });
+	}
+	if (!env.isWindow && win.importScripts) {
+		const nImport = win.importScripts;
+		win.importScripts = h.disguise(function importScripts(...urls) {
+			return nImport.apply(this, urls.map((u) => {
+				try {
+					const r = new URL(String(u), env.href());
+					return r.protocol === 'http:' || r.protocol === 'https:' ? codec.encode(r) : u;
+				} catch {
+					return u;
+				}
+			}));
+		}, nImport);
+	}
+
+	// --- service workers: never the real one --------------------------------------
+	const nav = win.navigator;
+	const NavP = Object.getPrototypeOf(nav);
+	const secure = (() => {
+		try {
+			const u = new URL(env.href());
+			return u.protocol === 'https:' || u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname.endsWith('.localhost');
+		} catch {
+			return true;
+		}
+	})();
+	env.secure = secure;
+	if (Object.getOwnPropertyDescriptor(NavP, 'serviceWorker')) {
+		if (!secure || env.origin() === 'null') {
+			delete NavP.serviceWorker;
+		} else {
+			const regs = new Map();
+			const SWC = win.ServiceWorkerContainer?.prototype ?? Object.prototype;
+			const container = Object.create(SWC);
+			const never = new Promise(() => {});
+			const fake = (scope, scriptURL) => {
+				const r = Object.create(win.ServiceWorkerRegistration?.prototype ?? Object.prototype);
+				Object.defineProperties(r, {
+					scope: { value: scope, enumerable: true },
+					active: { value: null, enumerable: true },
+					installing: { value: null, enumerable: true },
+					waiting: { value: null, enumerable: true },
+					navigationPreload: { value: { enable: async () => {}, disable: async () => {}, setHeaderValue: async () => {}, getState: async () => ({ enabled: false, headerValue: 'true' }) } },
+					updateViaCache: { value: 'imports', enumerable: true },
+					update: { value: async () => r },
+					unregister: { value: async () => regs.delete(scope) },
+					addEventListener: { value: () => {} },
+					removeEventListener: { value: () => {} },
+					showNotification: { value: async () => {} },
+					getNotifications: { value: async () => [] },
+				});
+				void scriptURL;
+				return r;
+			};
+			Object.defineProperties(container, {
+				controller: { get: () => null, enumerable: true },
+				ready: { get: () => never, enumerable: true },
+				oncontrollerchange: { value: null, writable: true },
+				onmessage: { value: null, writable: true },
+				register: {
+					value: async (url, o = {}) => {
+						const s = new URL(String(url), env.baseHref());
+						if (s.origin !== env.origin()) throw domException(win, "Failed to register a ServiceWorker: The origin of the provided scriptURL does not match the current origin.", 'SecurityError');
+						const scope = new URL(o.scope ?? './', s).href;
+						let r = regs.get(scope);
+						if (!r) regs.set(scope, (r = fake(scope, s.href)));
+						return r;
+					},
+				},
+				getRegistration: { value: async (u) => regs.get(new URL(u ?? './', env.href()).href) ?? [...regs.values()][0] },
+				getRegistrations: { value: async () => [...regs.values()] },
+				startMessages: { value: () => {} },
+				addEventListener: { value: () => {} },
+				removeEventListener: { value: () => {} },
+			});
+			Object.defineProperty(NavP, 'serviceWorker', {
+				get: h.disguise(() => container, Object.getOwnPropertyDescriptor(NavP, 'serviceWorker').get),
+				enumerable: true,
+				configurable: true,
+			});
+		}
+	}
+	if (!secure) {
+		try {
+			Object.defineProperty(win, 'isSecureContext', { value: false, configurable: true, enumerable: true, writable: false });
+			for (const k of ['caches', 'cookieStore']) delete win[k];
+			if (win.crypto) {
+				try {
+					delete Object.getPrototypeOf(win.crypto).subtle;
+				} catch {}
+			}
+		} catch {}
+	}
+
+	// --- WebRTC: no ICE candidates that could leave the proxy ---------------------
+	for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) {
+		const N = win[name];
+		if (!N) continue;
+		const R = {
+			[name]: function (cfg = {}, ...rest) {
+				if (!new.target) throw new win.TypeError(`Failed to construct '${name}': Please use the 'new' operator.`);
+				return Reflect.construct(N, [{ ...cfg, iceServers: [], iceTransportPolicy: 'relay' }, ...rest], new.target);
+			},
+		}[name];
+		h.disguise(R, N);
+		R.prototype = N.prototype;
+		Object.setPrototypeOf(R, N);
+		Object.defineProperty(win, name, { value: R, writable: true, configurable: true, enumerable: false });
+	}
+	if (win.WebTransport) {
+		const N = win.WebTransport;
+		const T = function WebTransport() {
+			throw domException(win, 'WebTransport is not available through this proxy.', 'NotSupportedError');
+		};
+		h.disguise(T, N);
+		T.prototype = N.prototype;
+		Object.defineProperty(win, 'WebTransport', { value: T, writable: true, configurable: true, enumerable: false });
+	}
+
+	if (!env.isWindow) return;
+
+	// --- popups ----------------------------------------------------------------
+	const nOpen = win.open;
+	win.open = h.disguise(
+		function open(url, target, features) {
+			let to = url === undefined || url === null ? '' : String(url);
+			if (to !== '') {
+				const u = env.resolve(to);
+				if (u.protocol === 'http:' || u.protocol === 'https:') to = codec.encode(u);
+				else if (u.protocol === 'javascript:') to = `javascript:${rw.js(decodeURIComponent(u.href.slice(11)))}`;
+				else to = u.href;
+			}
+			let t = target === undefined ? '_blank' : String(target);
+			if (t === '_top' || t === '_parent') {
+				const w = t === '_top' ? env.topWin() : env.parentWin();
+				if (w === win || w[KEY]) {
+					if (to) w[KEY].navigate(url, false);
+					return env.view(w, env);
+				}
+				t = '_self';
+			}
+			const w = nOpen.call(this, to, t, features);
+			if (w) {
+				try {
+					env.adopt(w);
+				} catch {}
+				return env.view(w, env);
+			}
+			return w;
+		},
+		nOpen,
+	);
+	if (win.navigator.sendBeacon) {
+		method(h, NavP, 'sendBeacon', function (n, url, data) {
+			try {
+				const u = env.resolve(String(url));
+				if (u.protocol === 'http:' || u.protocol === 'https:') return n.call(this, codec.encode(u), data);
+			} catch {}
+			return n.call(this, url, data);
+		});
+	}
+}

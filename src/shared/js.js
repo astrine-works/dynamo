@@ -10,6 +10,8 @@
 //   eval(x)         (direct eval has to stay syntactic)    -> eval($dy$e(x))
 //   eval / .eval    (indirect references)                  -> $dy$eval
 //   import.meta     (module URL of a proxied module)       -> $dy$m(import.meta)
+//   x.postMessage   (the sender must be the caller's realm) -> x[$dy$pm]
+//   postMessage     (the global function)                  -> $dy$post
 //
 // The scanner never walks the script char by char. V8's regex engine jumps
 // straight to the next quote, slash or one of the four trigger words; strings,
@@ -28,6 +30,8 @@ export const NAMES = {
 	eval: '$dy$eval',
 	evalCall: '$dy$e',
 	meta: '$dy$m',
+	pm: '$dy$pm',
+	post: '$dy$post',
 };
 
 const SHORT = '/*$dy$*/:';
@@ -62,8 +66,8 @@ const R_MID = 4; // }...${
 const R_TAIL = 5; // }...`
 
 // outside a template expression we never need braces
-const JUMP = /["'`/]|\b(?:location|top|eval|import)\b/g;
-const JUMP_TPL = /["'`/{}]|\b(?:location|top|eval|import)\b/g;
+const JUMP = /["'`/]|\b(?:location|top|eval|import|postMessage)\b/g;
+const JUMP_TPL = /["'`/{}]|\b(?:location|top|eval|import|postMessage)\b/g;
 
 const REGEX_WORDS = new Set([
 	'return',
@@ -94,7 +98,7 @@ const WINDOWISH = new Set([
 
 /** cheap test: could this source need rewriting at all? */
 export const mayNeedRewrite = (src) =>
-	/\b(?:location|top|eval|import)\b/.test(src);
+	/\b(?:location|top|eval|import|postMessage)\b/.test(src);
 
 let rS = new Int32Array(1024);
 let rE = new Int32Array(1024);
@@ -390,6 +394,9 @@ export function rewriteJs(src) {
 		} else if (c === 108) {
 			a = end - 4;
 			w = 3; // eval
+		} else if (c === 101) {
+			a = end - 11;
+			w = 5; // postMessage
 		} else {
 			a = end - 6;
 			w = 4; // import
@@ -449,6 +456,11 @@ export function rewriteJs(src) {
 
 		// a member: x.location, x?.location (but not ...spread)
 		if (pc === 46 && pk === 0 && s.charCodeAt(j - 1) !== 46) {
+			if (w === 5) {
+				const opt = s.charCodeAt(j - 1) === 63;
+				edit(opt ? j - 1 : j, b, opt ? `?.[${NAMES.pm}]` : `[${NAMES.pm}]`);
+				return;
+			}
 			if (w === 1) edit(a, b, NAMES.location);
 			else if (w === 3) edit(a, b, NAMES.eval);
 			else if (w === 2) {
@@ -500,6 +512,24 @@ export function rewriteJs(src) {
 				pw === 'static' ||
 				pw === 'async' ||
 				pw === 'accessor');
+
+		if (w === 5) {
+			if (keyPos && nc === 58) return;
+			if (nc === 40 && (keyPos || pc === 59 || pc === 125 || pc < 0)) {
+				const close = closeParen(nk);
+				if (close > 0 && s.charCodeAt(nextSig(close + 1)) === 123) return; // a method
+			}
+			if (keyPos && (nc === 44 || nc === 125)) {
+				const k = shorthand(a);
+				if (k === 2) return;
+				if (k === 1) {
+					edit(b, b, SHORT + NAMES.post);
+					return;
+				}
+			}
+			edit(a, b, NAMES.post);
+			return;
+		}
 
 		if (w === 3) {
 			if (nc === 40 && pw !== 'function') {
@@ -683,7 +713,7 @@ export function rewriteJs(src) {
 }
 
 const UNDO =
-	/\$dy\$e\(|\)\/\*\$dy\$\*\/|\/\*\$dy\$\*\/:\$dy\$(?:loc\$|top|eval)|\$dy\$m\(import\.meta\)|\$dy\$loc\$|\$dy\$top|\$dy\$eval/g;
+	/\$dy\$e\(|\)\/\*\$dy\$\*\/|\/\*\$dy\$\*\/:\$dy\$(?:loc\$|top|eval|post)|\$dy\$m\(import\.meta\)|\?\.\[\$dy\$pm\]|\[\$dy\$pm\]|\$dy\$loc\$|\$dy\$top|\$dy\$eval|\$dy\$post/g;
 
 /** the source a rewritten script came from */
 export function unrewriteJs(s) {
@@ -698,6 +728,12 @@ export function unrewriteJs(s) {
 				return 'top';
 			case '$dy$eval':
 				return 'eval';
+			case '[$dy$pm]':
+				return '.postMessage';
+			case '?.[$dy$pm]':
+				return '?.postMessage';
+			case '$dy$post':
+				return 'postMessage';
 			default:
 				return ''; // eval's wrapper, a shorthand's added value
 		}

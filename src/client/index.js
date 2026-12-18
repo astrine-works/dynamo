@@ -1,0 +1,425 @@
+// dynamo's page runtime: runs first in every proxied document and worker.
+//
+// The service worker already proxies every request, so the runtime's job is
+// narrow: tell the page what URL and origin it is at (location, document.URL,
+// origin, cookies, storage partitions, postMessage origins, top/parent), keep
+// navigations inside the proxy, and rewrite the few kinds of code a page can
+// create at run time (eval, Function, inline handlers, injected markup).
+import { createCodec } from '../shared/url.js';
+import { createRewriter } from '../shared/rewrite.js';
+import { SANDBOX_MARK } from '../shared/html.js';
+import { KEY, realm, accessor, method, hidden, domException } from './core.js';
+import { createLocation, createWorkerLocation, installGlobals } from './location.js';
+import { installDom } from './dom.js';
+import { installNet } from './net.js';
+import { installStorage } from './storage.js';
+import { installMisc } from './misc.js';
+
+function boot() {
+	const g = self;
+	if (g[KEY]) return;
+	const isWindow = typeof g.window !== 'undefined' && g.window === g;
+	let cfg;
+	if (isWindow) {
+		const s = g.document.currentScript;
+		try {
+			cfg = JSON.parse(s.getAttribute('data-dy'));
+		} catch {
+			return;
+		}
+		s.remove();
+	} else {
+		cfg = g.$dy$cfg;
+		try {
+			delete g.$dy$cfg;
+		} catch {}
+		if (!cfg) return;
+	}
+	install(g, cfg, null);
+}
+
+/**
+ * set up the runtime in `win` (this realm, or a same-origin child window)
+ * @param {any} win
+ * @param {object} cfg  { u, p, b, x, c, r, t, o, w }
+ * @param {object | null} parentEnv  the creator, for about:blank children
+ */
+export function install(win, cfg, parentEnv) {
+	const isWindow = typeof win.window !== 'undefined' && win.window === win;
+	const h = realm(win);
+	const nativeLocation = win.location;
+	const proxyOrigin = nativeLocation.origin;
+	const codec = parentEnv?.codec ?? createCodec({ prefix: cfg.p, origin: proxyOrigin, codec: cfg.x });
+	const rw = parentEnv?.rw ?? createRewriter(codec);
+
+	const env = {
+		KEY,
+		win,
+		h,
+		cfg,
+		codec,
+		rw,
+		isWindow,
+		nativeLocation,
+		parent: parentEnv,
+		base: cfg.b,
+	};
+	// the service worker, before the page's navigator.serviceWorker is replaced
+	try {
+		env.swc = parentEnv ? parentEnv.swc : isWindow ? win.navigator.serviceWorker?.controller : null;
+	} catch {}
+	win[KEY] = env;
+	Object.defineProperty(win, KEY, { enumerable: false });
+
+	// --- where this realm is -------------------------------------------------
+	let opaque = cfg.o === 'null';
+	if (isWindow && !opaque) {
+		try {
+			const fe = Object.getOwnPropertyDescriptor(win, 'frameElement')?.get?.call(win);
+			const sb = fe && win.Element.prototype.getAttribute.call(fe, 'sandbox');
+			if (sb && sb.includes(SANDBOX_MARK)) opaque = true;
+		} catch {}
+	}
+	const fallback = cfg.u;
+	env.href = () => {
+		const r = codec.decode(nativeLocation.href);
+		if (r !== null) return r;
+		if (!isWindow && cfg.u) return cfg.u;
+		return nativeLocation.href.startsWith('about:') ? nativeLocation.href : fallback;
+	};
+	const inheritedOrigin = parentEnv ? parentEnv.origin() : null;
+	env.origin = () => {
+		if (opaque) return 'null';
+		const href = env.href();
+		if (href.startsWith('about:') || href.startsWith('blob:') || href.startsWith('data:')) {
+			if (href.startsWith('data:')) return 'null';
+			if (inheritedOrigin) return inheritedOrigin;
+			if (cfg.base) return new URL(cfg.base).origin;
+			try {
+				return new URL(href.slice(5)).origin;
+			} catch {
+				return 'null';
+			}
+		}
+		try {
+			return new URL(href).origin;
+		} catch {
+			return 'null';
+		}
+	};
+	env.opaque = () => opaque;
+	const ownRoot = `${proxyOrigin}/`;
+	env.unwrap = (u) => {
+		if (typeof u !== 'string') return u;
+		if (u.startsWith(codec.full)) return codec.decode(u) ?? u;
+		// a root-relative URL resolved against the proxy's origin
+		if (u.startsWith(ownRoot) && !u.startsWith(proxyOrigin + cfg.b)) {
+			const o = env.origin();
+			if (o !== 'null') return o + u.slice(proxyOrigin.length);
+		}
+		return u;
+	};
+	const fullRe = new RegExp(`${codec.full.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}([^/?#\\s"'\`)<>]+)`, 'g');
+	env.unwrapAll = (s) =>
+		typeof s === 'string' && s.indexOf(codec.full) !== -1
+			? s.replace(fullRe, (m, t) => codec.untoken(t) ?? m)
+			: s;
+	env.baseHref = () => {
+		if (!isWindow) return env.href();
+		try {
+			const b = Object.getOwnPropertyDescriptor(win.Node.prototype, 'baseURI').get.call(win.document);
+			const r = codec.decode(b);
+			if (r !== null) return r;
+			if (b.startsWith('about:') || b.startsWith('blob:')) return parentEnv ? parentEnv.baseHref() : (cfg.base ?? env.href());
+			return b;
+		} catch {
+			return env.href();
+		}
+	};
+	env.resolve = (u) => new URL(u, env.baseHref());
+
+	env.navigate = (to, replace) => {
+		let u;
+		try {
+			u = env.resolve(to);
+		} catch {
+			throw domException(win, `Failed to execute 'assign' on 'Location': '${to}' is not a valid URL.`, 'SyntaxError');
+		}
+		let target;
+		if (u.protocol === 'javascript:') target = `javascript:${rw.js(decodeURIComponent(u.href.slice(11)))}`;
+		else if (u.protocol === 'http:' || u.protocol === 'https:') target = codec.encode(u);
+		else if (u.protocol === 'data:') target = `${codec.full}!/data?u=${encodeURIComponent(u.href)}`;
+		else target = u.href;
+		if (replace) nativeLocation.replace(target);
+		else nativeLocation.assign(target);
+	};
+
+	// --- the frame tree --------------------------------------------------------
+	const desc = (name) => Object.getOwnPropertyDescriptor(win, name);
+	const nParent = desc('parent')?.get;
+	const nOpener = desc('opener')?.get;
+	const nFrameElement = desc('frameElement')?.get;
+	env.realParent = () => (nParent ? nParent.call(win) : win);
+	env.realOpener = () => (nOpener ? nOpener.call(win) : null);
+	const proxied = (w) => {
+		try {
+			return !!w[KEY];
+		} catch {
+			return false;
+		}
+	};
+	env.isTop = () => {
+		const p = env.realParent();
+		return !p || p === win || !proxied(p);
+	};
+	env.parentWin = () => (env.isTop() ? win : env.realParent());
+	env.topWin = () => {
+		let w = win;
+		for (let i = 0; i < 64; i++) {
+			const e = w[KEY];
+			const p = e ? e.realParent() : w.parent;
+			if (!p || p === w || !proxied(p)) break;
+			w = p;
+		}
+		return w;
+	};
+	env.top = () => env.view(env.topWin(), env);
+	env.ancestorOrigins = () => {
+		const list = [];
+		let w = win;
+		for (let i = 0; i < 64; i++) {
+			const e = w[KEY];
+			if (!e || e.isTop()) break;
+			w = e.realParent();
+			list.push(w[KEY].origin());
+		}
+		const o = Object.create(win.DOMStringList?.prototype ?? Object.prototype);
+		Object.defineProperties(o, {
+			length: { value: list.length },
+			item: { value: (i) => list[i] ?? null },
+			contains: { value: (s) => list.includes(s) },
+		});
+		list.forEach((v, i) => Object.defineProperty(o, i, { value: v, enumerable: true }));
+		return o;
+	};
+
+	// the membrane: what a window (or its location) of another emulated
+	// origin looks like from here
+	const restricted = new WeakMap();
+	env.view = (target, viewer) => {
+		if (target === null || target === undefined || typeof target !== 'object') return target;
+		let te;
+		let isLoc = false;
+		try {
+			te = target[KEY];
+			if (!te && target.window === target) {
+				env.adopt(target);
+				te = target[KEY];
+			}
+		} catch {
+			return target;
+		}
+		if (!te) {
+			te = locOwner.get(target);
+			isLoc = !!te;
+		}
+		if (!te) return target;
+		if (te.origin() === viewer.origin() && te.origin() !== 'null') return target;
+		if (te === viewer) return target;
+		let r = restricted.get(target);
+		if (!r) {
+			r = isLoc ? restrictedLocation(te) : restrictedWindow(target, te);
+			restricted.set(target, r);
+		}
+		return r;
+	};
+	const locOwner = parentEnv?.locOwner ?? new WeakMap();
+	env.locOwner = locOwner;
+	const securityError = (what) =>
+		domException(win, `Blocked a frame with origin "${env.origin()}" from accessing a cross-origin frame${what ? ` (${String(what)})` : ''}.`, 'SecurityError');
+	function restrictedLocation(te) {
+		const o = Object.create(null);
+		return new Proxy(o, {
+			get(_, p) {
+				if (p === 'replace') return (u) => te.navigate(String(u), true);
+				if (p === 'assign') return () => {
+					throw securityError('assign');
+				};
+				if (p === Symbol.toPrimitive || p === 'then') return undefined;
+				throw securityError(p);
+			},
+			set(_, p, v) {
+				if (p === 'href') {
+					te.navigate(String(v), false);
+					return true;
+				}
+				throw securityError(p);
+			},
+			has: () => {
+				throw securityError();
+			},
+			ownKeys: () => [],
+			getPrototypeOf: () => null,
+		});
+	}
+	function restrictedWindow(w, te) {
+		let self_;
+		const bound = new Map();
+		const fn = (name, f) => {
+			let b = bound.get(name);
+			if (!b) bound.set(name, (b = f));
+			return b;
+		};
+		self_ = new Proxy(Object.create(null), {
+			get(_, p) {
+				switch (p) {
+					case 'window':
+					case 'self':
+					case 'frames':
+						return self_;
+					case 'top':
+					case '$dy$top':
+						return env.view(te.topWin(), env);
+					case 'parent':
+						return env.view(te.parentWin(), env);
+					case 'opener':
+						return env.view(te.realOpener(), env);
+					case 'closed':
+						return w.closed;
+					case 'length':
+						return w.length;
+					case 'location':
+					case '$dy$loc$':
+						return env.view(te.location, env);
+					case 'postMessage':
+						return fn('postMessage', (...a) => te.postMessageFrom(env, ...a));
+					case 'close':
+						return fn('close', () => w.close());
+					case 'focus':
+						return fn('focus', () => w.focus());
+					case 'blur':
+						return fn('blur', () => w.blur());
+					case 'then':
+					case Symbol.toPrimitive:
+					case Symbol.toStringTag:
+						return undefined;
+				}
+				if (typeof p === 'string' && /^\d+$/.test(p)) return env.view(w[p], env);
+				throw securityError(p);
+			},
+			set(_, p, v) {
+				if (p === 'location' || p === '$dy$loc$') {
+					te.navigate(String(v), false);
+					return true;
+				}
+				throw securityError(p);
+			},
+			has(_, p) {
+				return ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage'].includes(p);
+			},
+			ownKeys: () => [],
+			getOwnPropertyDescriptor: () => {
+				throw securityError();
+			},
+			defineProperty: () => {
+				throw securityError();
+			},
+			getPrototypeOf: () => null,
+			setPrototypeOf: () => false,
+		});
+		return self_;
+	}
+
+	// a same-origin window the page reached before it ran any code of its
+	// own (an about:blank frame, a window.open('') popup)
+	env.adopt = (w) => {
+		try {
+			if (w[KEY] || w === win) return;
+			const href = w.location.href;
+			if (codec.isProxied(href)) return; // its own runtime will boot
+			install(w, { ...cfg, u: href, c: undefined }, env);
+		} catch {}
+	};
+
+	// --- the pieces ----------------------------------------------------------------
+	env.location = isWindow ? createLocation(env) : createWorkerLocation(env);
+	locOwner.set(env.location, env);
+	// eval and its indirect forms
+	const nativeEval = win.eval;
+	env.evalFn = h.disguise(
+		{
+			eval(x) {
+				return nativeEval(typeof x === 'string' ? rw.js(x) : x);
+			},
+		}.eval,
+		nativeEval,
+	);
+	env.meta = (m) => {
+		try {
+			if (m && typeof m.url === 'string' && codec.isProxied(m.url)) {
+				const realUrl = codec.decode(m.url);
+				const resolve = m.resolve;
+				m.url = realUrl;
+				if (typeof resolve === 'function')
+					m.resolve = (s) => env.unwrap(resolve.call(m, s));
+			}
+		} catch {}
+		return m;
+	};
+	installGlobals(env);
+
+	if (isWindow) installWindow(env, nParent, nOpener, nFrameElement);
+	else {
+		// a worker: its location and origin
+		accessor(h, win.WorkerGlobalScope?.prototype, 'location', () => env.location);
+		try {
+			Object.defineProperty(win, 'origin', { get: () => env.origin(), configurable: true, enumerable: true });
+		} catch {}
+	}
+	installDom(env);
+	installNet(env);
+	installStorage(env);
+	installMisc(env);
+
+	if (isWindow && !parentEnv) {
+		try {
+			env.swc?.postMessage({ dy: 'hello', url: env.href(), origin: env.origin(), top: env.isTop() });
+		} catch {}
+	}
+	return env;
+}
+
+function installWindow(env, nParent, nOpener, nFrameElement) {
+	const { win, h } = env;
+	const redefine = (name, get, set) => {
+		const d = Object.getOwnPropertyDescriptor(win, name);
+		if (!d) return;
+		const nd = { configurable: d.configurable, enumerable: d.enumerable, get: h.disguise(get, d.get) };
+		if (d.set || set) nd.set = h.disguise(set ?? function (v) {
+			Object.defineProperty(win, name, { value: v, writable: true, configurable: true, enumerable: true });
+		}, d.set);
+		try {
+			Object.defineProperty(win, name, nd);
+		} catch {}
+	};
+	redefine('parent', () => env.view(env.parentWin(), env));
+	redefine('opener', () => {
+		const o = env.realOpener();
+		if (!o) return o;
+		try {
+			if (!o[KEY] && !o.document) return null;
+		} catch {
+			return null;
+		}
+		return env.view(o, env);
+	});
+	redefine('frameElement', () => {
+		if (env.isTop()) return null;
+		const p = env.realParent();
+		if (p[KEY].origin() !== env.origin()) return null;
+		return nFrameElement.call(win);
+	});
+	redefine('origin', () => env.origin());
+}
+
+boot();
