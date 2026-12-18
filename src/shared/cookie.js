@@ -132,6 +132,8 @@ export class CookieJar {
 		if (secure && !secureUrl) return false;
 		if (sameSite === 'none' && !secure) return false;
 		if (httpOnly && !http) return false;
+		// a cross-site context may only set SameSite=None cookies
+		if (opts.sameSiteContext === 'none' && sameSite !== 'none') return false;
 		if (name.startsWith('__Secure-') && !secure) return false;
 		if (name.startsWith('__Host-') && (!secure || !hostOnly || path !== '/')) return false;
 		const key = `${domain};${path};${name}`;

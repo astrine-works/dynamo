@@ -238,7 +238,7 @@ export class HtmlRewriter {
 				const close = findClose(s, i, this.raw);
 				if (close === -1) {
 					if (!final) {
-						if (this.rawJs) break; // a script is rewritten whole
+						if (this.rawJs || this.rawCss) break; // rewritten whole
 						// keep a tail that could start the end tag
 						const keep = Math.max(i, n - this.raw.length - 2);
 						out += s.slice(i, keep);
@@ -246,15 +246,16 @@ export class HtmlRewriter {
 						break;
 					}
 					const rest = s.slice(i);
-					out += this.rawJs ? this.ctx.js(rest) : rest;
+					out += this.rawJs ? this.ctx.js(rest) : this.rawCss ? css(rest, (u) => this.ctx.nav(u, this.base, 'sub')) : rest;
 					i = n;
 					break;
 				}
 				const body = s.slice(i, close);
-				out += this.rawJs ? this.ctx.js(body) : body;
+				out += this.rawJs ? this.ctx.js(body) : this.rawCss ? css(body, (u) => this.ctx.nav(u, this.base, 'sub')) : body;
 				i = close;
 				this.raw = null;
 				this.rawJs = false;
+				this.rawCss = false;
 				continue;
 			}
 			const lt = s.indexOf('<', i);
@@ -358,6 +359,7 @@ export class HtmlRewriter {
 				}
 				this.raw = tag.name;
 				this.rawJs = tag.name === 'script' && this.scriptIsJs;
+				this.rawCss = tag.name === 'style' && !!this.ctx.full;
 			}
 		}
 		this.buf = i < n ? s.slice(i) : '';
@@ -443,6 +445,23 @@ export class HtmlRewriter {
 			}
 		}
 
+		if (ctx.full) {
+			const sub = ATTR_SUB[name];
+			const map = (u) => ctx.nav(u, this.base, 'sub');
+			for (const a of attrs) {
+				if (a.vs < 0) continue;
+				if (sub && sub.includes(a.name)) {
+					const v = attrValue(s, a);
+					const r = a.name === 'srcset' ? srcset(v, map) : map(v);
+					if (r !== null && r !== v) set(a, `${s.slice(a.start, a.start + a.name.length)}="${escapeAttr(r)}"`);
+				} else if (a.name === 'style') {
+					const v = attrValue(s, a);
+					const r = css(v, map);
+					if (r !== v) set(a, `style="${escapeAttr(r)}"`);
+				}
+			}
+		}
+
 		if (name === 'script') {
 			const js = scriptType === null || scriptType === '' || JS_TYPE.test(scriptType);
 			this.scriptIsJs = js;
@@ -492,6 +511,46 @@ export class HtmlRewriter {
 }
 
 export const SANDBOX_MARK = '\t allow-same-origin';
+
+// in full mode (documents no service worker controls) subresource URLs are
+// rewritten too
+const ATTR_SUB = {
+	img: ['src', 'srcset'],
+	source: ['src', 'srcset'],
+	script: ['src'],
+	video: ['src', 'poster'],
+	audio: ['src'],
+	track: ['src'],
+	input: ['src'],
+	link: ['href'],
+	image: ['href', 'xlink:href'],
+	use: ['href', 'xlink:href'],
+	body: ['background'],
+	table: ['background'],
+	td: ['background'],
+};
+
+/** map the URLs of a srcset value */
+export function srcset(v, map) {
+	return v.replace(/(^|,)(\s*)([^\s,][^\s]*)/g, (m, sep, sp, url) => {
+		const r = map(url);
+		return r === null ? m : sep + sp + r;
+	});
+}
+
+/** map url() and @import URLs in CSS text */
+export function css(text, map) {
+	if (text.indexOf('url') === -1 && text.indexOf('@import') === -1) return text;
+	return text
+		.replace(/url\(\s*(['"]?)([^'")]*)\1\s*\)/gi, (m, q, url) => {
+			const r = map(url);
+			return r === null ? m : `url(${q}${r}${q})`;
+		})
+		.replace(/@import\s+(['"])([^'"]+)\1/gi, (m, q, url) => {
+			const r = map(url);
+			return r === null ? m : `@import ${q}${r}${q}`;
+		});
+}
 
 // the index of `</name` (followed by space, / or >) at or after i, or -1
 function findClose(s, i, name) {

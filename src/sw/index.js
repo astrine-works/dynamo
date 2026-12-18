@@ -414,6 +414,11 @@ async function proxy(e, real, cl) {
 	}
 
 	note({ url: real, mode: req.mode, dest, cors, status, initiator, cred: credentials, acao: header(raw, 'access-control-allow-origin') });
+	if (isCorsFail && (req.headers.get('accept') ?? '').includes('text/event-stream')) {
+		// an EventSource whose CORS check fails is closed, not retried: a
+		// response it can not use does that
+		return new Response('', { status: 200, headers: { 'content-type': 'text/plain', 'access-control-allow-origin': origin } });
+	}
 	if (isCorsFail) return fail(`cors refused (origin ${initiator}, acao ${header(raw, 'access-control-allow-origin')}, credentials ${credentials})`, real);
 
 	const statusText = res.statusText;

@@ -23,6 +23,88 @@ export function installNet(env) {
 		});
 	}
 
+	// a realm no worker controls: requests are sent in proxy form, and the
+	// relay answers them itself
+	if (!env.controlled) {
+		const nFetch = win.fetch;
+		win.fetch = h.disguise(
+			function fetch(input, init) {
+				if (win.Request && input instanceof win.Request) {
+					const to = env.sub(Object.getOwnPropertyDescriptor(win.Request.prototype, 'url').get.call(input));
+					return nFetch.call(this, new win.Request(to, input), init);
+				}
+				return nFetch.call(this, typeof input === 'string' || input instanceof win.URL ? env.sub(input) : input, init);
+			},
+			nFetch,
+		);
+		if (win.XMLHttpRequest)
+			method(h, win.XMLHttpRequest.prototype, 'open', function (n, m, url, ...rest) {
+				return n.call(this, m, env.sub(url), ...rest);
+			});
+		if (win.EventSource) {
+			const NE = win.EventSource;
+			const ES = function EventSource(url, o) {
+				if (!new.target) throw new win.TypeError("Failed to construct 'EventSource': Please use the 'new' operator.");
+				return Reflect.construct(NE, [env.sub(url), o], new.target);
+			};
+			h.disguise(ES, NE);
+			ES.prototype = NE.prototype;
+			Object.setPrototypeOf(ES, NE);
+			Object.defineProperty(win, 'EventSource', { value: ES, writable: true, configurable: true, enumerable: false });
+		}
+	}
+
+	// Response.type as the page's origin would see it: the worker's answers
+	// are all same-origin to the browser
+	if (win.fetch && win.Response) {
+		const corsSet = new WeakSet();
+		const opaqueSet = new WeakSet();
+		const nFetch2 = win.fetch;
+		const RP = win.Request?.prototype;
+		const reqUrl = RP && Object.getOwnPropertyDescriptor(RP, 'url').get;
+		const reqMode = RP && Object.getOwnPropertyDescriptor(RP, 'mode').get;
+		const resUrl = Object.getOwnPropertyDescriptor(win.Response.prototype, 'url').get;
+		const crossOrigin = (u) => {
+			try {
+				const o = new URL(env.unwrap(u), env.baseHref()).origin;
+				return o !== env.origin() && /^https?:/.test(o);
+			} catch {
+				return false;
+			}
+		};
+		win.fetch = h.disguise(
+			function fetch(input, init) {
+				let mode = init?.mode;
+				let url = input;
+				if (RP && input instanceof win.Request) {
+					url = reqUrl.call(input);
+					mode ??= reqMode.call(input);
+				}
+				mode ??= 'cors';
+				const p = nFetch2.call(this, input, init);
+				if (mode === 'no-cors') {
+					if (!crossOrigin(String(url))) return p;
+					return p.then(() => {
+						const e = win.Response.error();
+						opaqueSet.add(e);
+						return e;
+					});
+				}
+				if (mode !== 'cors') return p;
+				return p.then((r) => {
+					if (crossOrigin(resUrl.call(r) || String(url))) corsSet.add(r);
+					return r;
+				});
+			},
+			nFetch2,
+		);
+		accessor(h, win.Response.prototype, 'type', function (g) {
+			if (opaqueSet.has(this)) return 'opaque';
+			if (corsSet.has(this)) return 'cors';
+			return g.call(this);
+		});
+	}
+
 	// a synchronous question to the service worker
 	const ask = (op, params) => {
 		try {

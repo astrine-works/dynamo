@@ -113,6 +113,23 @@ export function installGlobals(env) {
 	hidden(win, '$dy$eval', { value: env.evalFn, writable: true });
 	hidden(win, '$dy$e', { value: (x) => (typeof x === 'string' ? env.rw.js(x) : x) });
 	hidden(win, '$dy$m', { value: env.meta });
+	// window[k], document[k]: the names the rewriter would have swapped
+	hidden(win, '$dy$k', {
+		value: (k) => {
+			if (typeof k !== 'string') return k;
+			switch (k) {
+				case 'location':
+					return '$dy$loc$';
+				case 'top':
+					return '$dy$top';
+				case 'eval':
+					return '$dy$eval';
+				case 'postMessage':
+					return env.pmSym ?? k;
+			}
+			return k;
+		},
+	});
 
 	const KEYP = env.KEY;
 	// x.location / x.top / x.eval for any x

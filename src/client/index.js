@@ -19,6 +19,16 @@ function boot() {
 	const g = self;
 	const isWindow = typeof g.window !== 'undefined' && g.window === g;
 	let cfg;
+	const adopt = isWindow ? g.$dy$adopt : null;
+	if (adopt) {
+		// evaluated by a parent's runtime into this about:blank realm, so
+		// every function the runtime makes belongs to this realm
+		try {
+			delete g.$dy$adopt;
+		} catch {}
+		if (!g[KEY]) install(g, adopt.cfg, adopt.parent);
+		return;
+	}
 	if (isWindow) {
 		const s = g.document.currentScript;
 		try {
@@ -79,6 +89,27 @@ export function install(win, cfg, parentEnv) {
 	} catch {}
 	win[KEY] = env;
 	Object.defineProperty(win, KEY, { enumerable: false });
+
+	// a realm the service worker does not control (about:blank, srcdoc,
+	// blob: documents and workers in Chrome) gets every URL rewritten
+	env.controlled = isWindow ? !!env.swc : !/^(?:blob|data):/.test(cfg.u ?? '');
+	/** the proxy form of any URL a request from here would go to */
+	env.sub = (u) => {
+		let r;
+		try {
+			r = new URL(String(u), env.baseHref());
+		} catch {
+			return u;
+		}
+		if (r.protocol !== 'http:' && r.protocol !== 'https:') return u;
+		if (r.origin === proxyOrigin) {
+			if (r.pathname.startsWith(cfg.b)) return r.href;
+			const o = env.origin();
+			if (o === 'null') return u;
+			r = new URL(o + r.pathname + r.search + r.hash);
+		}
+		return codec.encode(r);
+	};
 
 	// --- where this realm is -------------------------------------------------
 	let opaque = false;
@@ -143,10 +174,14 @@ export function install(win, cfg, parentEnv) {
 		return u;
 	};
 	const fullRe = new RegExp(`${codec.full.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}([^/?#\\s"'\`)<>]+)`, 'g');
-	env.unwrapAll = (s) =>
-		typeof s === 'string' && s.indexOf(codec.full) !== -1
-			? s.replace(fullRe, (m, t) => codec.untoken(t) ?? m)
-			: s;
+	// root-relative URLs resolved against the proxy's own origin (outside dynamo's directory)
+	const rootRe = new RegExp(`${proxyOrigin.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?=/(?!${cfg.b.slice(1).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}))`, 'g');
+	env.unwrapAll = (s) => {
+		if (typeof s !== 'string' || s.indexOf(proxyOrigin) === -1) return s;
+		s = s.replace(fullRe, (m, t) => codec.untoken(t) ?? m);
+		const o = env.origin();
+		return o === 'null' ? s : s.replace(rootRe, o);
+	};
 	env.baseHref = () => {
 		if (!isWindow) return env.href();
 		try {
@@ -366,8 +401,29 @@ export function install(win, cfg, parentEnv) {
 			if (w[KEY] || w === win) return;
 			const href = w.location.href;
 			if (codec.isProxied(href)) return; // its own runtime will boot
-			install(w, { ...cfg, u: href, c: undefined }, env);
+			const src = env.runtimeSource();
+			const next = { ...env.cfg, u: href, c: undefined };
+			if (src) {
+				Object.defineProperty(w, '$dy$adopt', { value: { cfg: next, parent: env }, configurable: true });
+				// the child's own eval, before anything can have replaced it
+				w.eval(src);
+			}
+			if (!w[KEY]) install(w, next, env);
 		} catch {}
+	};
+	// the runtime's own source, to evaluate in children (from the HTTP cache)
+	let source = parentEnv?.runtimeSource?.() ?? null;
+	env.runtimeSource = () => {
+		if (source === null && isWindow) {
+			source = '';
+			try {
+				const x = new win.XMLHttpRequest();
+				x.open('GET', env.cfg.s ?? `${proxyOrigin}${env.base}client.js`, false);
+				x.send();
+				if (x.status === 200) source = x.responseText;
+			} catch {}
+		}
+		return source;
 	};
 
 	// --- the pieces ----------------------------------------------------------------

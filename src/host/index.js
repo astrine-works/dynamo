@@ -85,6 +85,9 @@ export class Dynamo {
 			const u = f.url;
 			if (u) for (const fn of listeners) fn(u);
 		});
+		window.addEventListener('message', (e) => {
+			if (e.source === iframe.contentWindow && e.data?.dynamo === 'url') for (const fn of listeners) fn(e.data.url);
+		});
 		// a proxied page that navigates its "top" sends the host here: keep it in the frame
 		if (window.navigation) {
 			window.navigation.addEventListener('navigate', (e) => {

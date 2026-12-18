@@ -306,6 +306,36 @@ export function installMisc(env) {
 		});
 	}
 
+	// tell the host page where the proxied top is now (same-document
+	// navigations fire no load event in the host's iframe)
+	if (env.isTop()) {
+		const host = env.realParent();
+		let last = '';
+		const tell = () => {
+			const u = env.href();
+			if (u === last || host === win) return;
+			last = u;
+			try {
+				nPost.call(host, { dynamo: 'url', url: u, title: win.document.title }, '*');
+			} catch {}
+		};
+		win.addEventListener('popstate', tell);
+		win.addEventListener('hashchange', tell);
+		win.navigation?.addEventListener('navigatesuccess', tell);
+		const nPush = HP.pushState;
+		const nReplace = HP.replaceState;
+		HP.pushState = h.disguise(function (...a) {
+			const r = nPush.apply(this, a);
+			tell();
+			return r;
+		}, nPush);
+		HP.replaceState = h.disguise(function (...a) {
+			const r = nReplace.apply(this, a);
+			tell();
+			return r;
+		}, nReplace);
+	}
+
 	installErrors(env);
 
 	// --- what timings and computed styles say about URLs ------------------------------
@@ -315,10 +345,17 @@ export function installMisc(env) {
 	});
 	const CSD = win.CSSStyleDeclaration?.prototype;
 	if (CSD) {
-		const fix = (v) => (typeof v === 'string' && v.indexOf(codec.full) !== -1 ? env.unwrapAll(v) : v);
+		const fix = (v) => (typeof v === 'string' && (v.indexOf(codec.full) !== -1 || v.indexOf(win.location.origin) !== -1) ? env.unwrapAll(v) : v);
 		method(h, CSD, 'getPropertyValue', function (n, p) {
 			return fix(n.call(this, p));
 		});
+		// (Chrome keeps the named properties on CSSStyleProperties now)
+		const CSP = win.CSSStyleProperties?.prototype;
+		if (CSP)
+			for (const p of ['background', 'backgroundImage', 'background-image', 'borderImage', 'borderImageSource', 'border-image-source', 'listStyle', 'listStyleImage', 'list-style-image', 'content', 'cursor', 'mask', 'maskImage', 'mask-image', 'webkitMaskImage'])
+				accessor(h, CSP, p, function (g) {
+					return fix(g.call(this));
+				});
 		for (const p of ['background', 'backgroundImage', 'background-image', 'borderImage', 'borderImageSource', 'border-image-source', 'listStyle', 'listStyleImage', 'list-style-image', 'content', 'cursor', 'mask', 'maskImage', 'mask-image', 'webkitMaskImage', 'cssText'])
 			accessor(h, CSD, p, function (g) {
 				return fix(g.call(this));

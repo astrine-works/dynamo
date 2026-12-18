@@ -19,12 +19,13 @@
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { request as httpRequest, Agent as HttpAgent } from 'node:http';
 import { request as httpsRequest, Agent as HttpsAgent } from 'node:https';
-import { lookup as dnsLookup } from 'node:dns';
+import dns from 'node:dns';
 import { isIP } from 'node:net';
 import { brotliCompressSync, gzipSync, constants as zc } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { join, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createCodec } from '../src/shared/url.js';
 
 export const distPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
 
@@ -99,9 +100,16 @@ export function dynamo(opts = {}) {
 	const allowPrivate = !!opts.allowPrivate;
 	const dist = opts.dist ?? distPath;
 	const timeout = opts.timeout ?? 30000;
+	const prefix = `${base}~/`;
+	const codecs = new Map();
+	const codecFor = (codec) => {
+		let c = codecs.get(codec);
+		if (!c) codecs.set(codec, (c = createCodec({ prefix, origin: 'http://dynamo.invalid', codec })));
+		return c;
+	};
 	const agentOpts = { keepAlive: true, maxSockets: 256, keepAliveMsecs: 15000, scheduling: 'lifo' };
 	const lookup = (host, o, cb) =>
-		dnsLookup(host, o, (err, addr, family) => {
+		dns.lookup(host, o, (err, addr, family) => {
 			if (err) return cb(err);
 			const list = Array.isArray(addr) ? addr : [{ address: addr, family }];
 			if (!allowPrivate && list.some((x) => isPrivate(x.address))) {
@@ -180,7 +188,7 @@ export function dynamo(opts = {}) {
 		res.end(message);
 	}
 
-	function relay(req, res, target) {
+	function relay(req, res, target, direct = false) {
 		let url;
 		try {
 			url = new URL(target);
@@ -199,8 +207,15 @@ export function dynamo(opts = {}) {
 			if (k === 'cookie' && headers.cookie) headers.cookie += `; ${v}`;
 			else headers[k] = String(v);
 		};
-		for (const [k, v] of parseMeta(req.headers['x-dy'])) add(k, v);
-		for (const [k, v] of parseMeta(req.headers['x-dy-n'])) add(k, v);
+		if (direct) {
+			// a request no service worker saw: what the browser sent, minus what
+			// describes the proxy
+			for (const h of ['accept', 'range', 'content-type', 'accept-language', 'user-agent', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform'])
+				if (req.headers[h]) add(h, req.headers[h]);
+		} else {
+			for (const [k, v] of parseMeta(req.headers['x-dy'])) add(k, v);
+			for (const [k, v] of parseMeta(req.headers['x-dy-n'])) add(k, v);
+		}
 		// what the browser itself knows best
 		if (!headers['user-agent'] && req.headers['user-agent']) headers['user-agent'] = req.headers['user-agent'];
 		if (!headers['accept-language'] && req.headers['accept-language'])
@@ -245,7 +260,20 @@ export function dynamo(opts = {}) {
 			out['x-dy-h'] = encodeURIComponent(JSON.stringify(raw));
 			if (r.statusMessage) out['x-dy-st'] = encodeURIComponent(r.statusMessage);
 			let code = status;
-			if ((status >= 300 && status < 400 && !(status === 304 && browserConditional)) || status < 200) {
+			if (direct) {
+				delete out['x-dy-h'];
+				delete out['x-dy-st'];
+				if (status >= 300 && status < 400 && status !== 304) {
+					const loc = r.headers.location;
+					let to = null;
+					try {
+						to = loc ? codecFor('plain').path(new URL(loc, url)) : null;
+					} catch {}
+					r.resume();
+					res.writeHead(to ? 302 : 502, to ? { location: to, 'cache-control': 'no-store' } : {});
+					return res.end();
+				}
+			} else if ((status >= 300 && status < 400 && !(status === 304 && browserConditional)) || status < 200) {
 				out['x-dy-status'] = String(status);
 				code = 200;
 			}
@@ -342,6 +370,26 @@ export function dynamo(opts = {}) {
 		if (name === 'r') {
 			const params = new URLSearchParams(q === -1 ? '' : u.slice(q + 1));
 			relay(req, res, params.get('u'));
+			return true;
+		}
+		if (u.startsWith(prefix)) {
+			// a proxied URL the service worker did not answer: a document
+			// opened before the worker was installed, or a request from a
+			// context it does not control (about:blank, srcdoc, blob:)
+			if (req.headers['sec-fetch-mode'] === 'navigate') {
+				res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+				res.end(
+					`<!doctype html><meta charset="utf-8"><title>Loading…</title><script>navigator.serviceWorker.register(${JSON.stringify(`${base}sw.js`)},{scope:${JSON.stringify(prefix)}}).then(()=>navigator.serviceWorker.ready).then(()=>location.reload())</script>`,
+				);
+				return true;
+			}
+			let real = null;
+			for (const c of ['plain', 'xor']) if ((real = codecFor(c).decode(u)) !== null) break;
+			if (real === null) {
+				res.writeHead(404).end();
+				return true;
+			}
+			relay(req, res, real, true);
 			return true;
 		}
 		if (req.method === 'GET' || req.method === 'HEAD') return serveFile(req, res, name, q !== -1 && u.includes('v=', q));

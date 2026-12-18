@@ -1,6 +1,6 @@
 // The DOM: URL reflection, navigation attributes, markup sinks, script text,
 // documents and frames.
-import { refresh, SANDBOX_MARK } from '../shared/html.js';
+import { refresh, SANDBOX_MARK, srcset, css } from '../shared/html.js';
 import { KEY, accessor, method } from './core.js';
 
 // navigation attributes (written in proxy form, read back as written)
@@ -17,6 +17,20 @@ const NAV = {
 	embed: ['src'],
 };
 const FRAMES = new Set(['iframe', 'frame', 'object', 'embed']);
+// subresource attributes, rewritten only where no service worker sees requests
+const SUB = {
+	img: ['src', 'srcset'],
+	source: ['src', 'srcset'],
+	script: ['src'],
+	video: ['src', 'poster'],
+	audio: ['src'],
+	track: ['src'],
+	input: ['src'],
+	link: ['href'],
+	image: ['href'],
+	use: ['href'],
+	body: ['background'],
+};
 
 export function installDom(env) {
 	const { win, h, rw, codec } = env;
@@ -58,19 +72,55 @@ export function installDom(env) {
 		if (FRAMES.has(tag)) {
 			const t = v.trim();
 			if (/^data:/i.test(t)) return `${codec.full}!/data?u=${encodeURIComponent(t)}`;
+			if (/^blob:/i.test(t)) return blobDocument(t);
 		}
 		return rw.nav(v, env.baseHref(), tag) ?? v;
 	};
-	const fragment = (html) => rw.fragment(String(html), env.baseHref());
-	const srcdocMarkup = (html) =>
-		rw.document('about:srcdoc', {}).constructor
-			? srcdocRewrite(String(html))
-			: String(html);
-	const srcdocRewrite = (html) => {
-		const cfg = JSON.stringify({ ...env.cfg, u: 'about:srcdoc', base: env.baseHref(), c: undefined, r: undefined, t: 0 });
-		const inject = `<script src="${env.cfg.s ?? `${win.location.origin}${env.base}client.js`}" data-dy="${cfg.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"></script>`;
-		const r = rw.document('about:srcdoc', { inject });
-		return r.write(html) + r.end();
+	// a blob: document would load with no runtime and no worker: read it,
+	// rewrite it whole, and load that instead
+	const blobs = new Map();
+	const blobDocument = (url) => {
+		const known = blobs.get(url);
+		if (known) return known;
+		try {
+			const x = new win.XMLHttpRequest();
+			x.open('GET', url, false);
+			x.send();
+			const type = x.getResponseHeader('content-type') ?? '';
+			if (!/html|xml/i.test(type)) return url;
+			const r = rw.document(url, { inject: injectTag({ u: 'about:blank', base: env.baseHref(), r: env.href() }), full: true });
+			const html = r.write(x.responseText) + r.end();
+			const out = win.URL.createObjectURL(new win.Blob([html], { type }));
+			blobs.set(url, out);
+			return out;
+		} catch {
+			return url;
+		}
+	};
+	const injectTag = (extra) => {
+		const cfg = JSON.stringify({ ...env.cfg, c: undefined, ...extra });
+		return `<script src="${env.cfg.s ?? `${win.location.origin}${env.base}client.js`}" data-dy="${cfg.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"></script>`;
+	};
+	env.injectTag = injectTag;
+	// the document a frame's javascript: URL evaluates to
+	Object.defineProperty(win, '$dy$jsr', {
+		value: (v) => {
+			if (typeof v !== 'string') return v;
+			const r = rw.document('about:blank', { inject: injectTag({ u: 'about:blank', base: env.baseHref() }), full: true });
+			return r.write(v) + r.end();
+		},
+		configurable: false,
+		enumerable: false,
+	});
+	const fragment = (html) => rw.fragment(String(html), env.baseHref(), !env.controlled);
+	// a srcdoc document: rewritten whole (no worker controls it), with the
+	// runtime, its base and referrer the creator's
+	const srcdocMarkup = (html) => {
+		const r = rw.document('about:srcdoc', {
+			inject: injectTag({ u: 'about:srcdoc', base: env.baseHref(), r: env.href(), t: 0 }),
+			full: true,
+		});
+		return r.write(String(html)) + r.end();
 	};
 
 	/** an attribute's value on the way in */
@@ -89,6 +139,8 @@ export function installDom(env) {
 			return refresh(String(value), (u) => rw.nav(u, env.baseHref()));
 		if (tag === 'meta' && n === 'http-equiv' && /content-security-policy/i.test(String(value))) return 'x-dy-csp';
 		if (tag === 'script' && n === 'integrity') return '';
+		if (!env.controlled && SUB[tag]?.includes(n)) return n === 'srcset' ? srcset(String(value), (u) => env.sub(u)) : env.sub(value);
+		if (!env.controlled && n === 'style') return css(String(value), (u) => env.sub(u));
 		return value;
 	};
 	/** and on the way out */
@@ -205,6 +257,35 @@ export function installDom(env) {
 			},
 		);
 	}
+	if (!env.controlled) {
+		for (const [iface, props] of [
+			['HTMLImageElement', ['src', 'srcset']],
+			['HTMLSourceElement', ['src', 'srcset']],
+			['HTMLScriptElement', ['src']],
+			['HTMLLinkElement', ['href']],
+			['HTMLMediaElement', ['src']],
+			['HTMLVideoElement', ['poster']],
+			['HTMLTrackElement', ['src']],
+			['HTMLInputElement', ['src']],
+		]) {
+			const P = win[iface]?.prototype;
+			if (!P) continue;
+			for (const p of props)
+				accessor(
+					h,
+					P,
+					p,
+					function (g) {
+						const v = g.call(this);
+						return p === 'srcset' ? srcset(v, (u) => rw.unnav(u, origin())) : unwrap(v);
+					},
+					function (s, v) {
+						s.call(this, p === 'srcset' ? srcset(String(v), (u) => env.sub(u)) : env.sub(v));
+					},
+				);
+		}
+	}
+
 	// a.hostname, a.pathname, ... of the real URL
 	for (const iface of ['HTMLAnchorElement', 'HTMLAreaElement']) {
 		const P = win[iface]?.prototype;
@@ -343,7 +424,7 @@ export function installDom(env) {
 	const writer = (doc) => {
 		let w = writers.get(doc);
 		if (!w) {
-			w = rw.document(env.baseHref(), { inject: '' });
+			w = rw.document(env.baseHref(), { inject: '', full: !env.controlled });
 			writers.set(doc, w);
 		}
 		return w;
@@ -445,6 +526,10 @@ export function installDom(env) {
 			s.call(this, isScript(this) ? rw.js(String(v)) : v);
 		},
 	);
+	accessor(h, N, 'nodeValue', function (g) {
+		const v = g.call(this);
+		return typeof v === 'string' && v.indexOf('$dy$') !== -1 && isScript(this.parentNode) ? rw.unjs(v) : v;
+	});
 	accessor(h, win.CharacterData.prototype, 'data', function (g) {
 		const v = g.call(this);
 		return v.indexOf('$dy$') !== -1 && isScript(this.parentNode) ? rw.unjs(v) : v;

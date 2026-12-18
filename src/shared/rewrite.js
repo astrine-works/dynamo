@@ -8,6 +8,14 @@ import { rewriteJs, unrewriteJs } from './js.js';
 const STRIP = /[\t\n\r]/g;
 const TRIM = /^[\u0000- ]+|[\u0000- ]+$/g;
 const SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+const FRAMEISH = new Set(['iframe', 'frame', 'object', 'embed']);
+const safeDecode = (s) => {
+	try {
+		return decodeURIComponent(s);
+	} catch {
+		return s;
+	}
+};
 
 /**
  * @param {ReturnType<import('./url.js').createCodec>} codec
@@ -28,8 +36,19 @@ export function createRewriter(codec, opts = {}) {
 			const scheme = m[1].toLowerCase();
 			if (scheme === 'javascript') {
 				const code = v.slice(m[0].length);
+				if (kind && FRAMEISH.has(kind)) {
+					// a frame's javascript: URL makes a document of its result:
+					// run it through the runtime so that document is rewritten too
+					// (the browser percent-decodes the URL first, and # would end it)
+					const json = JSON.stringify(rewriteJs(safeDecode(code))).replace(/%/g, '%25').replace(/#/g, '%23');
+					return `javascript:$dy$jsr(eval(${json}))`;
+				}
 				const r = rewriteJs(code);
 				return r === code ? null : `javascript:${r}`;
+			}
+			if (scheme === 'data' && kind && FRAMEISH.has(kind) && /^data:\s*text\/html/i.test(v)) {
+				// a data: document, served (and rewritten) by the worker
+				return `${codec.full}!/data?u=${encodeURIComponent(v)}`;
 			}
 			if (scheme !== 'http' && scheme !== 'https') return null;
 			if (v.startsWith(origin)) return null; // already ours
@@ -59,7 +78,13 @@ export function createRewriter(codec, opts = {}) {
 	/** a navigation attribute's value as the page wrote it, from its proxy form */
 	function unnav(value, docOrigin) {
 		if (typeof value !== 'string') return value;
+		if (value.startsWith('javascript:$dy$jsr(eval(')) {
+			try {
+				return `javascript:${unrewriteJs(JSON.parse(safeDecode(value.slice(24, -2))))}`;
+			} catch {}
+		}
 		if (value.startsWith('javascript:')) return `javascript:${unrewriteJs(value.slice(11))}`;
+		if (value.startsWith(`${codec.full}!/data?u=`)) return safeDecode(value.slice(codec.full.length + 9));
 		if (value.startsWith(codec.full)) return codec.decode(value) ?? value;
 		if (value.startsWith(protoRel)) {
 			const r = codec.decode(value.slice(2 + host.length));
@@ -87,13 +112,16 @@ export function createRewriter(codec, opts = {}) {
 			url,
 			nav,
 			js: rewriteJs,
+			full: !!extra?.full,
+			// a srcdoc document is never controlled by the worker: full mode
 			srcdoc: (html, base) =>
 				rewriteHtml(html, {
 					url: base,
 					nav,
 					js: rewriteJs,
+					full: true,
 					srcdoc: ctx.srcdoc,
-					inject: opts.inject ? opts.inject('about:srcdoc', { base, ...extra }) : '',
+					inject: opts.inject ? opts.inject('about:srcdoc', { base, r: url, ...extra, full: undefined, inject: undefined }) : '',
 				}),
 			inject: extra?.inject ?? (opts.inject ? opts.inject(url, extra) : ''),
 		};
@@ -111,9 +139,13 @@ export function createRewriter(codec, opts = {}) {
 		document(url, extra) {
 			return new HtmlRewriter(htmlContext(url, extra));
 		},
-		/** one-shot rewrite of a fragment (no injection) */
-		fragment(html, base) {
-			return rewriteHtml(html, { ...htmlContext(base, { inject: '' }), inject: '' });
+		/** one-shot rewrite of a fragment (no injection); full: every URL */
+		fragment(html, base, full) {
+			return rewriteHtml(html, { ...htmlContext(base, { inject: '', full }), inject: '' });
+		},
+		/** a URL a document no worker controls asks for */
+		sub(value, base) {
+			return nav(value, base, 'sub');
 		},
 		SANDBOX_MARK,
 	};

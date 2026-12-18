@@ -1,4 +1,5 @@
-import { CookieJar } from '../shared/cookie.js';
+import { CookieJar, site } from '../shared/cookie.js';
+import { KEY } from './core.js';
 // Storage: every proxied site shares the proxy's real origin, so each
 // storage API gets a partition per emulated origin.
 import { accessor, method, domException } from './core.js';
@@ -7,7 +8,46 @@ const SEP = '\u0001';
 
 export function installStorage(env) {
 	const { win, h, codec } = env;
-	const pfx = () => env.origin() + SEP;
+	// Chrome partitions storage by the top-level site and whether any
+	// ancestor is cross-site; so does this
+	const siteOf = (o) => {
+		try {
+			const u = new URL(o);
+			return `${u.protocol}//${site(u.hostname)}`;
+		} catch {
+			return o;
+		}
+	};
+	const context = () => {
+		const own = siteOf(env.origin());
+		let topSite = own;
+		let cross = false;
+		let w = win;
+		for (let i = 0; i < 64; i++) {
+			const e = w[KEY];
+			if (!e || e.isTop()) break;
+			w = e.realParent();
+			const s = siteOf(w[KEY].origin());
+			if (s !== own) cross = true;
+			topSite = s;
+		}
+		return { own, topSite, cross };
+	};
+	let ctxCache = null;
+	let ctxFor = null;
+	const pfx = () => {
+		const o = env.origin();
+		if (ctxFor !== o) {
+			ctxFor = o;
+			ctxCache = env.isWindow ? context() : null;
+		}
+		if (!ctxCache || (ctxCache.topSite === ctxCache.own && !ctxCache.cross)) return o + SEP;
+		return `${o}^${ctxCache.topSite}${ctxCache.cross ? '!' : ''}${SEP}`;
+	};
+	env.crossSite = () => {
+		pfx();
+		return !!ctxCache && ctxCache.cross;
+	};
 	const NativeBC = win.BroadcastChannel;
 	const deny = (what) =>
 		domException(win, `Failed to read the '${what}' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.`, 'SecurityError');
@@ -285,7 +325,7 @@ export function installStorage(env) {
 			if (ck.stale !== undefined) return ck.stale;
 			ck.sync();
 			try {
-				return ck.jar.header(cookieUrl(), { http: false, sameSite: 'strict' });
+				return ck.jar.header(cookieUrl(), { http: false, sameSite: env.crossSite() ? 'none' : 'strict' });
 			} catch {
 				return '';
 			}
@@ -302,7 +342,7 @@ export function installStorage(env) {
 					for (const part of ck.stale.split('; ')) if (part && !ck.jar.header(url, { http: false }).includes(part)) ck.jar.set(part, url, { http: false });
 					ck.stale = undefined;
 				}
-				ck.jar.set(line, url, { http: false });
+				if (!ck.jar.set(line, url, { http: false, sameSiteContext: env.crossSite() ? 'none' : 'strict' })) return;
 			} catch {
 				return;
 			}

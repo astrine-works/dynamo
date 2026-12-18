@@ -12,6 +12,8 @@
 //   import.meta     (module URL of a proxied module)       -> $dy$m(import.meta)
 //   x.postMessage   (the sender must be the caller's realm) -> x[$dy$pm]
 //   postMessage     (the global function)                  -> $dy$post
+//   window[k]       (and document/self/globalThis: a computed name could
+//                    be one of the above)                  -> window[$dy$k(k)]
 //
 // The scanner never walks the script char by char. V8's regex engine jumps
 // straight to the next quote, slash or one of the four trigger words; strings,
@@ -31,6 +33,7 @@ export const NAMES = {
 	evalCall: '$dy$e',
 	meta: '$dy$m',
 	pm: '$dy$pm',
+	key: '$dy$k',
 	post: '$dy$post',
 };
 
@@ -66,9 +69,12 @@ const R_MID = 4; // }...${
 const R_TAIL = 5; // }...`
 
 // outside a template expression we never need braces
-const JUMP = /["'`/]|\b(?:location|top|eval|import|postMessage)\b/g;
-const JUMP_TPL = /["'`/{}]|\b(?:location|top|eval|import|postMessage)\b/g;
-
+// (window & co. only matter right before a `[`)
+const JUMP9 = /["'`/]|\b(?:location|top|eval|import|postMessage|(?:window|document|self|globalThis)(?=\s*\[))\b/g;
+const JUMP9_TPL = /["'`/{}]|\b(?:location|top|eval|import|postMessage|(?:window|document|self|globalThis)(?=\s*\[))\b/g;
+const JUMP = JUMP9;
+const JUMP_TPL = JUMP9_TPL;
+const KEY_CLOSE = ')/*$dy$k*/';
 const REGEX_WORDS = new Set([
 	'return',
 	'typeof',
@@ -97,8 +103,10 @@ const WINDOWISH = new Set([
 ]);
 
 /** cheap test: could this source need rewriting at all? */
-export const mayNeedRewrite = (src) =>
-	/\b(?:location|top|eval|import|postMessage)\b/.test(src);
+export const mayNeedRewrite = (src) => {
+	JUMP9.lastIndex = 0;
+	return /\b(?:location|top|eval|import|postMessage|(?:window|document|self|globalThis)\s*\[)/.test(src);
+};
 
 let rS = new Int32Array(1024);
 let rE = new Int32Array(1024);
@@ -136,14 +144,15 @@ export function rewriteJs(src) {
 	let ePos = null;
 	let eEnd;
 	let eStr;
-	// ) positions of direct eval calls still to be closed (innermost last)
+	// ) / ] positions of wrappers still to be closed (innermost last)
 	const closes = [];
+	const closeKinds = [];
 	const edit = (a, b, str) => {
 		while (closes.length && closes[closes.length - 1] <= a) {
 			const c = closes.pop();
 			ePos.push(c);
 			eEnd.push(c);
-			eStr.push(EVAL_CLOSE);
+			eStr.push(closeKinds.pop());
 		}
 		if (ePos === null) {
 			ePos = [];
@@ -385,21 +394,43 @@ export function rewriteJs(src) {
 		// a trigger word ending at `end`
 		let a;
 		let w;
-		if (c === 110) {
-			a = end - 8;
-			w = 1; // location
-		} else if (c === 112) {
-			a = end - 3;
-			w = 2; // top
-		} else if (c === 108) {
-			a = end - 4;
-			w = 3; // eval
-		} else if (c === 101) {
-			a = end - 11;
-			w = 5; // postMessage
-		} else {
-			a = end - 6;
-			w = 4; // import
+		switch (c) {
+			case 110: // locatio(n)
+				a = end - 8;
+				w = 1;
+				break;
+			case 112: // to(p)
+				a = end - 3;
+				w = 2;
+				break;
+			case 108: // eva(l)
+				a = end - 4;
+				w = 3;
+				break;
+			case 101: // postMessag(e)
+				a = end - 11;
+				w = 5;
+				break;
+			case 119: // windo(w)
+				a = end - 6;
+				w = 6;
+				break;
+			case 102: // sel(f)
+				a = end - 4;
+				w = 6;
+				break;
+			case 115: // globalThi(s)
+				a = end - 10;
+				w = 6;
+				break;
+			default: // impor(t) / documen(t)
+				if (s.charCodeAt(end - 2) === 114) {
+					a = end - 6;
+					w = 4;
+				} else {
+					a = end - 8;
+					w = 6;
+				}
 		}
 		i = end;
 		// \b treats $ and \ (and non-ASCII letters) as boundaries; identifiers do not
@@ -417,7 +448,7 @@ export function rewriteJs(src) {
 		const c = closes.pop();
 		ePos.push(c);
 		eEnd.push(c);
-		eStr.push(EVAL_CLOSE);
+		eStr.push(closeKinds.pop());
 	}
 	let out = '';
 	let last = 0;
@@ -448,8 +479,27 @@ export function rewriteJs(src) {
 		return n;
 	}
 
-	// a trigger identifier at [a, b): 1 location, 2 top, 3 eval, 4 import
+	// a trigger identifier at [a, b): 1 location, 2 top, 3 eval, 4 import,
+	// 5 postMessage, 6 window/document/self/globalThis
 	function word(a, b, w) {
+		if (w === 6) {
+			// window[k]: only a computed member access matters
+			const k = nextSig(b);
+			if (s.charCodeAt(k) !== 91) return;
+			const j0 = back(a);
+			if (j0 >= 0 && backKind === 0 && s.charCodeAt(j0) === 46 && s.charCodeAt(j0 - 1) !== 46) return; // x.window[...]
+			const close = closeParen(k, 93);
+			if (close < 0) return;
+			const inner = s.slice(k + 1, close).trim();
+			// a plain number or a string that is not one of ours needs nothing
+			if (/^\d+$/.test(inner)) return;
+			if (/^(["'])[\w$-]*\1$/.test(inner) && !/^.(?:location|top|eval|postMessage).$/.test(inner)) return;
+			edit(k + 1, k + 1, `${NAMES.key}(`);
+			closes.push(close);
+			closeKinds.push(KEY_CLOSE);
+			i = k + 1;
+			return;
+		}
 		const j = back(a);
 		const pk = backKind;
 		const pc = j >= 0 ? s.charCodeAt(j) : -1;
@@ -539,6 +589,7 @@ export function rewriteJs(src) {
 				if (close > 0 && !(keyPos && s.charCodeAt(nextSig(close + 1)) === 123)) {
 					edit(nk + 1, nk + 1, `${NAMES.evalCall}(`);
 					closes.push(close);
+					closeKinds.push(EVAL_CLOSE);
 					i = nk + 1;
 				}
 				return;
@@ -656,7 +707,7 @@ export function rewriteJs(src) {
 	}
 	// the ) closing the ( at p, skipping strings, comments, templates and
 	// regex literals (a small local lexer: this only runs for direct eval)
-	function closeParen(p) {
+	function closeParen(p, closer = 41) {
 		let depth = 0;
 		let prev = 40;
 		for (let j = p; j < n; j++) {
@@ -704,7 +755,7 @@ export function rewriteJs(src) {
 				prev = d;
 			} else if (d === 41 || d === 93 || d === 125) {
 				depth--;
-				if (depth === 0) return d === 41 ? j : -1;
+				if (depth === 0) return d === closer ? j : -1;
 				prev = d;
 			} else if (!isWs(d)) prev = d;
 		}
@@ -713,7 +764,7 @@ export function rewriteJs(src) {
 }
 
 const UNDO =
-	/\$dy\$e\(|\)\/\*\$dy\$\*\/|\/\*\$dy\$\*\/:\$dy\$(?:loc\$|top|eval|post)|\$dy\$m\(import\.meta\)|\?\.\[\$dy\$pm\]|\[\$dy\$pm\]|\$dy\$loc\$|\$dy\$top|\$dy\$eval|\$dy\$post/g;
+	/\$dy\$k\(|\)\/\*\$dy\$k\*\/|\$dy\$e\(|\)\/\*\$dy\$\*\/|\/\*\$dy\$\*\/:\$dy\$(?:loc\$|top|eval|post)|\$dy\$m\(import\.meta\)|\?\.\[\$dy\$pm\]|\[\$dy\$pm\]|\$dy\$loc\$|\$dy\$top|\$dy\$eval|\$dy\$post/g;
 
 /** the source a rewritten script came from */
 export function unrewriteJs(s) {

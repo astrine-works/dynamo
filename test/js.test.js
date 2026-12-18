@@ -126,3 +126,20 @@ test('postMessage', () => {
 		assert.equal(unrewriteJs(rewriteJs(input)), input, input);
 	}
 });
+
+test('computed access on window-likes', () => {
+	const ck = [
+		['window[key].href', 'window[$dy$k(key)/*$dy$k*/].href'],
+		['document[k]', 'document[$dy$k(k)/*$dy$k*/]'],
+		['window[0]', 'window[0]'],
+		['window["foo"]', 'window["foo"]'],
+		['window["location"]', 'window[$dy$k("location")/*$dy$k*/]'],
+		['a.window[k]', 'a.window[k]'],
+		['var document = 1', 'var document = 1'],
+		['self[a[b]]', 'self[$dy$k(a[b])/*$dy$k*/]'],
+	];
+	for (const [input, expected] of ck) {
+		assert.equal(rewriteJs(input), expected, input);
+		assert.equal(unrewriteJs(rewriteJs(input)), input, input);
+	}
+});
