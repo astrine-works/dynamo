@@ -98,6 +98,22 @@ export function createWorkerLocation(env) {
  * The names the rewriter puts in scripts: $dy$loc$, $dy$top, $dy$eval as
  * globals and as members of any object, $dy$e and $dy$m as helpers.
  */
+// x.location = v on an object that is not a window: an ordinary assignment
+// (through a setter if x has one, an own property if not)
+function setPlain(o, name, v) {
+	let p = o;
+	while (p !== null) {
+		const d = Object.getOwnPropertyDescriptor(p, name);
+		if (d) {
+			if (d.set) return d.set.call(o, v);
+			if (!d.writable) return;
+			break;
+		}
+		p = Object.getPrototypeOf(p);
+	}
+	Object.defineProperty(o, name, { value: v, writable: true, enumerable: true, configurable: true });
+}
+
 export function installGlobals(env) {
 	const { win, h } = env;
 	const isWindow = env.isWindow;
@@ -163,7 +179,7 @@ export function installGlobals(env) {
 			function (v) {
 				const e = envOf(this);
 				if (e) return e.navigate(String(v), false);
-				Object.defineProperty(this, 'location', { value: v, writable: true, enumerable: true, configurable: true });
+				setPlain(this, 'location', v);
 			},
 			null,
 			'set location',
@@ -183,7 +199,7 @@ export function installGlobals(env) {
 			function (v) {
 				const e = envOf(this);
 				if (e) return;
-				Object.defineProperty(this, 'top', { value: v, writable: true, enumerable: true, configurable: true });
+				setPlain(this, 'top', v);
 			},
 			null,
 			'set top',
@@ -201,7 +217,7 @@ export function installGlobals(env) {
 		),
 		set: h.disguise(
 			function (v) {
-				Object.defineProperty(this, 'eval', { value: v, writable: true, enumerable: true, configurable: true });
+				setPlain(this, 'eval', v);
 			},
 			null,
 			'set eval',

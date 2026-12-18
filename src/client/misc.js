@@ -207,7 +207,7 @@ export function installMisc(env) {
 					return new URL(env.unwrap(t.url)).origin;
 				} catch {}
 			}
-			if (o === win.location.origin) return env.origin();
+			if (o === env.nativeLocation.origin) return env.origin();
 			return o;
 		});
 		accessor(h, ME, 'source', function (g) {
@@ -271,7 +271,7 @@ export function installMisc(env) {
 			try {
 				const u = new URL(dest);
 				if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
-				if (u.origin === win.location.origin) {
+				if (u.origin === env.nativeLocation.origin) {
 					if (u.pathname.startsWith(env.base)) return; // ours
 					real = env.origin() + u.pathname + u.search + u.hash; // an escaped root-relative URL
 				} else real = u.href;
@@ -343,9 +343,39 @@ export function installMisc(env) {
 	if (PE) accessor(h, PE, 'name', function (g) {
 		return env.unwrap(g.call(this));
 	});
+	// computed styles answer named properties through an interceptor, with
+	// no accessor to hook: their URLs are fixed on the way out instead
+	const nGCS = win.getComputedStyle;
+	if (nGCS) {
+		const views = new WeakMap();
+		const proxyOrigin = env.nativeLocation.origin;
+		win.getComputedStyle = h.disguise(
+			function getComputedStyle(...a) {
+				const cs = nGCS.apply(this, a);
+				let v = views.get(cs);
+				if (v) return v;
+				const bound = new Map();
+				v = new Proxy(cs, {
+					get(t, p) {
+						const r = Reflect.get(t, p, t);
+						if (typeof r === 'function') {
+							let b = bound.get(p);
+							if (!b) bound.set(p, (b = r.bind(t)));
+							return b;
+						}
+						return typeof r === 'string' && r.indexOf(proxyOrigin) !== -1 ? env.unwrapAll(r) : r;
+					},
+					set: (t, p, val) => Reflect.set(t, p, val, t),
+				});
+				views.set(cs, v);
+				return v;
+			},
+			nGCS,
+		);
+	}
 	const CSD = win.CSSStyleDeclaration?.prototype;
 	if (CSD) {
-		const fix = (v) => (typeof v === 'string' && (v.indexOf(codec.full) !== -1 || v.indexOf(win.location.origin) !== -1) ? env.unwrapAll(v) : v);
+		const fix = (v) => (typeof v === 'string' && (v.indexOf(codec.full) !== -1 || v.indexOf(env.nativeLocation.origin) !== -1) ? env.unwrapAll(v) : v);
 		method(h, CSD, 'getPropertyValue', function (n, p) {
 			return fix(n.call(this, p));
 		});

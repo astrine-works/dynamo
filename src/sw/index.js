@@ -153,8 +153,10 @@ async function route(e) {
 		real = cl.origin + url.slice(origin.length);
 	} else {
 		cl = await clientOf(e);
-		if (!cl && req.mode !== 'navigate') return fetch(req);
 		real = url;
+		// never the network directly: a client this worker can not place is
+		// treated as an opaque origin
+		if (!cl && req.mode !== 'navigate') cl = { url: '', origin: 'null', top: false };
 		// //host URLs resolve to http: under an http proxy; the page is https,
 		// where the browser itself would upgrade them
 		if (cl && real.startsWith('http:') && cl.origin.startsWith('https:')) real = `https:${real.slice(5)}`;
@@ -175,6 +177,11 @@ async function clientOf(e) {
 		const m = clientMeta.get(id);
 		if (m) return m;
 		const c = await sw.clients.get(id);
+		if (c && c.url.startsWith(`${origin}${prefix}!/data`)) {
+			const m2 = { url: new URL(c.url).searchParams.get('u') ?? '', origin: 'null', top: false };
+			clientMeta.set(id, m2);
+			return m2;
+		}
 		if (c) {
 			const r = codec.decode(c.url);
 			if (r) {

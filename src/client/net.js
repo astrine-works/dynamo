@@ -7,7 +7,6 @@ export function installNet(env) {
 	const unwrap = env.unwrap;
 
 	for (const [iface, prop] of [
-		['Response', 'url'],
 		['Request', 'url'],
 		['XMLHttpRequest', 'responseURL'],
 		['EventSource', 'url'],
@@ -17,6 +16,11 @@ export function installNet(env) {
 			return unwrap(g.call(this));
 		});
 	}
+	if (win.Response)
+		accessor(h, win.Response.prototype, 'url', function (g) {
+			const v = unwrap(g.call(this));
+			return env.blobOut ? env.blobOut(v) : v;
+		});
 	if (win.Request) {
 		accessor(h, win.Request.prototype, 'referrer', function (g) {
 			return unwrap(g.call(this));
@@ -122,7 +126,7 @@ export function installNet(env) {
 	const NWS = win.WebSocket;
 	if (NWS) {
 		const urls = new WeakMap();
-		const wsBase = `${win.location.origin.replace(/^http/, 'ws')}${env.base}w?`;
+		const wsBase = `${env.nativeLocation.origin.replace(/^http/, 'ws')}${env.base}w?`;
 		const WS = function WebSocket(url, protocols) {
 			if (!new.target) throw new win.TypeError("Failed to construct 'WebSocket': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
 			let u;
@@ -172,7 +176,7 @@ export function installNet(env) {
 		return x.responseText;
 	};
 	const workerUrl = (url, kind) => {
-		const s = String(url);
+		const s = env.blobIn(String(url));
 		let u;
 		try {
 			u = new URL(s, env.baseHref());
@@ -182,10 +186,10 @@ export function installNet(env) {
 		if (u.protocol === 'blob:' || u.protocol === 'data:') {
 			// code the service worker never sees: wrap it here
 			const code = syncText(u.href);
-			const cfg = { ...env.cfg, u: u.href, w: 1, c: '', ck: env.cookies?.jar.dump() ?? [], o: u.protocol === 'data:' ? 'null' : env.origin(), base: env.baseHref() };
-			const runtime = syncText(env.cfg.s ?? `${win.location.origin}${env.base}client.js`);
+			const cfg = { ...env.cfg, u: env.blobOut(u.href), w: 1, c: '', ck: env.cookies?.jar.dump() ?? [], o: u.protocol === 'data:' ? 'null' : env.origin(), base: env.baseHref() };
+			const runtime = syncText(env.cfg.s ?? `${env.nativeLocation.origin}${env.base}client.js`);
 			const blob = new win.Blob([`self.$dy$cfg=${JSON.stringify(cfg)};${runtime}\n${rw.js(code)}`], { type: 'text/javascript' });
-			return win.URL.createObjectURL(blob);
+			return env.blobIn(win.URL.createObjectURL(blob));
 		}
 		if (u.protocol !== 'http:' && u.protocol !== 'https:') return s;
 		if (u.origin !== env.origin())
@@ -337,6 +341,7 @@ export function installNet(env) {
 			if (to !== '') {
 				const u = env.resolve(to);
 				if (u.protocol === 'http:' || u.protocol === 'https:') to = codec.encode(u);
+				else if (u.protocol === 'blob:') to = env.blobIn(u.href);
 				else if (u.protocol === 'javascript:') to = `javascript:${rw.js(decodeURIComponent(u.href.slice(11)))}`;
 				else to = u.href;
 			}

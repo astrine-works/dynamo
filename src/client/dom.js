@@ -61,13 +61,14 @@ export function installDom(env) {
 			});
 		}
 		if (s.indexOf(SANDBOX_MARK) !== -1) s = s.split(SANDBOX_MARK).join('');
+		if (env.blobOutAll) s = env.blobOutAll(s);
 		return rw.unjs(s);
 	};
 	env.unHtml = unHtml;
 
 	// the proxy form of a navigation URL set on element `el`
 	const navValue = (el, value) => {
-		const v = String(value);
+		const v = env.blobIn(String(value));
 		const tag = el.localName;
 		if (FRAMES.has(tag)) {
 			const t = v.trim();
@@ -90,7 +91,7 @@ export function installDom(env) {
 			if (!/html|xml/i.test(type)) return url;
 			const r = rw.document(url, { inject: injectTag({ u: 'about:blank', base: env.baseHref(), r: env.href() }), full: true });
 			const html = r.write(x.responseText) + r.end();
-			const out = win.URL.createObjectURL(new win.Blob([html], { type }));
+			const out = env.blobIn(win.URL.createObjectURL(new win.Blob([html], { type })));
 			blobs.set(url, out);
 			return out;
 		} catch {
@@ -99,7 +100,7 @@ export function installDom(env) {
 	};
 	const injectTag = (extra) => {
 		const cfg = JSON.stringify({ ...env.cfg, c: undefined, ...extra });
-		return `<script src="${env.cfg.s ?? `${win.location.origin}${env.base}client.js`}" data-dy="${cfg.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"></script>`;
+		return `<script src="${env.cfg.s ?? `${env.nativeLocation.origin}${env.base}client.js`}" data-dy="${cfg.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"></script>`;
 	};
 	env.injectTag = injectTag;
 	// the document a frame's javascript: URL evaluates to
@@ -112,12 +113,12 @@ export function installDom(env) {
 		configurable: false,
 		enumerable: false,
 	});
-	const fragment = (html) => rw.fragment(String(html), env.baseHref(), !env.controlled);
+	const fragment = (html) => rw.fragment(env.blobInAll(String(html)), env.baseHref(), !env.controlled);
 	// a srcdoc document: rewritten whole (no worker controls it), with the
 	// runtime, its base and referrer the creator's
 	const srcdocMarkup = (html) => {
 		const r = rw.document('about:srcdoc', {
-			inject: injectTag({ u: 'about:srcdoc', base: env.baseHref(), r: env.href(), t: 0 }),
+			inject: injectTag({ u: 'about:srcdoc', base: env.baseHref(), r: env.origin() === 'null' ? '' : `${env.origin()}/`, t: 0 }),
 			full: true,
 		});
 		return r.write(String(html)) + r.end();
@@ -127,6 +128,7 @@ export function installDom(env) {
 	const attrIn = (el, name, value) => {
 		const tag = el.localName;
 		const n = name.toLowerCase();
+		if (typeof value === 'string' && value.indexOf('blob:') !== -1) value = n === 'srcset' || n === 'style' ? env.blobInAll(value) : env.blobIn(value);
 		if (n.charCodeAt(0) === 111 && n.charCodeAt(1) === 110 && n.length > 2) return rw.js(String(value));
 		const nav = NAV[tag];
 		if (nav && nav.includes(n)) return navValue(el, value);
@@ -146,6 +148,7 @@ export function installDom(env) {
 	/** and on the way out */
 	const attrOut = (el, name, value) => {
 		if (value === null || typeof value !== 'string') return value;
+		if (value.indexOf('blob:') !== -1) value = env.blobOutAll(value);
 		const n = name.toLowerCase();
 		if (value.indexOf('$dy$') !== -1 && n.startsWith('on')) return rw.unjs(value);
 		const tag = el.localName;
@@ -250,7 +253,7 @@ export function installDom(env) {
 			function (g) {
 				const v = g.call(this);
 				if (v.startsWith(`${codec.full}!/data?u=`)) return decodeURIComponent(v.slice(codec.full.length + 9));
-				return unwrap(v);
+				return env.blobOut(unwrap(v));
 			},
 			function (s, v) {
 				s.call(this, navValue(this, v));
@@ -431,7 +434,7 @@ export function installDom(env) {
 	};
 	for (const m of ['write', 'writeln']) {
 		method(h, D, m, function (n, ...parts) {
-			let s = parts.join('');
+			let s = env.blobInAll(parts.join(''));
 			if (m === 'writeln') s += '\n';
 			const out = writer(this).write(s);
 			const r = n.call(this, out);
@@ -514,6 +517,19 @@ export function installDom(env) {
 			s.call(this, isScript(this) && v !== null ? rw.js(String(v)) : v);
 		},
 	);
+	// Chrome gives scripts their own textContent/innerText (Trusted Types)
+	for (const p of ['textContent', 'innerText'])
+		accessor(
+			h,
+			S,
+			p,
+			function (g) {
+				return rw.unjs(g.call(this));
+			},
+			function (s, v) {
+				s.call(this, v === null ? v : rw.js(String(v)));
+			},
+		);
 	accessor(
 		h,
 		win.HTMLElement.prototype,

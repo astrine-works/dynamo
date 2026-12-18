@@ -92,6 +92,7 @@ const REGEX_WORDS = new Set([
 	'await',
 	'extends',
 ]);
+const WINDOWY = /win|frame|opener|parent|global/i;
 const WINDOWISH = new Set([
 	'window',
 	'self',
@@ -100,6 +101,9 @@ const WINDOWISH = new Set([
 	'top',
 	'frames',
 	'opener',
+	'contentWindow',
+	'defaultView',
+	'source',
 ]);
 
 /** cheap test: could this source need rewriting at all? */
@@ -516,13 +520,11 @@ export function rewriteJs(src) {
 			else if (w === 2) {
 				const o = s.charCodeAt(j - 1) === 63 ? j - 1 : j; // ?.
 				const q = back(o);
-				if (
-					q >= 0 &&
-					backKind === 0 &&
-					isId(s.charCodeAt(q)) &&
-					WINDOWISH.has(wordAt(q))
-				)
-					edit(a, b, NAMES.top);
+				if (q >= 0 && backKind === 0 && isId(s.charCodeAt(q))) {
+					const name = wordAt(q);
+					// window, self, parent... and names that say they hold one
+					if (WINDOWISH.has(name) || WINDOWY.test(name)) edit(a, b, NAMES.top);
+				}
 			}
 			return;
 		}

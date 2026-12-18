@@ -14,6 +14,7 @@ import { installDom } from './dom.js';
 import { installNet } from './net.js';
 import { installStorage } from './storage.js';
 import { installMisc } from './misc.js';
+import { installBlob } from './blob.js';
 
 function boot() {
 	const g = self;
@@ -207,7 +208,7 @@ export function install(win, cfg, parentEnv) {
 		if (u.protocol === 'javascript:') target = `javascript:${rw.js(decodeURIComponent(u.href.slice(11)))}`;
 		else if (u.protocol === 'http:' || u.protocol === 'https:') target = codec.encode(u);
 		else if (u.protocol === 'data:') target = `${codec.full}!/data?u=${encodeURIComponent(u.href)}`;
-		else target = u.href;
+		else target = env.blobIn ? env.blobIn(u.href) : u.href;
 		if (replace) nativeLocation.replace(target);
 		else nativeLocation.assign(target);
 	};
@@ -293,13 +294,27 @@ export function install(win, cfg, parentEnv) {
 	};
 	const locOwner = parentEnv?.locOwner ?? new WeakMap();
 	env.locOwner = locOwner;
+	// navigate another window from this realm, so the browser counts this
+	// document as the initiator (referrer, Sec-Fetch-Site)
+	env.navigateOther = (w, to, replace) => {
+		let u;
+		try {
+			u = env.resolve(String(to));
+		} catch {
+			throw domException(win, `Failed to set the 'href' property on 'Location': '${to}' is not a valid URL.`, 'SyntaxError');
+		}
+		const target = u.protocol === 'http:' || u.protocol === 'https:' ? codec.encode(u) : u.href;
+		const L = w.location;
+		if (replace) L.replace(target);
+		else L.assign(target);
+	};
 	const securityError = (what) =>
 		domException(win, `Blocked a frame with origin "${env.origin()}" from accessing a cross-origin frame${what ? ` (${String(what)})` : ''}.`, 'SecurityError');
 	function restrictedLocation(te) {
 		const o = Object.create(null);
 		return new Proxy(o, {
 			get(_, p) {
-				if (p === 'replace') return (u) => te.navigate(String(u), true);
+				if (p === 'replace') return (u) => env.navigateOther(te.win, u, true);
 				if (p === 'assign') return () => {
 					throw securityError('assign');
 				};
@@ -308,7 +323,7 @@ export function install(win, cfg, parentEnv) {
 			},
 			set(_, p, v) {
 				if (p === 'href') {
-					te.navigate(String(v), false);
+					env.navigateOther(te.win, v, false);
 					return true;
 				}
 				throw securityError(p);
@@ -373,7 +388,7 @@ export function install(win, cfg, parentEnv) {
 			},
 			set(_, p, v) {
 				if (p === 'location' || p === '$dy$loc$') {
-					te.navigate(String(v), false);
+					env.navigateOther(w, v, false);
 					return true;
 				}
 				throw securityError(p);
@@ -400,9 +415,14 @@ export function install(win, cfg, parentEnv) {
 		try {
 			if (w[KEY] || w === win) return;
 			const href = w.location.href;
-			if (codec.isProxied(href)) return; // its own runtime will boot
+			if (codec.isProxied(href)) {
+				// an HTML document boots its own runtime; an image, a PDF or a
+				// text document never gets one
+				const d = w.document;
+				if (/html|xml/i.test(d.contentType) && d.readyState === 'loading') return;
+			}
 			const src = env.runtimeSource();
-			const next = { ...env.cfg, u: href, c: undefined };
+			const next = { ...env.cfg, u: codec.decode(href) ?? href, c: undefined };
 			if (src) {
 				Object.defineProperty(w, '$dy$adopt', { value: { cfg: next, parent: env }, configurable: true });
 				// the child's own eval, before anything can have replaced it
@@ -441,6 +461,7 @@ export function install(win, cfg, parentEnv) {
 	);
 	env.meta = (m) => {
 		try {
+			if (m && typeof m.url === 'string' && m.url.startsWith('blob:') && env.blobOut) m.url = env.blobOut(m.url);
 			if (m && typeof m.url === 'string' && codec.isProxied(m.url)) {
 				const realUrl = codec.decode(m.url);
 				const resolve = m.resolve;
@@ -463,6 +484,7 @@ export function install(win, cfg, parentEnv) {
 	}
 	installDom(env);
 	installNet(env);
+	installBlob(env);
 	installStorage(env);
 	installMisc(env);
 

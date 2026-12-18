@@ -18,7 +18,8 @@ export function realm(win) {
 		disguise(fn, like, name) {
 			let src;
 			try {
-				src = like ? fnToString.call(like) : `function ${name ?? fn.name}() { [native code] }`;
+				// (like may itself be a disguised wrapper)
+				src = like ? (disguised.get(like) ?? fnToString.call(like)) : `function ${name ?? fn.name}() { [native code] }`;
 			} catch {
 				src = `function ${name ?? fn.name}() { [native code] }`;
 			}

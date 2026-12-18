@@ -121,7 +121,10 @@ export function createRewriter(codec, opts = {}) {
 					js: rewriteJs,
 					full: true,
 					srcdoc: ctx.srcdoc,
-					inject: opts.inject ? opts.inject('about:srcdoc', { base, r: url, ...extra, full: undefined, inject: undefined }) : '',
+					// (its referrer: the creator, cut to its origin as the default policy does for about:srcdoc)
+					inject: opts.inject
+						? opts.inject('about:srcdoc', { base, r: /^https?:/.test(url) ? `${new URL(url).origin}/` : '', ...extra, full: undefined, inject: undefined })
+						: '',
 				}),
 			inject: extra?.inject ?? (opts.inject ? opts.inject(url, extra) : ''),
 		};
