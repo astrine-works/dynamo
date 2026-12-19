@@ -10,7 +10,7 @@ const SEARCH = 'https://duckduckgo.com/?q=%s';
 
 export class Dynamo {
 	/**
-	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'auto' | 'http' | 'mux', directWebSockets?: string[] }} [opts]
+	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'auto' | 'http' | 'mux' | 'conduit', directWebSockets?: string[], conduit?: { wasm?: string, module?: string } }} [opts]
 	 */
 	constructor(opts = {}) {
 		this.base = opts.base ?? '/dynamo/';
@@ -23,8 +23,34 @@ export class Dynamo {
 		if (opts.transport && opts.transport !== 'auto') params.set('transport', opts.transport);
 		// hosts whose WebSockets the browser opens itself instead of the relay
 		if (opts.directWebSockets?.length) params.set('dws', opts.directWebSockets.join(','));
+		if (opts.transport === 'conduit') params.set('conduit', '1');
 		const q = params.size ? `?${params}` : '';
 		this.ready = Dynamo.register(`${this.base}sw.js${q}`, this.prefix);
+
+		if (opts.transport === 'conduit') {
+			const conduitReady = this.ready.then(async (reg) => {
+				const wispUrl = `${location.origin.replace(/^http/, 'ws')}${this.base}c`;
+				const workerUrl = `${this.base}conduit-worker.js`;
+				const worker = new SharedWorker(workerUrl, { type: 'module', name: 'dynamo-conduit' });
+				worker.port.start();
+				const config = { wisp: wispUrl, ...(opts.conduit || {}) };
+				worker.port.postMessage({ type: 'init', config });
+				await new Promise((resolve, reject) => {
+					const handler = (e) => {
+						if (e.data.type === 'ready') { worker.port.removeEventListener('message', handler); resolve(); }
+						else if (e.data.type === 'error') { worker.port.removeEventListener('message', handler); reject(new Error(e.data.error)); }
+					};
+					worker.port.addEventListener('message', handler);
+				});
+				// send a MessagePort to the service worker for fetch transport
+				const channel = new MessageChannel();
+				reg.active.postMessage({ dy: 'conduit', port: channel.port1 }, [channel.port1]);
+				this._conduitWorker = worker;
+				this._conduitPort = channel.port2;
+				return reg;
+			});
+			this.ready = conduitReady;
+		}
 	}
 
 	/** register the worker; resolves once it controls new navigations under the prefix */

@@ -23,6 +23,10 @@ await Promise.all([
 	build({ ...common, entryPoints: ['src/sw/index.js'], outfile: 'dist/sw.js', format: 'iife', define: { __CLIENT_VERSION__: JSON.stringify(version) } }),
 	build({ ...common, entryPoints: ['src/host/index.js'], outfile: 'dist/host.js', format: 'iife' }),
 	build({ ...common, entryPoints: ['src/host/index.js'], outfile: 'dist/host.mjs', format: 'esm' }),
+	// conduit: opt-in transport through epoxy-tls (SharedWorker + SW adapter + page bridge)
+	build({ ...common, entryPoints: ['src/conduit/worker.js'], outfile: 'dist/conduit-worker.js', format: 'esm', external: ['@mercuryworkshop/epoxy-tls', '@mercuryworkshop/epoxy-tls/*'] }),
+	build({ ...common, entryPoints: ['src/conduit/index.js'], outfile: 'dist/conduit-sw.js', format: 'esm' }),
+	build({ ...common, entryPoints: ['src/conduit/bridge.js'], outfile: 'dist/conduit-bridge.js', format: 'iife' }),
 ]);
 let total = 0;
 for (const f of ['client.js', 'sw.js', 'host.js']) {

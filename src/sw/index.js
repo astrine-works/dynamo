@@ -25,15 +25,18 @@ const prefix = `${base}~/`;
 const opts = Object.fromEntries(swUrl.searchParams);
 const codec = createCodec({ prefix, origin, codec: opts.codec || 'plain' });
 const clientUrl = `${origin}${base}client.js?v=${typeof __CLIENT_VERSION__ === 'string' ? __CLIENT_VERSION__ : Date.now()}`;
-const transport = createTransport({
+let transport = createTransport({
 	relay: `${origin}${base}r`,
 	mux: `${origin.replace(/^http/, 'ws')}${base}m`,
 	mode: opts.transport || 'auto',
 });
 
-const config = (extra) => ({ p: prefix, b: base, s: clientUrl, x: opts.codec || 'plain', ...(opts.dws ? { d: opts.dws } : {}), ...extra });
-const injectFor = (url, extra) =>
-	`<script src="${clientUrl}" data-dy="${escapeAttr(JSON.stringify(config({ u: url, ...extra })))}"></script>`;
+const config = (extra) => ({ p: prefix, b: base, s: clientUrl, x: opts.codec || 'plain', ...(opts.dws ? { d: opts.dws } : {}), ...(opts.conduit ? { conduit: '1' } : {}), ...extra });
+const conduitBridgeUrl = opts.conduit ? `${origin}${base}conduit-bridge.js` : null;
+const injectFor = (url, extra) => {
+	const tag = `<script src="${clientUrl}" data-dy="${escapeAttr(JSON.stringify(config({ u: url, ...extra })))}"></script>`;
+	return conduitBridgeUrl ? `<script src="${conduitBridgeUrl}"></script>${tag}` : tag;
+};
 const rw = createRewriter(codec, { inject: injectFor });
 // ?debug=1 on the worker's URL: every refused request says why on the
 // "dynamo-debug" BroadcastChannel
@@ -127,6 +130,11 @@ sw.addEventListener('message', (e) => {
 			topUrls.set(d.url, true);
 			if (topUrls.size > 256) topUrls.delete(topUrls.keys().next().value);
 		}
+	}
+	if (d.dy === 'conduit' && d.port) {
+		import(`${origin}${base}conduit-sw.js`).then((mod) => {
+			transport = mod.createConduitTransport(d.port);
+		});
 	}
 });
 

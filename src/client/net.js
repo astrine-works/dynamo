@@ -154,6 +154,25 @@ export function installNet(env) {
 				urls.set(ws, u.href);
 				return ws;
 			}
+			// conduit: Epoxy does TLS in WASM with a browser-like fingerprint
+			if (env.cfg?.conduit && self.__dynamoConduit) {
+				let cookie = '';
+				const co = env.origin();
+				if (co !== 'null') {
+					try {
+						const hu = new URL(u.href);
+						hu.protocol = hu.protocol === 'wss:' ? 'https:' : 'http:';
+						cookie = env.cookieHeader(hu);
+					} catch {}
+				}
+				const ws = self.__dynamoConduit.createWebSocket(u.href, protocols, {
+					'User-Agent': win.navigator.userAgent,
+					'Origin': co,
+					...(cookie ? { 'Cookie': cookie } : {}),
+				});
+				urls.set(ws, u.href);
+				return ws;
+			}
 			const o = env.origin();
 			let cookie = '';
 			if (o !== 'null') {
