@@ -4,7 +4,12 @@
 // page can look: its name, its length and what Function.prototype.toString
 // says about it.
 
+import { unrewriteJs } from '../shared/js.js';
+
 export const KEY = Symbol.for('dynamo');
+
+/** objects hidden() put names on: own-key listings of them leave those out */
+export const decorated = new WeakSet();
 
 /** per-realm hook state: native toString and the functions to disguise */
 export function realm(win) {
@@ -35,7 +40,9 @@ export function realm(win) {
 		toString() {
 			const d = disguised.get(this);
 			if (d !== undefined) return d;
-			return fnToString.call(this);
+			// a page function's source as the server sent it
+			const src = fnToString.call(this);
+			return src.indexOf('$dy$') === -1 ? src : unrewriteJs(src);
 		},
 	}.toString;
 	disguised.set(toString, fnToString.call(fnToString));
@@ -112,6 +119,7 @@ export function method(h, obj, prop, fn) {
 export function hidden(obj, prop, desc) {
 	try {
 		Object.defineProperty(obj, prop, { configurable: false, enumerable: false, ...desc });
+		decorated.add(obj);
 	} catch {}
 }
 

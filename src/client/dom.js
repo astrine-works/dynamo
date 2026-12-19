@@ -128,7 +128,10 @@ export function installDom(env) {
 	const attrIn = (el, name, value) => {
 		const tag = el.localName;
 		const n = name.toLowerCase();
-		if (typeof value === 'string' && value.indexOf('blob:') !== -1) value = n === 'srcset' || n === 'style' ? env.blobInAll(value) : env.blobIn(value);
+		if (typeof value === 'string' && value.indexOf('blob:') !== -1) {
+			value = n === 'srcset' || n === 'style' ? env.blobInAll(value) : env.blobIn(value);
+			if (tag === 'script' && n === 'src' && env.blobScript) value = env.blobScript(value);
+		}
 		if (n.charCodeAt(0) === 111 && n.charCodeAt(1) === 110 && n.length > 2) return rw.js(String(value));
 		const nav = NAV[tag];
 		if (nav && nav.includes(n)) return navValue(el, value);

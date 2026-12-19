@@ -143,3 +143,21 @@ test('computed access on window-likes', () => {
 		assert.equal(unrewriteJs(rewriteJs(input)), input, input);
 	}
 });
+
+test('dynamic import specifiers', () => {
+	const cases = [
+		['import(u)', 'import($dy$i(u)/*$dy$i*/)'],
+		['import(a, { with: { type: "json" } })', 'import($dy$i(a)/*$dy$i*/, { with: { type: "json" } })'],
+		['import(f(a, b), o)', 'import($dy$i(f(a, b))/*$dy$i*/, o)'],
+		['import("./chunk.js")', 'import("./chunk.js")'],
+		["import('blob:x')", "import($dy$i('blob:x')/*$dy$i*/)"],
+		['class A { import() { return 1 } }', 'class A { import() { return 1 } }'],
+		['({ import(x) {} })', '({ import(x) {} })'],
+		['x.import(y)', 'x.import(y)'],
+		['import()', 'import()'],
+	];
+	for (const [src, want] of cases) {
+		assert.equal(rewriteJs(src), want, src);
+		assert.equal(unrewriteJs(rewriteJs(src)), src, `${src} round-trips`);
+	}
+});

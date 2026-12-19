@@ -35,6 +35,7 @@ export const NAMES = {
 	pm: '$dy$pm',
 	key: '$dy$k',
 	post: '$dy$post',
+	imp: '$dy$i',
 };
 
 const SHORT = '/*$dy$*/:';
@@ -75,6 +76,7 @@ const JUMP9_TPL = /["'`/{}]|\b(?:location|top|eval|import|postMessage|(?:window|
 const JUMP = JUMP9;
 const JUMP_TPL = JUMP9_TPL;
 const KEY_CLOSE = ')/*$dy$k*/';
+const IMPORT_CLOSE = ')/*$dy$i*/';
 const REGEX_WORDS = new Set([
 	'return',
 	'typeof',
@@ -539,6 +541,24 @@ export function rewriteJs(src) {
 					i = m + 4;
 				}
 			}
+			// import(specifier[, options]): blob: specifiers need the page's
+			// blob URL mapped to the real (and rewritten) one
+			if (s.charCodeAt(k) === 40) {
+				if (pk === 0 && pc >= 0 && isId(pc)) {
+					const pw = wordAt(j);
+					if (pw === 'get' || pw === 'set' || pw === 'static' || pw === 'async') return; // a method
+				}
+				const close = closeParen(k);
+				if (close < 0) return;
+				if (s.charCodeAt(nextSig(close + 1)) === 123) return; // import() { : a method
+				const arg = closeParen(k, 41, true);
+				if (arg < 0 || nextSig(k + 1) === arg) return;
+				if (/^(["'])(?!blob:)[^"'\\\n]*\1$/.test(s.slice(k + 1, arg).trim())) return; // import("./x.js")
+				edit(k + 1, k + 1, `${NAMES.imp}(`);
+				closes.push(arg);
+				closeKinds.push(IMPORT_CLOSE);
+				i = k + 1;
+			}
 			return;
 		}
 
@@ -709,7 +729,8 @@ export function rewriteJs(src) {
 	}
 	// the ) closing the ( at p, skipping strings, comments, templates and
 	// regex literals (a small local lexer: this only runs for direct eval)
-	function closeParen(p, closer = 41) {
+	// (with firstArg: the , ending the first argument, or the closing ))
+	function closeParen(p, closer = 41, firstArg = false) {
 		let depth = 0;
 		let prev = 40;
 		for (let j = p; j < n; j++) {
@@ -759,6 +780,8 @@ export function rewriteJs(src) {
 				depth--;
 				if (depth === 0) return d === closer ? j : -1;
 				prev = d;
+			} else if (firstArg && depth === 1 && d === 44) {
+				return j;
 			} else if (!isWs(d)) prev = d;
 		}
 		return -1;
@@ -766,7 +789,7 @@ export function rewriteJs(src) {
 }
 
 const UNDO =
-	/\$dy\$k\(|\)\/\*\$dy\$k\*\/|\$dy\$e\(|\)\/\*\$dy\$\*\/|\/\*\$dy\$\*\/:\$dy\$(?:loc\$|top|eval|post)|\$dy\$m\(import\.meta\)|\?\.\[\$dy\$pm\]|\[\$dy\$pm\]|\$dy\$loc\$|\$dy\$top|\$dy\$eval|\$dy\$post/g;
+	/\$dy\$k\(|\)\/\*\$dy\$k\*\/|\$dy\$i\(|\)\/\*\$dy\$i\*\/|\$dy\$e\(|\)\/\*\$dy\$\*\/|\/\*\$dy\$\*\/:\$dy\$(?:loc\$|top|eval|post)|\$dy\$m\(import\.meta\)|\?\.\[\$dy\$pm\]|\[\$dy\$pm\]|\$dy\$loc\$|\$dy\$top|\$dy\$eval|\$dy\$post/g;
 
 /** the source a rewritten script came from */
 export function unrewriteJs(s) {

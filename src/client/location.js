@@ -1,5 +1,5 @@
 // The page's location: a Location-like object over the real URL.
-import { hidden } from './core.js';
+import { hidden, decorated } from './core.js';
 
 const PARTS = ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
 
@@ -98,20 +98,13 @@ export function createWorkerLocation(env) {
  * The names the rewriter puts in scripts: $dy$loc$, $dy$top, $dy$eval as
  * globals and as members of any object, $dy$e and $dy$m as helpers.
  */
-// x.location = v on an object that is not a window: an ordinary assignment
-// (through a setter if x has one, an own property if not)
+// x.location = v on an object that is not a window or a document: an
+// ordinary [[Set]], so setters, non-writable and non-enumerable properties
+// and Proxy set traps all behave as they would natively (windows never get
+// here: they answer $dy$loc$ with their own accessor)
 function setPlain(o, name, v) {
-	let p = o;
-	while (p !== null) {
-		const d = Object.getOwnPropertyDescriptor(p, name);
-		if (d) {
-			if (d.set) return d.set.call(o, v);
-			if (!d.writable) return;
-			break;
-		}
-		p = Object.getPrototypeOf(p);
-	}
-	Object.defineProperty(o, name, { value: v, writable: true, enumerable: true, configurable: true });
+	if (o === null || o === undefined) return;
+	Reflect.set(Object(o), name, v, o);
 }
 
 export function installGlobals(env) {
@@ -129,6 +122,15 @@ export function installGlobals(env) {
 	hidden(win, '$dy$eval', { value: env.evalFn, writable: true });
 	hidden(win, '$dy$e', { value: (x) => (typeof x === 'string' ? env.rw.js(x) : x) });
 	hidden(win, '$dy$m', { value: env.meta });
+	// import(x): a blob: specifier, mapped to its real (rewritten) URL
+	hidden(win, '$dy$i', {
+		value: (x) => {
+			const v = typeof x === 'string' ? x : win.URL && x instanceof win.URL ? x.href : x;
+			if (typeof v !== 'string' || !v.startsWith('blob:') || !env.blobIn) return x;
+			const r = env.blobIn(v);
+			return env.blobScript ? env.blobScript(r) : r;
+		},
+	});
 	// window[k], document[k]: the names the rewriter would have swapped
 	hidden(win, '$dy$k', {
 		value: (k) => {
@@ -223,4 +225,43 @@ export function installGlobals(env) {
 			'set eval',
 		),
 	});
+
+	// Event handler attributes run inside with (document) { with (form) {
+	// with (element) { ... } } }, and every element inherits the names above
+	// from Object.prototype: unscopable there, a handler's `location` and
+	// `top` fall through to the window as they do natively. (Member access,
+	// el.location, is not affected by unscopables.)
+	const OWN = ['$dy$loc$', '$dy$top', '$dy$eval'];
+	for (const P of [win.Element?.prototype, win.Document?.prototype]) {
+		if (!P) continue;
+		try {
+			let u = Object.getOwnPropertyDescriptor(P, Symbol.unscopables)?.value;
+			if (!u || typeof u !== 'object') {
+				u = Object.create(null);
+				Object.defineProperty(P, Symbol.unscopables, { value: u, configurable: true });
+			}
+			for (const n of OWN) hidden(u, n, { value: true });
+		} catch {}
+	}
+
+	// own-key listings of the objects those names live on leave them out
+	const strip = (o, keys) => {
+		if (!decorated.has(o)) return keys;
+		return keys.filter((k) => typeof k !== 'string' || !k.startsWith('$dy$'));
+	};
+	const O = win.Object;
+	const nGOPN = O.getOwnPropertyNames;
+	O.getOwnPropertyNames = h.disguise(function getOwnPropertyNames(o) {
+		return strip(o, nGOPN(o));
+	}, nGOPN);
+	const nOwnKeys = win.Reflect.ownKeys;
+	win.Reflect.ownKeys = h.disguise(function ownKeys(o) {
+		return strip(o, nOwnKeys(o));
+	}, nOwnKeys);
+	const nGOPDs = O.getOwnPropertyDescriptors;
+	O.getOwnPropertyDescriptors = h.disguise(function getOwnPropertyDescriptors(o) {
+		const r = nGOPDs(o);
+		if (decorated.has(o)) for (const k of nGOPN(r)) if (k.startsWith('$dy$')) delete r[k];
+		return r;
+	}, nGOPDs);
 }

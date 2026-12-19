@@ -20,9 +20,38 @@ export function installBlob(env) {
 		const m = UUID.exec(v);
 		return m ? realPrefix + m[1] + m[2] : v;
 	};
+	// blob: scripts load straight from the browser, unseen by the worker: a
+	// script element or import() pointed at one gets a rewritten copy, and
+	// anything reading the URL back sees the page's own
+	const rewritten = new Map(); // real blob URL -> its rewritten copy
+	const original = new Map(); // and back
+	env.blobScript = (real) => {
+		if (typeof real !== 'string' || !real.startsWith(realPrefix)) return real;
+		const known = rewritten.get(real) ?? (original.has(real) ? real : undefined);
+		if (known !== undefined) return known;
+		let out = real;
+		try {
+			const x = new win.XMLHttpRequest();
+			x.open('GET', real, false);
+			x.send();
+			if (x.status === 200) {
+				const src = x.responseText;
+				const code = env.rw.js(src);
+				if (code !== src) {
+					out = nCreateUrl.call(win.URL, new win.Blob([code], { type: x.getResponseHeader('content-type') || 'text/javascript' }));
+					original.set(out, real);
+				}
+			}
+		} catch {}
+		rewritten.set(real, out);
+		return out;
+	};
+	const nCreateUrl = win.URL?.createObjectURL;
+
 	/** and as the page made it */
 	const blobOut = (v) => {
 		if (typeof v !== 'string' || !v.startsWith(realPrefix)) return v;
+		v = original.get(v) ?? v;
 		const f = fake();
 		return f ? f + v.slice(realPrefix.length) : v;
 	};
@@ -31,6 +60,7 @@ export function installBlob(env) {
 	const blobInAll = (s) => (typeof s === 'string' && s.indexOf('blob:') !== -1 ? s.replace(ALL_IN, realPrefix) : s);
 	const blobOutAll = (s) => {
 		if (typeof s !== 'string' || s.indexOf(realPrefix) === -1) return s;
+		if (original.size) for (const [copy, orig] of original) if (s.indexOf(copy) !== -1) s = s.split(copy).join(orig);
 		const f = fake();
 		return f ? s.split(realPrefix).join(f) : s;
 	};
@@ -98,7 +128,6 @@ export function installBlob(env) {
 		['HTMLMediaElement', ['src']],
 		['HTMLSourceElement', ['src']],
 		['HTMLTrackElement', ['src']],
-		['HTMLScriptElement', ['src']],
 		['HTMLLinkElement', ['href']],
 		['HTMLVideoElement', ['poster']],
 		['HTMLInputElement', ['src']],
@@ -118,6 +147,18 @@ export function installBlob(env) {
 				},
 			);
 	}
+	if (win.HTMLScriptElement)
+		accessor(
+			h,
+			win.HTMLScriptElement.prototype,
+			'src',
+			function (g) {
+				return blobOut(g.call(this));
+			},
+			function (s, v) {
+				s.call(this, typeof v === 'string' && v.startsWith('blob:') ? env.blobScript(blobIn(v)) : v);
+			},
+		);
 	for (const [iface, p] of [
 		['HTMLImageElement', 'srcset'],
 		['HTMLSourceElement', 'srcset'],
