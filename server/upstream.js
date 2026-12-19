@@ -89,7 +89,7 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 =
 		};
 		const start = () => {
 			if (inner || destroyed) return;
-			if (s.alpnProtocol && s.alpnProtocol !== 'h2') {
+			if (s.alpnProtocol !== 'h2') {
 				s.destroy();
 				h1();
 				return;

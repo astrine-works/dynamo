@@ -411,13 +411,16 @@ export function install(win, cfg, parentEnv) {
 
 	// a same-origin window the page reached before it ran any code of its
 	// own (an about:blank frame, a window.open('') popup)
-	// windows adoption was tried on: once is enough (a sandboxed frame
-	// without allow-scripts refuses the eval every time)
+	// documents adoption was tried on: once is enough (a sandboxed frame
+	// without allow-scripts refuses the eval every time). Keyed on the
+	// document, since a frame's WindowProxy outlives its navigations
 	const tried = parentEnv?.tried ?? new WeakSet();
 	env.tried = tried;
 	env.adopt = (w) => {
 		try {
-			if (w === win || tried.has(w) || w[KEY]) return;
+			if (w === win || w[KEY]) return;
+			const doc = w.document;
+			if (tried.has(doc)) return;
 			const href = w.location.href;
 			if (codec.isProxied(href)) {
 				// an HTML document boots its own runtime; an image, a PDF or a
@@ -425,7 +428,7 @@ export function install(win, cfg, parentEnv) {
 				const d = w.document;
 				if (/html|xml/i.test(d.contentType) && d.readyState === 'loading') return;
 			}
-			tried.add(w);
+			tried.add(doc);
 			const next = { ...env.cfg, u: codec.decode(href) ?? href, c: undefined };
 			let scripts = true;
 			try {
