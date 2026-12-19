@@ -41,6 +41,7 @@ const debug = opts.debug ? new BroadcastChannel('dynamo-debug') : null;
 const log = [];
 const note = (entry) => {
 	if (!debug) return;
+	entry.t = new Date().toISOString().slice(11, 23);
 	log.push(entry);
 	if (log.length > 300) log.shift();
 };
@@ -402,6 +403,7 @@ async function proxy(e, real, cl) {
 
 	// redirects
 	if (status >= 300 && status < 400 && status !== 304) {
+		note({ m: method, url: real, status, location: header(raw, 'location') });
 		const loc = header(raw, 'location');
 		if (loc !== null) {
 			if (cors && isCorsFail) return fail('cors redirect refused', real);
@@ -428,7 +430,7 @@ async function proxy(e, real, cl) {
 		}
 	}
 
-	note({ url: real, mode: req.mode, dest, cors, status, initiator, cred: credentials, acao: header(raw, 'access-control-allow-origin') });
+	note({ m: method, url: real, mode: req.mode, dest, cors, status, initiator, cred: credentials, acao: header(raw, 'access-control-allow-origin') });
 	if (isCorsFail && (req.headers.get('accept') ?? '').includes('text/event-stream')) {
 		// an EventSource whose CORS check fails is closed, not retried: a
 		// response it can not use does that
