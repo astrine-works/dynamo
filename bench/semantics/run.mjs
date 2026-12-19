@@ -18,7 +18,7 @@ for (const via of ['native', 'dynamo']) {
 	let fr;
 	if (via === 'native') { await p.goto(U); fr = p.mainFrame(); }
 	else {
-		await p.goto('http://localhost:8080/?url=https://example.com'); await p.waitForTimeout(1500);
+		await p.goto(`http://localhost:${process.env.PORT || 8080}/?url=https://example.com`); await p.waitForTimeout(1500);
 		await p.evaluate((u) => (document.getElementById('view').src = dy.encode(u)), U);
 		for (let i = 0; i < 50 && !fr; i++) { await p.waitForTimeout(200); fr = p.frames().find((f) => f.url().includes('127.0.0.1')); }
 	}
