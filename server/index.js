@@ -451,7 +451,7 @@ export function dynamo(opts = {}) {
 		}
 		if (u === `${base}c` || u.startsWith(`${base}c?`)) {
 			const ws = acceptWebSocket(req, socket);
-			if (ws) serveWisp(ws, { lookup, filter: opts.filter, allowPrivate, timeout });
+			if (ws) serveWisp(ws, { lookup, filter: opts.filter, allowPrivate, timeout, isPrivate });
 			return true;
 		}
 		if (!u.startsWith(`${base}w?`)) return false;

@@ -222,3 +222,35 @@ test('wisp endpoint accepts upgrade at /dynamo/c and speaks Wisp', async () => {
 	dy.close();
 	server.close();
 });
+
+test('serveWisp: IPv6 and mapped private literals blocked when allowPrivate is false', () => {
+	const ws = mockWs();
+	serveWisp(ws, { allowPrivate: false, isPrivate: (ip) => ip === '::1' || ip === '::ffff:127.0.0.1' || ip.startsWith('fd'), timeout: 5000 });
+	ws.onmessage(buildInfo());
+	ws.sent.length = 0;
+	['::1', '::ffff:127.0.0.1', 'fd00::1', '[::1]'].forEach((h, i) => ws.onmessage(connectPkt(i + 1, h, 80)));
+	const closes = ws.sent.filter((b) => parsePacket(b).type === 0x04);
+	assert.equal(closes.length, 4);
+	for (const c of closes) assert.equal(parsePacket(c).payload[0], 0x48);
+});
+
+test('serveWisp: throwing filter blocks the stream', () => {
+	const ws = mockWs();
+	serveWisp(ws, { allowPrivate: true, filter: () => { throw new Error('x'); }, timeout: 5000 });
+	ws.onmessage(buildInfo());
+	ws.sent.length = 0;
+	ws.onmessage(connectPkt(1, 'example.com', 80));
+	assert.equal(parsePacket(ws.sent[0]).payload[0], 0x48);
+});
+
+test('serveWisp: duplicate CONNECT on a live stream id is rejected', () => {
+	const ws = mockWs();
+	serveWisp(ws, { allowPrivate: true, lookup: () => {}, timeout: 5000 });
+	ws.onmessage(buildInfo());
+	ws.sent.length = 0;
+	ws.onmessage(connectPkt(1, 'example.com', 80));
+	assert.equal(ws.sent.length, 0);
+	ws.onmessage(connectPkt(1, 'example.com', 80));
+	assert.equal(parsePacket(ws.sent[0]).payload[0], 0x41);
+	ws.close();
+});

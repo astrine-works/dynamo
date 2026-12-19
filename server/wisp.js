@@ -1,4 +1,4 @@
-import { createConnection } from 'node:net';
+import { createConnection, isIP } from 'node:net';
 
 // Packet types
 export const CONNECT = 0x01;
@@ -70,7 +70,7 @@ function validHostname(h) {
 }
 
 export function serveWisp(ws, opts = {}) {
-	const { lookup: dnsLookup, filter, allowPrivate = false, timeout = 30000 } = opts;
+	const { lookup: dnsLookup, filter, allowPrivate = false, timeout = 30000, isPrivate } = opts;
 	const streams = new Map();
 	let handshakeDone = false;
 
@@ -87,6 +87,7 @@ export function serveWisp(ws, opts = {}) {
 	};
 
 	const connectStream = (id, info) => {
+		if (streams.has(id)) return send(buildClose(id, INVALID_INFO));
 		if (streams.size >= MAX_STREAMS) return send(buildClose(id, BLOCKED));
 		if (info.streamType !== STREAM_TCP || info.port === 0 || !validHostname(info.hostname))
 			return send(buildClose(id, INVALID_INFO));
@@ -95,17 +96,14 @@ export function serveWisp(ws, opts = {}) {
 			try {
 				if (filter(new URL(`tcp://${info.hostname}:${info.port}`)) === false)
 					return send(buildClose(id, BLOCKED));
-			} catch {}
+			} catch {
+				return send(buildClose(id, BLOCKED));
+			}
 		}
 
-		// reject numeric IPs that are private, before DNS
-		if (!allowPrivate && /^\d+\.\d+\.\d+\.\d+$/.test(info.hostname)) {
-			const [a, b] = info.hostname.split('.').map(Number);
-			if (a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) ||
-				(a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
-				(a === 100 && b >= 64 && b <= 127) || a >= 224)
-				return send(buildClose(id, BLOCKED));
-		}
+		// IP literals skip the custom lookup, so check them here (fail closed without isPrivate)
+		const bare = info.hostname.replace(/^\[|\]$/g, '');
+		if (!allowPrivate && isIP(bare) && (!isPrivate || isPrivate(bare))) return send(buildClose(id, BLOCKED));
 
 		const stream = { socket: null, buffer: [], connected: false, packets: 0 };
 		streams.set(id, stream);
