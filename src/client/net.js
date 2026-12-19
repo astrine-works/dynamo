@@ -154,17 +154,19 @@ export function installNet(env) {
 				urls.set(ws, u.href);
 				return ws;
 			}
+			const cookieFor = (u) => {
+				const co = env.origin();
+				if (co === 'null') return '';
+				try {
+					const hu = new URL(u.href);
+					hu.protocol = hu.protocol === 'wss:' ? 'https:' : 'http:';
+					return env.cookieHeader(hu);
+				} catch { return ''; }
+			};
 			// conduit: Epoxy does TLS in WASM with a browser-like fingerprint
 			if (env.cfg?.conduit && self.__dynamoConduit) {
-				let cookie = '';
 				const co = env.origin();
-				if (co !== 'null') {
-					try {
-						const hu = new URL(u.href);
-						hu.protocol = hu.protocol === 'wss:' ? 'https:' : 'http:';
-						cookie = env.cookieHeader(hu);
-					} catch {}
-				}
+				const cookie = cookieFor(u);
 				const ws = self.__dynamoConduit.createWebSocket(u.href, protocols, {
 					'User-Agent': win.navigator.userAgent,
 					'Origin': co,
@@ -174,14 +176,7 @@ export function installNet(env) {
 				return ws;
 			}
 			const o = env.origin();
-			let cookie = '';
-			if (o !== 'null') {
-				try {
-					const hu = new URL(u.href);
-					hu.protocol = hu.protocol === 'wss:' ? 'https:' : 'http:';
-					cookie = env.cookieHeader(hu);
-				} catch {}
-			}
+			const cookie = cookieFor(u);
 			const q = new URLSearchParams({ u: u.href, o });
 			if (cookie) q.set('c', cookie);
 			const ws = protocols === undefined ? Reflect.construct(NWS, [wsBase + q], new.target) : Reflect.construct(NWS, [wsBase + q, protocols], new.target);

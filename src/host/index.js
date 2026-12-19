@@ -28,6 +28,7 @@ export class Dynamo {
 		this.ready = Dynamo.register(`${this.base}sw.js${q}`, this.prefix);
 
 		if (opts.transport === 'conduit') {
+			const baseReady = this.ready;
 			const conduitReady = this.ready.then(async (reg) => {
 				const wispUrl = `${location.origin.replace(/^http/, 'ws')}${this.base}c`;
 				const workerUrl = `${this.base}conduit-worker.js`;
@@ -57,7 +58,10 @@ export class Dynamo {
 				});
 				return reg;
 			});
-			this.ready = conduitReady;
+			this.ready = conduitReady.catch((err) => {
+				console.warn('dynamo: conduit setup failed, falling back to relay:', err);
+				return baseReady;
+			});
 		}
 	}
 

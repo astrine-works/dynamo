@@ -204,11 +204,12 @@ Listen for the MessagePort from the host page. When received, replace the defaul
 
 ### `build.js`
 
-Three new esbuild entry points (built separately, not in main bundle):
+Two new esbuild entry points (built separately, not in main bundle):
 
 - `dist/conduit-worker.js` from `src/conduit/worker.js`
 - `dist/conduit-bridge.js` from `src/conduit/bridge.js`
-- `dist/conduit-sw.js` from `src/conduit/index.js`
+
+The SW transport adapter (`src/conduit/index.js`) is statically imported into `src/sw/index.js` and bundled into `dist/sw.js`.
 
 ### `server/index.js`
 

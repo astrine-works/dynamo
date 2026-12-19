@@ -28,7 +28,12 @@ function whenReady(fn) {
 	else pending.push(fn);
 }
 
-const sockets = new Map();
+const portSockets = new WeakMap();
+function getSockets(port) {
+	let m = portSockets.get(port);
+	if (!m) { m = new Map(); portSockets.set(port, m); }
+	return m;
+}
 
 function handleMessage(port, msg) {
 	if (msg.type === 'init') {
@@ -78,7 +83,7 @@ function handleMessage(port, msg) {
 				const handlers = new epoxyModule.EpoxyHandlers(
 					() => port.postMessage({ type: 'ws-event', id, event: 'open' }),
 					(code, reason) => {
-						sockets.delete(id);
+						getSockets(port).delete(id);
 						port.postMessage({ type: 'ws-event', id, event: 'close', code, reason });
 					},
 					(err) => port.postMessage({ type: 'ws-event', id, event: 'error', error: String(err) }),
@@ -90,7 +95,7 @@ function handleMessage(port, msg) {
 				const headers = {};
 				if (msg.headers) for (const [k, v] of Object.entries(msg.headers)) headers[k] = v;
 				const ws = await client.connect_websocket(handlers, msg.url, msg.protocols || [], headers);
-				sockets.set(id, ws);
+				getSockets(port).set(id, ws);
 			} catch (e) {
 				port.postMessage({ type: 'ws-event', id, event: 'error', error: String(e) });
 				port.postMessage({ type: 'ws-event', id, event: 'close', code: 1006, reason: String(e) });
@@ -100,13 +105,13 @@ function handleMessage(port, msg) {
 	}
 
 	if (msg.type === 'ws-send') {
-		const ws = sockets.get(msg.id);
+		const ws = getSockets(port).get(msg.id);
 		if (ws) ws.send(msg.data);
 		return;
 	}
 
 	if (msg.type === 'ws-close') {
-		const ws = sockets.get(msg.id);
+		const ws = getSockets(port).get(msg.id);
 		if (ws) ws.close(msg.code ?? 1000, msg.reason ?? '');
 		return;
 	}

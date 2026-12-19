@@ -44,6 +44,10 @@ export function createConduitTransport(port) {
 					inflight.delete(id);
 					reject(new DOMException('aborted', 'AbortError'));
 				});
+				if (signal?.aborted) {
+					inflight.delete(id);
+					reject(new DOMException('aborted', 'AbortError'));
+				}
 			});
 		},
 		close() {

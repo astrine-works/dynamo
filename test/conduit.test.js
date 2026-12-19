@@ -233,6 +233,20 @@ test('conduit SW transport: error response rejects', async () => {
 	t.close();
 });
 
+test('conduit SW transport: pre-aborted signal rejects immediately', async () => {
+	const { createConduitTransport } = await import('../src/conduit/index.js');
+	const port = { onmessage: null, postMessage() {} };
+	const t = createConduitTransport(port);
+	const ac = new AbortController();
+	ac.abort();
+	const p = t.request('https://example.com', {
+		method: 'GET', keyed: [], loose: [], body: undefined, cache: 'default',
+		signal: ac.signal,
+	});
+	await assert.rejects(p, { name: 'AbortError' });
+	t.close();
+});
+
 test('conduit SW transport: abort signal rejects', async () => {
 	const { createConduitTransport } = await import('../src/conduit/index.js');
 	const port = { onmessage: null, postMessage() {} };
