@@ -62,6 +62,8 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 =
 		// the server will not negotiate it
 		const out = new EventEmitter();
 		let inner = null;
+		let h2stream = null;
+		const bodiless = method === 'GET' || method === 'HEAD';
 		let body;
 		let ended = false;
 		let destroyed = false;
@@ -98,12 +100,15 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 =
 			for (const [k, v] of Object.entries(headers)) if (!H2_FORBIDDEN.has(k)) h2h[k] = v;
 			let st;
 			try {
-				st = s.request(h2h, { endStream: false });
+				// a GET or HEAD ends with its HEADERS frame, as browsers send it
+				// (some servers answer 400 to an empty DATA frame after a GET)
+				st = s.request(h2h, { endStream: bodiless });
 			} catch (e) {
 				onEarlyError(e);
 				return;
 			}
 			inner = st;
+			h2stream = st;
 			let responded = false;
 			st.setTimeout(timeout, () => {
 				st.close(H2.NGHTTP2_CANCEL);
@@ -127,7 +132,7 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 =
 				out.emit('response', st);
 			});
 			st.on('error', (e) => out.emit('error', e));
-			if (ended) st.end(body);
+			if (ended && !bodiless) st.end(body);
 		};
 		s.once('error', onEarlyError);
 		if (s.connecting) s.once('connect', start);
@@ -138,7 +143,7 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 =
 			out.end = (b) => {
 				ended = true;
 				body = b;
-				if (inner) inner.end(b);
+				if (inner && !(inner === h2stream && bodiless)) inner.end(b);
 			};
 			out.destroy = (e) => {
 				destroyed = true;
