@@ -243,10 +243,26 @@ export function installNet(env) {
 	// --- service workers: never the real one --------------------------------------
 	const nav = win.navigator;
 	const NavP = Object.getPrototypeOf(nav);
-	const secure = (() => {
+	// a secure context: a potentially trustworthy URL (about:, data: and
+	// blob: ones take after what made them) in a frame whose ancestors are
+	// all secure contexts too
+	const trustworthy = (href) => {
 		try {
-			const u = new URL(env.href());
-			return u.protocol === 'https:' || u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname.endsWith('.localhost');
+			const u = new URL(href);
+			if (u.protocol === 'about:' || u.protocol === 'data:') return true;
+			if (u.protocol === 'blob:') return trustworthy(u.pathname);
+			const host = u.hostname;
+			return u.protocol === 'https:' || u.protocol === 'wss:' || host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host.endsWith('.localhost');
+		} catch {
+			return true;
+		}
+	};
+	const secure = (() => {
+		if (!trustworthy(env.href())) return false;
+		try {
+			if (env.isTop()) return true;
+			const pe = env.realParent()[KEY];
+			return pe ? pe.secure !== false : true;
 		} catch {
 			return true;
 		}

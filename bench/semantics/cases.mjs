@@ -68,6 +68,8 @@ export const cases = {
 	'export-like-string': 'return "export { location }".split(" ")[2]',
 };
 export const asyncCases = {
+	'blank-iframe-secure': 'const f = document.createElement("iframe"); document.body.appendChild(f); const w = f.contentWindow; const r = [w.isSecureContext, typeof w.crypto.subtle, typeof w.caches, typeof w.navigator.serviceWorker]; f.remove(); return r',
+	'srcdoc-iframe-secure': 'const f = document.createElement("iframe"); f.srcdoc = "<p>x"; await new Promise((r) => { f.onload = r; document.body.appendChild(f); }); const w = f.contentWindow; const r = [w.isSecureContext, typeof w.crypto.subtle]; f.remove(); return r',
 	'settimeout-string': 'window.__t = null; setTimeout("window.__t = location.href === document.URL && top === window"); await new Promise((r) => setTimeout(r, 50)); return window.__t',
 	'setinterval-string': 'window.__i = 0; const id = setInterval("window.__i = typeof location.assign"); await new Promise((r) => setTimeout(r, 50)); clearInterval(id); return window.__i',
 	'onclick-attr': 'const b = document.createElement("button"); b.setAttribute("onclick", "window.__c = location.protocol"); document.body.appendChild(b); b.click(); return [window.__c, b.getAttribute("onclick"), String(b.onclick)]',

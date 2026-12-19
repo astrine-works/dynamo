@@ -122,7 +122,8 @@ export function dynamo(opts = {}) {
 			cb(null, addr, family);
 		});
 	const http = new HttpAgent({ ...agentOpts, lookup });
-	const https = new HttpsAgent({ ...agentOpts, lookup });
+	// these connections speak HTTP/1.1, and say so in the TLS handshake
+	const https = new HttpsAgent({ ...agentOpts, lookup, ALPNProtocols: ['http/1.1'] });
 	const upstream = createUpstream({ httpAgent: http, httpsAgent: https, lookup, timeout, http2: opts.http2 !== false });
 
 	// --- static files ------------------------------------------------------
@@ -369,6 +370,7 @@ export function dynamo(opts = {}) {
 			headers,
 			lookup,
 			servername: isIP(url.hostname) ? undefined : url.hostname,
+			...(secure ? { ALPNProtocols: ['http/1.1'] } : {}),
 			timeout,
 		});
 		up.on('timeout', () => up.destroy());
