@@ -1,11 +1,14 @@
 # dynamo
 
+> **Alpha** — the API works and the benchmark scores are real, but expect
+> breaking changes, missing docs, and rough edges. Bug reports welcome.
+
 A service-worker web proxy engine that is small, fast, and faithful to the web platform.
 
 - **169 / 169** web-platform fidelity checks and **0 / 80** escape vectors on
   [powerMouse's benchmark battery](https://github.com/Fracital/powerMouse/tree/master/bench)
   (the best published proxy, STomp, is at 159 / 169; Scramjet 120; Ultraviolet 90)
-- **~37 KB** brotli shipped to the browser, all of it (Scramjet: 861 KB, STomp: 2.7 MB)
+- **~41 KB** brotli shipped to the browser, all of it (Scramjet: 861 KB, STomp: 2.7 MB)
 - **~375 MB/s** JavaScript rewriting on the bench's 15 MB script corpus
   (Scramjet 3.0: 65 MB/s, Ultraviolet: 12 MB/s), with every output still parsing
 - no WebAssembly, no TLS in JavaScript, no AST, no dependencies at run time
@@ -76,7 +79,7 @@ adapter is in `bench/contender/`.
 | fidelity checks equal to native (of 169) | **169** | 159 | 120 | 90 | 36 |
 | escape vectors leaked (of 80) | **0** | 0 | 2 | 10 | 37 |
 | rewriter alone, MB/s (same machine) | **~375–445** | 62* | 65 | 12 | 258† |
-| shipped to the browser, brotli | **37 KB** | 2,712 KB | 861 KB | 702 KB | 1 KB‡ |
+| shipped to the browser, brotli | **41 KB** | 2,712 KB | 861 KB | 702 KB | 1 KB‡ |
 
 \* STomp's numbers are from powerMouse's published RESULTS.md (a different machine); the others ran here.
 † powerMouseV1's "rewriter" is a single string replace that parses nothing.
@@ -123,7 +126,8 @@ The relay is an open HTTP proxy for whoever can reach it. Put `filter` (or your 
 - `dy.frame(iframe)`: `{ go(input), url, back(), forward(), reload(), onnavigate(fn) }` (`onnavigate`
   also fires on same-document navigations)
 
-`codec: 'xor'` hides the origin in proxied URLs. `transport` is `'auto'` (default), `'http'` or `'mux'`.
+`codec: 'xor'` hides the origin in proxied URLs. `transport` is `'auto'` (default), `'http'`, `'mux'`
+or `'conduit'`.
 `directWebSockets: ['gateway.discord.gg', '*.example.com']` lets the browser open those hosts'
 WebSockets itself instead of through the relay: the connection then leaves from the user's own
 browser (its address, its network's filtering) with the proxy's origin as `Origin`, so use it only for
@@ -147,15 +151,14 @@ npm test
 ## Limits
 
 - The relay fetches from the server, so CDNs that score the client itself (its TLS and HTTP/2
-  fingerprints: Cloudflare bot management on some endpoints such as Discord's gateway WebSockets,
-  some Akamai/Fastly news sites) can refuse it. Wisp-based proxies run into the same walls for the same
-  reason. dynamo does not disguise its fingerprint.
+  fingerprints: Cloudflare bot management on some endpoints, some Akamai/Fastly news sites) can
+  refuse it. The **conduit** transport (`transport: 'conduit'`) solves this: it wraps
+  `@mercuryworkshop/epoxy-tls` via Wisp v2 so traffic leaves the browser with a real browser TLS
+  fingerprint. Pass `conduit: { module: '/path/to/epoxy-bundled.js' }` to `Dynamo()`.
 - Scripts are rewritten by renaming `location`/`top`/`eval` and answering the new names with
   accessors, so a few things can tell: `.location` on an `Object.create(null)` object, a function
   declared as `function location() {}` (its `name`), and a bare `location` inside `with (obj)` when
   `obj` has no such property.
-- Services that bind a login step to the page's real origin refuse it: Discord's QR-code login
-  (remote-auth gateway) is one. Email/password + MFA login works.
 - WebRTC is fenced off (no ICE candidates leave the proxy) rather than proxied.
 - `el.style.prop = 'url(blob:…)'` through a named CSS property isn't mapped (Chrome answers those
   through an interceptor); `setProperty`, `cssText`, stylesheets and markup are.
