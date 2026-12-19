@@ -27,5 +27,11 @@
 	},
 	"devDependencies": {
 		"esbuild": "^0.28.2"
+	},
+	"peerDependencies": {
+		"@mercuryworkshop/epoxy-tls": ">=2.1.0"
+	},
+	"peerDependenciesMeta": {
+		"@mercuryworkshop/epoxy-tls": { "optional": true }
 	}
 }

@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 import { createCodec } from '../src/shared/url.js';
 import { acceptWebSocket, serveMux } from './mux.js';
 import { createUpstream } from './upstream.js';
+import { serveWisp } from './wisp.js';
 
 export const distPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
 
@@ -446,6 +447,11 @@ export function dynamo(opts = {}) {
 		if (u === `${base}m` || u.startsWith(`${base}m?`)) {
 			const ws = acceptWebSocket(req, socket);
 			if (ws) serveMux(ws, (meta, body, out) => muxStart(req, meta, body, out));
+			return true;
+		}
+		if (u === `${base}c` || u.startsWith(`${base}c?`)) {
+			const ws = acceptWebSocket(req, socket);
+			if (ws) serveWisp(ws, { lookup, filter: opts.filter, allowPrivate, timeout });
 			return true;
 		}
 		if (!u.startsWith(`${base}w?`)) return false;
