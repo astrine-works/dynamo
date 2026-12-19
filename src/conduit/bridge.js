@@ -18,7 +18,10 @@
 
 	if (!workerUrl || typeof SharedWorker === 'undefined') return;
 
-	const worker = new SharedWorker(workerUrl, { type: 'module', name: 'dynamo-conduit' });
+	var worker;
+	try {
+		worker = new SharedWorker(workerUrl, { type: 'module', name: 'dynamo-conduit' });
+	} catch (e) { return; }
 	const port = worker.port;
 	port.start();
 
@@ -34,6 +37,11 @@
 
 		if (msg.event === 'open') {
 			state.readyState = 1;
+			var q = state.queue; state.queue = [];
+			for (var i = 0; i < q.length; i++) {
+				var d = q[i]; var t = d instanceof ArrayBuffer ? [d] : [];
+				port.postMessage({ type: 'ws-send', id: msg.id, data: d }, t);
+			}
 			ws.dispatchEvent(new Event('open'));
 		} else if (msg.event === 'message') {
 			state.readyState = 1;
@@ -57,7 +65,7 @@
 			} catch (e) {
 				origin = '';
 			}
-			var state = { target: target, readyState: 0, origin: origin, id: id };
+			var state = { target: target, readyState: 0, origin: origin, id: id, queue: [] };
 			sockets.set(id, state);
 
 			Object.defineProperties(target, {
@@ -73,6 +81,7 @@
 				CLOSED: { value: 3 },
 				send: {
 					value: function (data) {
+						if (state.readyState === 0) { state.queue.push(data); return; }
 						if (state.readyState !== 1) throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
 						var transfer = data instanceof ArrayBuffer ? [data] : [];
 						port.postMessage({ type: 'ws-send', id: id, data: data }, transfer);

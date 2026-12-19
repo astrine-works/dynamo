@@ -28,7 +28,8 @@
 <script src="/dynamo/host.js"></script>
 <script>
 	const qs = new URLSearchParams(location.search);
-	const dy = new Dynamo({ debug: qs.has('debug'), transport: qs.get('transport') || 'auto', directWebSockets: (qs.get('dws') || '').split(',').filter(Boolean) });
+	const transport = qs.get('transport') || 'auto';
+	const dy = new Dynamo({ debug: qs.has('debug'), transport, directWebSockets: (qs.get('dws') || '').split(',').filter(Boolean), ...(transport === 'conduit' ? { conduit: { module: '/epoxy/epoxy-bundled.js' } } : {}) });
 	new BroadcastChannel('dynamo-debug').onmessage = (e) => console.warn('[dynamo]', e.data.why, e.data.url);
 	const frame = dy.frame(document.getElementById('view'));
 	const input = document.getElementById('url');

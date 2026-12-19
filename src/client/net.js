@@ -340,7 +340,7 @@ export function installNet(env) {
 	if (!secure) {
 		try {
 			Object.defineProperty(win, 'isSecureContext', { value: false, configurable: true, enumerable: true, writable: false });
-			for (const k of ['caches', 'cookieStore']) delete win[k];
+			for (const k of ['caches', 'cookieStore', 'sharedStorage']) delete win[k];
 			if (win.crypto) {
 				try {
 					delete Object.getPrototypeOf(win.crypto).subtle;
