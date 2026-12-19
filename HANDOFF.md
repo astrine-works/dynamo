@@ -35,9 +35,12 @@ Bench-clone patches (local only, in `/mnt/storage/dynamo-work/powerMouse`): `dis
 
 Diagnostics: `/mnt/storage/dynamo-work/diag/{hang2,prof,play,timing}.mjs` (Playwright + CDP pause/profile/playback/timing).
 
-## In progress at handoff
-- The 85-site support scenario was running in the background (`/mnt/storage/dynamo-work/sites1.log`, out `results/sites1`). **It started before the HTTP/2 upstream and mux landed, so it measures the old HTTP/1.1 relay.** Check whether it finished (`pgrep -f "scenarios sites"`), then rerun it on the current build.
-- Seen so far: search engines OK; cnn blank (Akamai refuses HTTP/1.1, works over h2), bbc timeout (refuses h2, accepts h1), guardian/apnews 403/challenge both ways.
+## State (2026-12-19)
+- Fidelity 169/169, leaks 0/80 (`results/fid12`). Semantics battery `bench/semantics/` (native vs proxied, 96 cases): 93 identical; the 3 left are design limits (null-proto `.location`, Proxy traps seeing `$dy$loc$`, `function location(){}`'s `.name`).
+- Fixed this round: inline event handlers' `location`/`top` (unscopables), page `Function#toString` unrewritten, `$dy$` names hidden from own-key listings, blob: `<script>`/`import()` rewritten, ordinary [[Set]] for `x.location`, window-style `.top` (GPT frame walk hung tumblr/npr/cnn/aljazeera/soundcloud), HTTP/2 upstream falls back when a server negotiates no ALPN (googlevideo; broke YouTube), adoption memo keyed on documents, content-type-less navigations sniffed before injecting, opt-in `directWebSockets`.
+- Site run `results/sites2` covers 37/85 (stopped by a session restart) and predates the fixes above: rerun it.
+- Discord MFA "invalid code": not reproduced. Mocked-API runs, SW restarts and idle gaps all send one correct request. Discord's client retries the totp POST on 502/504/52x (`retries: 2`), so a dynamo-side 5xx after delivery would replay a used code; a bad ticket gives `MFA_INVALID_TICKET`, so "invalid code" means discord accepted the ticket. Next: the user reproduces with `?debug` and reads `/dynamo/~/!/log` (method/status/time per request) to count totp attempts.
+- Turnstile/Cloudflare challenges: decided not to tune against them (bot-detection evasion).
 
 ## Known limits / decisions
 - CDN bot scoring of the relay's TLS/HTTP2 fingerprint (Cloudflare on some endpoints, Akamai/Fastly news sites, Twitch Kasada playback, Discord QR gateway). **Decision: no fingerprint spoofing and no retry-on-403 protocol switching** (that's detection evasion; an attempt was blocked).
