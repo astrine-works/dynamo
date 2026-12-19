@@ -7,6 +7,7 @@
 let client = null;
 let epoxyModule = null;
 let ready = false;
+let initPromise = null;
 const pending = [];
 
 async function init(config) {
@@ -31,8 +32,20 @@ const sockets = new Map();
 
 function handleMessage(port, msg) {
 	if (msg.type === 'init') {
-		if (!ready && !client) init(msg.config).catch((e) => port.postMessage({ type: 'error', error: String(e) }));
+		if (!initPromise) {
+			initPromise = init(msg.config).catch((e) => {
+				initPromise = null;
+				port.postMessage({ type: 'error', error: String(e) });
+			});
+		}
 		whenReady(() => port.postMessage({ type: 'ready' }));
+		return;
+	}
+
+	if (msg.type === 'port') {
+		const incoming = msg.port;
+		incoming.onmessage = (ev) => handleMessage(incoming, ev.data);
+		incoming.start?.();
 		return;
 	}
 

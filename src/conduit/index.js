@@ -29,7 +29,12 @@ export function createConduitTransport(port) {
 						status: msg.status,
 						statusText: msg.statusText,
 						headers: msg.headers,
-						body: null,
+						body: new ReadableStream({
+							start(c) {
+								c.enqueue(new Uint8Array(msg.body));
+								c.close();
+							}
+						}),
 						arrayBuffer: () => Promise.resolve(msg.body),
 					});
 				});

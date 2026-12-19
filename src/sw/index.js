@@ -16,6 +16,7 @@ import { rewriteJs } from '../shared/js.js';
 import { createRewriter } from '../shared/rewrite.js';
 import { createCodec } from '../shared/url.js';
 import { createTransport } from './transport.js';
+import { createConduitTransport } from '../conduit/index.js';
 
 const sw = self;
 const swUrl = new URL(sw.location.href);
@@ -132,9 +133,7 @@ sw.addEventListener('message', (e) => {
 		}
 	}
 	if (d.dy === 'conduit' && d.port) {
-		import(`${origin}${base}conduit-sw.js`).then((mod) => {
-			transport = mod.createConduitTransport(d.port);
-		});
+		transport = createConduitTransport(d.port);
 	}
 });
 

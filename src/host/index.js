@@ -45,8 +45,16 @@ export class Dynamo {
 				// send a MessagePort to the service worker for fetch transport
 				const channel = new MessageChannel();
 				reg.active.postMessage({ dy: 'conduit', port: channel.port1 }, [channel.port1]);
+				worker.port.postMessage({ type: 'port', port: channel.port2 }, [channel.port2]);
 				this._conduitWorker = worker;
-				this._conduitPort = channel.port2;
+				// re-establish the conduit port when the SW restarts
+				navigator.serviceWorker.addEventListener('controllerchange', () => {
+					const ctrl = navigator.serviceWorker.controller;
+					if (!ctrl) return;
+					const ch = new MessageChannel();
+					ctrl.postMessage({ dy: 'conduit', port: ch.port1 }, [ch.port1]);
+					worker.port.postMessage({ type: 'port', port: ch.port2 }, [ch.port2]);
+				});
 				return reg;
 			});
 			this.ready = conduitReady;

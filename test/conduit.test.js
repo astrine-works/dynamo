@@ -197,6 +197,12 @@ test('conduit SW transport: createConduitTransport wraps port messages', async (
 	assert.equal(res.status, 200);
 	assert.equal(res.statusText, 'OK');
 	assert.deepEqual(res.headers, [['content-type', 'text/plain']]);
+	assert.ok(res.body instanceof ReadableStream, 'body is a ReadableStream');
+	const reader = res.body.getReader();
+	const { value, done } = await reader.read();
+	assert.equal(new TextDecoder().decode(value), 'hello');
+	const next = await reader.read();
+	assert.ok(next.done, 'stream is closed after single chunk');
 	const ab = await res.arrayBuffer();
 	assert.equal(new TextDecoder().decode(ab), 'hello');
 
