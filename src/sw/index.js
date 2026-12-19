@@ -31,7 +31,7 @@ const transport = createTransport({
 	mode: opts.transport || 'auto',
 });
 
-const config = (extra) => ({ p: prefix, b: base, s: clientUrl, x: opts.codec || 'plain', ...extra });
+const config = (extra) => ({ p: prefix, b: base, s: clientUrl, x: opts.codec || 'plain', ...(opts.dws ? { d: opts.dws } : {}), ...extra });
 const injectFor = (url, extra) =>
 	`<script src="${clientUrl}" data-dy="${escapeAttr(JSON.stringify(config({ u: url, ...extra })))}"></script>`;
 const rw = createRewriter(codec, { inject: injectFor });
@@ -472,7 +472,16 @@ async function proxy(e, real, cl) {
 
 	const isDoc = nav || dest === 'iframe' || dest === 'frame' || dest === 'document';
 	const mime = contentType.split(';')[0].trim().toLowerCase();
-	if (isDoc && (mime === 'text/html' || mime === 'application/xhtml+xml' || (mime === '' && nav))) {
+	let resBody = res.body;
+	let html = mime === 'text/html' || mime === 'application/xhtml+xml';
+	if (isDoc && mime === '' && nav && resBody) {
+		// no Content-Type: the browser sniffs, and only markup becomes HTML
+		const sniffed = await sniff(resBody);
+		resBody = sniffed.body;
+		html = sniffed.html;
+	}
+	if (isDoc && html) {
+		if (mime === '') headers.set('content-type', 'text/html');
 		headers.delete('content-length');
 		const extra = {
 			r: document_referrer(req, refUrl, target, topNav),
@@ -480,7 +489,7 @@ async function proxy(e, real, cl) {
 			v: jar.version,
 			t: topNav ? 1 : 0,
 		};
-		return new Response(htmlStream(res.body, target.href, contentType, extra), init);
+		return new Response(htmlStream(resBody, target.href, contentType, extra), init);
 	}
 	if (dest === 'script' || dest === 'worker' || dest === 'sharedworker') {
 		if (status >= 200 && status < 300) {
@@ -492,7 +501,55 @@ async function proxy(e, real, cl) {
 			return new Response(out, init);
 		}
 	}
-	return new Response(res.body, init);
+	return new Response(resBody, init);
+}
+
+// the HTML signatures of the MIME sniffing standard, over a body's first
+// bytes; the bytes read are put back in front of the rest
+const HTML_SIGS = /^(?:<!doctype html|<html|<head|<script|<iframe|<h1|<div|<font|<table|<a|<style|<title|<b|<body|<br|<p)[ >]|^<!--/i;
+async function sniff(body) {
+	const reader = body.getReader();
+	const got = [];
+	let size = 0;
+	let done = false;
+	while (size < 512) {
+		const r = await reader.read();
+		if (r.done) {
+			done = true;
+			break;
+		}
+		got.push(r.value);
+		size += r.value.byteLength;
+	}
+	const head = new Uint8Array(Math.min(size, 512));
+	let o = 0;
+	for (const c of got) {
+		if (o >= head.length) break;
+		head.set(c.subarray(0, head.length - o), o);
+		o += Math.min(c.byteLength, head.length - o);
+	}
+	let start = 0;
+	if (head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf) start = 3;
+	while (start < head.length && (head[start] === 9 || head[start] === 10 || head[start] === 12 || head[start] === 13 || head[start] === 32)) start++;
+	const text = String.fromCharCode(...head.subarray(start, start + 16));
+	const out = new ReadableStream({
+		start(c) {
+			for (const g of got) c.enqueue(g);
+			if (done) c.close();
+		},
+		async pull(c) {
+			if (done) return;
+			const r = await reader.read();
+			if (r.done) {
+				done = true;
+				c.close();
+			} else c.enqueue(r.value);
+		},
+		cancel(why) {
+			return reader.cancel(why);
+		},
+	});
+	return { html: HTML_SIGS.test(text), body: out };
 }
 
 function document_referrer(req, refUrl, target, topNav) {

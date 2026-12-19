@@ -10,7 +10,7 @@ const SEARCH = 'https://duckduckgo.com/?q=%s';
 
 export class Dynamo {
 	/**
-	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'auto' | 'http' | 'mux' }} [opts]
+	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'auto' | 'http' | 'mux', directWebSockets?: string[] }} [opts]
 	 */
 	constructor(opts = {}) {
 		this.base = opts.base ?? '/dynamo/';
@@ -21,6 +21,8 @@ export class Dynamo {
 		if (opts.codec && opts.codec !== 'plain') params.set('codec', opts.codec);
 		if (opts.debug) params.set('debug', '1');
 		if (opts.transport && opts.transport !== 'auto') params.set('transport', opts.transport);
+		// hosts whose WebSockets the browser opens itself instead of the relay
+		if (opts.directWebSockets?.length) params.set('dws', opts.directWebSockets.join(','));
 		const q = params.size ? `?${params}` : '';
 		this.ready = Dynamo.register(`${this.base}sw.js${q}`, this.prefix);
 	}

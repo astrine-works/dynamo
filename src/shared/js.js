@@ -95,6 +95,8 @@ const REGEX_WORDS = new Set([
 	'extends',
 ]);
 const WINDOWY = /win|frame|opener|parent|global/i;
+const LITERAL_WORDS = new Set(['null', 'undefined', 'true', 'false', 'void', 'typeof', 'NaN', 'Infinity']);
+const TOP_MEMBERS = new Set(['location', 'document', 'frames', 'postMessage', 'parent', 'top', 'self', 'window', 'opener', 'closed', 'frameElement', 'history']);
 const WINDOWISH = new Set([
 	'window',
 	'self',
@@ -522,11 +524,20 @@ export function rewriteJs(src) {
 			else if (w === 2) {
 				const o = s.charCodeAt(j - 1) === 63 ? j - 1 : j; // ?.
 				const q = back(o);
-				if (q >= 0 && backKind === 0 && isId(s.charCodeAt(q))) {
+				const idObj = q >= 0 && backKind === 0 && isId(s.charCodeAt(q));
+				// window, self, parent... and names that say they hold one;
+				// or a .top used the way only a window's is: compared for
+				// identity (w !== w.top), or followed by a window's member.
+				// (A miss leaks the real top; a false hit only costs a getter
+				// call, which answers this.top for anything but a window.)
+				if (idObj) {
 					const name = wordAt(q);
-					// window, self, parent... and names that say they hold one
-					if (WINDOWISH.has(name) || WINDOWY.test(name)) edit(a, b, NAMES.top);
+					if (WINDOWISH.has(name) || WINDOWY.test(name)) {
+						edit(a, b, NAMES.top);
+						return;
+					}
 				}
+				if (windowTopAfter(b) || (idObj && comparedBefore(q))) edit(a, b, NAMES.top);
 			}
 			return;
 		}
@@ -692,6 +703,51 @@ export function rewriteJs(src) {
 			return s.charCodeAt(o2) !== 123 || !blockBrace(o2) ? 1 : 0;
 		}
 		return 1;
+	}
+	// x.top followed by an identity comparison with something that is not a
+	// literal, or by a member only a window has
+	function windowTopAfter(b) {
+		const k = nextSig(b);
+		const c = s.charCodeAt(k);
+		if ((c === 61 || c === 33) && s.charCodeAt(k + 1) === 61) {
+			let m = k + 2;
+			if (s.charCodeAt(m) === 61) m++;
+			m = nextSig(m);
+			const d = s.charCodeAt(m);
+			if ((d >= 48 && d <= 57) || d === 34 || d === 39 || d === 96 || d === 45 || d === 46 || d === 43) return false;
+			if (isId(d)) {
+				let e = m;
+				while (e < n && isId(s.charCodeAt(e))) e++;
+				if (LITERAL_WORDS.has(s.slice(m, e))) return false;
+			}
+			return true;
+		}
+		if (c === 46 && s.charCodeAt(k + 1) !== 46) {
+			const m = nextSig(k + 1);
+			let e = m;
+			while (e < n && isId(s.charCodeAt(e))) e++;
+			return TOP_MEMBERS.has(s.slice(m, e));
+		}
+		return false;
+	}
+	// x.y.top whose whole member chain is the right side of == != === !==
+	function comparedBefore(q) {
+		let st = wordStart(q);
+		for (;;) {
+			const p = back(st);
+			if (p > 0 && backKind === 0 && s.charCodeAt(p) === 46 && s.charCodeAt(p - 1) !== 46 && s.charCodeAt(p - 1) !== 63) {
+				const p2 = back(p);
+				if (p2 >= 0 && backKind === 0 && isId(s.charCodeAt(p2))) {
+					st = wordStart(p2);
+					continue;
+				}
+			}
+			break;
+		}
+		const p = back(st);
+		if (p < 1 || backKind !== 0 || s.charCodeAt(p) !== 61) return false;
+		const c = s.charCodeAt(p - 1);
+		return c === 61 || c === 33;
 	}
 	// is the { at o a block rather than an object?
 	function blockBrace(o) {

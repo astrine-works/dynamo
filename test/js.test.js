@@ -161,3 +161,15 @@ test('dynamic import specifiers', () => {
 		assert.equal(unrewriteJs(rewriteJs(src)), src, `${src} round-trips`);
 	}
 });
+
+test('window-style .top', () => {
+	const rw = [
+		['if (b !== b.top) for (; b && b !== b.top; b = b.parent) {}', 'if (b !== b.$dy$top) for (; b && b !== b.$dy$top; b = b.parent) {}'],
+		['x.top.location.href', 'x.$dy$top.$dy$loc$.href'],
+		['a.top == b.top', 'a.$dy$top == b.$dy$top'],
+		['e.source.top.document', 'e.source.$dy$top.document'],
+	];
+	const keep = ['rect.top < 5', 'style.top = "5px"', 'p.top != null', 'a.top === 0', 'r.top - s.top', 'o.top'];
+	for (const [src, want] of rw) assert.equal(rewriteJs(src), want, src);
+	for (const src of keep) assert.equal(rewriteJs(src), src, src);
+});

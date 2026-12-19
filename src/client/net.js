@@ -127,6 +127,12 @@ export function installNet(env) {
 	if (NWS) {
 		const urls = new WeakMap();
 		const wsBase = `${env.nativeLocation.origin.replace(/^http/, 'ws')}${env.base}w?`;
+		const directList = String(env.cfg?.d ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+		const direct = (host) => {
+			if (!directList.length) return false;
+			host = host.toLowerCase();
+			return directList.some((d) => (d.startsWith('*.') ? host.endsWith(d.slice(1)) : host === d));
+		};
 		const WS = function WebSocket(url, protocols) {
 			if (!new.target) throw new win.TypeError("Failed to construct 'WebSocket': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
 			let u;
@@ -141,6 +147,13 @@ export function installNet(env) {
 				throw domException(win, `Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol}' is not allowed.`, 'SyntaxError');
 			if (u.hash)
 				throw domException(win, `Failed to construct 'WebSocket': The URL contains a fragment identifier ('${u.hash}'). Fragment identifiers are not allowed in WebSocket URLs.`, 'SyntaxError');
+			// a host set up for direct WebSockets: the browser connects itself
+			// (its own TLS, the proxy's origin as Origin, no relay in between)
+			if (direct(u.hostname)) {
+				const ws = protocols === undefined ? Reflect.construct(NWS, [u.href], new.target) : Reflect.construct(NWS, [u.href, protocols], new.target);
+				urls.set(ws, u.href);
+				return ws;
+			}
 			const o = env.origin();
 			let cookie = '';
 			if (o !== 'null') {

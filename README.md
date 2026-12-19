@@ -115,7 +115,7 @@ The relay is an open HTTP proxy for whoever can reach it. Put `filter` (or your 
 
 ### Page
 
-`new Dynamo({ base, codec, search, debug, transport })`:
+`new Dynamo({ base, codec, search, debug, transport, directWebSockets })`:
 
 - `dy.ready`: resolves once the service worker controls proxied pages
 - `dy.encode(url)` / `dy.decode(url)`: real ⇄ proxied
@@ -123,7 +123,11 @@ The relay is an open HTTP proxy for whoever can reach it. Put `filter` (or your 
 - `dy.frame(iframe)`: `{ go(input), url, back(), forward(), reload(), onnavigate(fn) }` (`onnavigate`
   also fires on same-document navigations)
 
-`codec: 'xor'` hides the origin in proxied URLs. `transport` is `'auto'` (default), `'http'` or `'mux'`. `debug: true` makes the service worker report every
+`codec: 'xor'` hides the origin in proxied URLs. `transport` is `'auto'` (default), `'http'` or `'mux'`.
+`directWebSockets: ['gateway.discord.gg', '*.example.com']` lets the browser open those hosts'
+WebSockets itself instead of through the relay: the connection then leaves from the user's own
+browser (its address, its network's filtering) with the proxy's origin as `Origin`, so use it only for
+services that refuse the relay and do not check `Origin`. `debug: true` makes the service worker report every
 request it refuses on the `dynamo-debug` BroadcastChannel and keep a log at `/dynamo/~/!/log`.
 
 ### Custom transports
@@ -150,6 +154,8 @@ npm test
   accessors, so a few things can tell: `.location` on an `Object.create(null)` object, a function
   declared as `function location() {}` (its `name`), and a bare `location` inside `with (obj)` when
   `obj` has no such property.
+- Services that bind a login step to the page's real origin refuse it: Discord's QR-code login
+  (remote-auth gateway) is one. Email/password + MFA login works.
 - WebRTC is fenced off (no ICE candidates leave the proxy) rather than proxied.
 - `el.style.prop = 'url(blob:…)'` through a named CSS property isn't mapped (Chrome answers those
   through an interceptor); `setProperty`, `cssText`, stylesheets and markup are.
