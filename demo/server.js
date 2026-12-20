@@ -4,7 +4,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { dynamo } from '../server/index.js';
 
 const port = Number(process.argv[2] || process.env.PORT || 8080);
-const dy = dynamo({ allowPrivate: !!process.env.DY_ALLOW_PRIVATE, watch: true });
+const dy = dynamo({ allowPrivate: !!process.env.DY_ALLOW_PRIVATE, watch: true, impersonate: process.env.DY_IMPERSONATE !== '0' });
 const page = new URL('./index.html', import.meta.url);
 const epoxyDir = new URL('../node_modules/@mercuryworkshop/epoxy-tls/full/', import.meta.url);
 

@@ -12,15 +12,25 @@ import { createHash } from 'node:crypto';
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
-/** accept a WebSocket upgrade; returns { send(buf), onmessage, onclose, close() } */
-export function acceptWebSocket(req, socket) {
+/**
+ * accept a WebSocket upgrade; returns { send(buf), onmessage, onclose, close() }
+ * A browser (or epoxy in one) fails a socket whose server answers none of the
+ * subprotocols it offered, so one of them is selected: the first of `prefer`
+ * that was offered, else the first offered.
+ */
+export function acceptWebSocket(req, socket, prefer = []) {
 	const key = req.headers['sec-websocket-key'];
 	if (!key) {
 		socket.destroy();
 		return null;
 	}
 	const accept = createHash('sha1').update(key + GUID).digest('base64');
-	socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+	const offered = String(req.headers['sec-websocket-protocol'] ?? '')
+		.split(',')
+		.map((p) => p.trim())
+		.filter(Boolean);
+	const chosen = prefer.find((p) => offered.includes(p)) ?? offered[0];
+	socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${chosen ? `Sec-WebSocket-Protocol: ${chosen}\r\n` : ''}\r\n`);
 	socket.setNoDelay(true);
 	const ws = { onmessage: null, onclose: null, closed: false };
 	let buf = Buffer.alloc(0);

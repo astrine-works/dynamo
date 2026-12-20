@@ -223,6 +223,22 @@ test('wisp endpoint accepts upgrade at /dynamo/c and speaks Wisp', async () => {
 	server.close();
 });
 
+test('wisp endpoint selects the subprotocol the client offers (browsers fail the socket otherwise)', async () => {
+	const dy = dynamo({ allowPrivate: true });
+	const server = createHttpServer((req, res) => dy.handle(req, res) || res.writeHead(404).end());
+	server.on('upgrade', (req, socket, head) => dy.upgrade(req, socket, head) || socket.destroy());
+	const port = await listen(server);
+	const ws = new WebSocket(`ws://127.0.0.1:${port}${dy.base}c`, ['wisp-v1', 'wisp-v2']);
+	const outcome = await new Promise((resolve) => {
+		ws.onopen = () => resolve(ws.protocol);
+		ws.onerror = () => resolve('failed');
+	});
+	assert.equal(outcome, 'wisp-v2');
+	ws.close();
+	dy.close();
+	server.close();
+});
+
 test('serveWisp: IPv6 and mapped private literals blocked when allowPrivate is false', () => {
 	const ws = mockWs();
 	serveWisp(ws, { allowPrivate: false, isPrivate: (ip) => ip === '::1' || ip === '::ffff:127.0.0.1' || ip.startsWith('fd'), timeout: 5000 });

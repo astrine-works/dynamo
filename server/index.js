@@ -28,7 +28,9 @@ import { fileURLToPath } from 'node:url';
 import { createCodec } from '../src/shared/url.js';
 import { acceptWebSocket, serveMux } from './mux.js';
 import { createUpstream } from './upstream.js';
+import { createImpersonating } from './impersonate.js';
 import { serveWisp } from './wisp.js';
+import { startTurn } from './turn.js';
 
 export const distPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
 
@@ -93,14 +95,23 @@ function isPrivate(ip) {
  * @param {object} [opts]
  * @param {string} [opts.base] the URL directory dynamo is served from ('/dynamo/')
  * @param {boolean} [opts.allowPrivate] let pages reach private/loopback addresses
+ * @param {false | { port?: number, bindHost?: string, externalIp?: string }} [opts.turn] the TURN server a page's WebRTC relays through (started on the first
+ *   page that asks for it; UDP 3478, or a free port when that is taken). Set `externalIp` to the address peers reach this machine at when it is
+ *   not the first non-loopback one. `false` turns WebRTC off.
  * @param {string} [opts.dist] where the built client files are
  * @param {number} [opts.timeout] upstream timeout in ms (30000)
+ * @param {boolean} [opts.impersonate] send https requests with the TLS and HTTP/2
+ *   fingerprint of the requesting browser, through curl-impersonate (on by
+ *   default where its curl_firefoxNN / curl_chromeNN commands are in PATH)
  * @param {(url: URL, req: import('node:http').IncomingMessage) => boolean} [opts.filter]
  *   return false to refuse a destination
  */
 export function dynamo(opts = {}) {
 	const base = opts.base ?? '/dynamo/';
 	const allowPrivate = !!opts.allowPrivate;
+	/** the TURN server, started by the first page that wants WebRTC */
+	let turnStart = null;
+	const turn = () => (turnStart ??= opts.turn === false ? Promise.resolve(null) : startTurn({ ...opts.turn, isPrivate, allowPrivate }).catch(() => null));
 	const dist = opts.dist ?? distPath;
 	const timeout = opts.timeout ?? 30000;
 	const prefix = `${base}~/`;
@@ -125,7 +136,12 @@ export function dynamo(opts = {}) {
 	const http = new HttpAgent({ ...agentOpts, lookup });
 	// these connections speak HTTP/1.1, and say so in the TLS handshake
 	const https = new HttpsAgent({ ...agentOpts, lookup, ALPNProtocols: ['http/1.1'] });
-	const upstream = createUpstream({ httpAgent: http, httpsAgent: https, lookup, timeout, http2: opts.http2 !== false });
+	const nodeUpstream = createUpstream({ httpAgent: http, httpsAgent: https, lookup, timeout, http2: opts.http2 !== false });
+	// Requests that look, on the wire, like the browser that made them (see
+	// impersonate.js). Where curl-impersonate is not installed, or the browser is
+	// not one it has a profile for, the plain upstream answers.
+	const impersonating = opts.impersonate === false ? null : createImpersonating({ lookup, timeout, profiles: opts.impersonateProfiles });
+	const upstream = (url, method, headers) => (impersonating?.available && impersonating.for(url, method, headers)) || nodeUpstream(url, method, headers);
 
 	// --- static files ------------------------------------------------------
 	const files = new Map();
@@ -417,6 +433,18 @@ export function dynamo(opts = {}) {
 			relay(req, res, params.get('u'));
 			return true;
 		}
+		if (name === 'rtc' && req.method === 'GET') {
+			// the ICE servers a proxied page's WebRTC is held to: this machine's TURN, with short-lived credentials
+			let host = 'localhost';
+			try {
+				host = new URL(`http://${req.headers.host}`).hostname.replace(/^\[|\]$/g, '');
+			} catch {}
+			turn().then((t) => {
+				res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+				res.end(JSON.stringify({ iceServers: t ? [t.credentials(host)] : [] }));
+			});
+			return true;
+		}
 		if (u.startsWith(prefix)) {
 			// a proxied URL the service worker did not answer: a document
 			// opened before the worker was installed, or a request from a
@@ -450,7 +478,7 @@ export function dynamo(opts = {}) {
 			return true;
 		}
 		if (u === `${base}c` || u.startsWith(`${base}c?`)) {
-			const ws = acceptWebSocket(req, socket);
+			const ws = acceptWebSocket(req, socket, ['wisp-v2', 'wisp-v1']);
 			if (ws) serveWisp(ws, { lookup, filter: opts.filter, allowPrivate, timeout, isPrivate });
 			return true;
 		}
@@ -467,6 +495,7 @@ export function dynamo(opts = {}) {
 			if (!handle(req, res)) next();
 		},
 		close() {
+			turnStart?.then((t) => t?.close());
 			http.destroy();
 			https.destroy();
 		},
