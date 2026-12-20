@@ -188,24 +188,92 @@ test('conduit SW transport: createConduitTransport wraps port messages', async (
 	assert.equal(sent.url, 'https://example.com');
 	assert.equal(sent.method, 'GET');
 
-	// simulate response from SharedWorker
-	const body = new ArrayBuffer(5);
-	new Uint8Array(body).set([104, 101, 108, 108, 111]); // "hello"
-	port.onmessage({ data: { type: 'fetch-res', id: sent.id, status: 200, statusText: 'OK', headers: [['content-type', 'text/plain']], body } });
+	// simulate the SharedWorker: the head, then the body in pieces
+	const chunk = (s) => new TextEncoder().encode(s).buffer;
+	port.onmessage({ data: { type: 'fetch-res', id: sent.id, status: 200, statusText: 'OK', headers: [['content-type', 'text/plain']] } });
 
 	const res = await p;
 	assert.equal(res.status, 200);
 	assert.equal(res.statusText, 'OK');
 	assert.deepEqual(res.headers, [['content-type', 'text/plain']]);
 	assert.ok(res.body instanceof ReadableStream, 'body is a ReadableStream');
-	const reader = res.body.getReader();
-	const { value, done } = await reader.read();
-	assert.equal(new TextDecoder().decode(value), 'hello');
-	const next = await reader.read();
-	assert.ok(next.done, 'stream is closed after single chunk');
-	const ab = await res.arrayBuffer();
-	assert.equal(new TextDecoder().decode(ab), 'hello');
 
+	// a piece is readable while the response is still open
+	const reader = res.body.getReader();
+	port.onmessage({ data: { type: 'fetch-chunk', id: sent.id, chunk: chunk('hel') } });
+	const first = await reader.read();
+	assert.equal(new TextDecoder().decode(first.value), 'hel');
+	assert.equal(first.done, false);
+
+	port.onmessage({ data: { type: 'fetch-chunk', id: sent.id, chunk: chunk('lo') } });
+	port.onmessage({ data: { type: 'fetch-end', id: sent.id } });
+	assert.equal(new TextDecoder().decode((await reader.read()).value), 'lo');
+	assert.ok((await reader.read()).done, 'stream closes at fetch-end');
+
+	t.close();
+});
+
+test('conduit SW transport: arrayBuffer() collects the streamed body', async () => {
+	const { createConduitTransport } = await import('../src/conduit/index.js');
+	const port = { onmessage: null, posted: [], postMessage(msg) { this.posted.push(msg); } };
+	const t = createConduitTransport(port);
+	const p = t.request('https://example.com', { method: 'GET', keyed: [], loose: [], body: undefined, cache: 'default' });
+	const id = port.posted[0].id;
+	const enc = (s) => new TextEncoder().encode(s).buffer;
+	port.onmessage({ data: { type: 'fetch-res', id, status: 200, statusText: '', headers: [] } });
+	const res = await p;
+	port.onmessage({ data: { type: 'fetch-chunk', id, chunk: enc('ab') } });
+	port.onmessage({ data: { type: 'fetch-chunk', id, chunk: enc('cd') } });
+	port.onmessage({ data: { type: 'fetch-end', id } });
+	assert.equal(new TextDecoder().decode(await res.arrayBuffer()), 'abcd');
+	t.close();
+});
+
+test('conduit SW transport: a failure mid-body errors the stream', async () => {
+	const { createConduitTransport } = await import('../src/conduit/index.js');
+	const port = { onmessage: null, posted: [], postMessage(msg) { this.posted.push(msg); } };
+	const t = createConduitTransport(port);
+	const p = t.request('https://example.com', { method: 'GET', keyed: [], loose: [], body: undefined, cache: 'default' });
+	const id = port.posted[0].id;
+	port.onmessage({ data: { type: 'fetch-res', id, status: 200, statusText: '', headers: [] } });
+	const res = await p;
+	const reader = res.body.getReader();
+	port.onmessage({ data: { type: 'fetch-chunk', id, chunk: new TextEncoder().encode('x').buffer } });
+	assert.equal(new TextDecoder().decode((await reader.read()).value), 'x');
+	// what was already read stays read; the rest of the body is an error
+	port.onmessage({ data: { type: 'fetch-error', id, error: 'connection reset' } });
+	await assert.rejects(reader.read(), { message: 'connection reset' });
+	t.close();
+});
+
+test('conduit SW transport: cancelling the body tells the worker to stop', async () => {
+	const { createConduitTransport } = await import('../src/conduit/index.js');
+	const port = { onmessage: null, posted: [], postMessage(msg) { this.posted.push(msg); } };
+	const t = createConduitTransport(port);
+	const p = t.request('https://example.com', { method: 'GET', keyed: [], loose: [], body: undefined, cache: 'default' });
+	const id = port.posted[0].id;
+	port.onmessage({ data: { type: 'fetch-res', id, status: 200, statusText: '', headers: [] } });
+	const res = await p;
+	await res.body.cancel();
+	assert.deepEqual(port.posted.at(-1), { type: 'fetch-cancel', id });
+	// what the worker had in flight is dropped, not delivered to a closed stream
+	port.onmessage({ data: { type: 'fetch-chunk', id, chunk: new ArrayBuffer(1) } });
+	t.close();
+});
+
+test('conduit SW transport: abort after the head errors the body and cancels', async () => {
+	const { createConduitTransport } = await import('../src/conduit/index.js');
+	const port = { onmessage: null, posted: [], postMessage(msg) { this.posted.push(msg); } };
+	const t = createConduitTransport(port);
+	const ac = new AbortController();
+	const p = t.request('https://example.com', { method: 'GET', keyed: [], loose: [], body: undefined, cache: 'default', signal: ac.signal });
+	const id = port.posted[0].id;
+	port.onmessage({ data: { type: 'fetch-res', id, status: 200, statusText: '', headers: [] } });
+	const res = await p;
+	const reader = res.body.getReader();
+	ac.abort();
+	await assert.rejects(reader.read(), { name: 'AbortError' });
+	assert.deepEqual(port.posted.at(-1), { type: 'fetch-cancel', id });
 	t.close();
 });
 

@@ -28,6 +28,14 @@ function whenReady(fn) {
 	else pending.push(fn);
 }
 
+// response bodies being streamed to a port, by request id: cancel() them
+const portFetches = new WeakMap();
+function getFetches(port) {
+	let m = portFetches.get(port);
+	if (!m) { m = new Map(); portFetches.set(port, m); }
+	return m;
+}
+
 const portSockets = new WeakMap();
 function getSockets(port) {
 	let m = portSockets.get(port);
@@ -56,6 +64,9 @@ function handleMessage(port, msg) {
 
 	if (msg.type === 'fetch') {
 		whenReady(async () => {
+			const id = msg.id;
+			const fetches = getFetches(port);
+			let sent = false;
 			try {
 				const headers = {};
 				if (msg.headers) for (const [k, v] of msg.headers) headers[k] = v;
@@ -65,14 +76,44 @@ function handleMessage(port, msg) {
 					body: msg.body ?? undefined,
 					redirect: 'manual',
 				});
+				// a Response built in JS drops Set-Cookie (a forbidden response
+				// header); epoxy keeps every header, repeated ones as arrays, on
+				// rawHeaders
 				const resHeaders = [];
-				for (const [k, v] of res.headers) resHeaders.push([k, v]);
-				const body = await res.arrayBuffer();
-				port.postMessage({ type: 'fetch-res', id: msg.id, status: res.status, statusText: res.statusText || '', headers: resHeaders, body }, [body]);
+				if (res.rawHeaders) {
+					for (const [k, v] of Object.entries(res.rawHeaders)) {
+						if (Array.isArray(v)) for (const x of v) resHeaders.push([k, String(x)]);
+						else resHeaders.push([k, String(v)]);
+					}
+				} else for (const [k, v] of res.headers) resHeaders.push([k, v]);
+				// the head goes out now and the body as it arrives: a stream
+				// (server-sent events, a chat reply) is usable while it runs
+				const reader = res.body ? res.body.getReader() : null;
+				if (reader) fetches.set(id, reader);
+				port.postMessage({ type: 'fetch-res', id, status: res.status, statusText: res.statusText || '', headers: resHeaders });
+				sent = true;
+				while (reader) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					// a view onto a bigger buffer is copied, a whole one moves
+					const whole = value.byteOffset === 0 && value.byteLength === value.buffer.byteLength;
+					const chunk = whole ? value.buffer : value.slice().buffer;
+					port.postMessage({ type: 'fetch-chunk', id, chunk }, [chunk]);
+				}
+				fetches.delete(id);
+				port.postMessage({ type: 'fetch-end', id });
 			} catch (e) {
-				port.postMessage({ type: 'fetch-res', id: msg.id, error: String(e) });
+				// a cancelled stream is not an error anyone is waiting on
+				if (fetches.delete(id) || !sent) port.postMessage({ type: sent ? 'fetch-error' : 'fetch-res', id, error: String(e) });
 			}
 		});
+		return;
+	}
+
+	if (msg.type === 'fetch-cancel') {
+		const reader = getFetches(port).get(msg.id);
+		getFetches(port).delete(msg.id);
+		reader?.cancel().catch(() => {});
 		return;
 	}
 
@@ -88,7 +129,13 @@ function handleMessage(port, msg) {
 					},
 					(err) => port.postMessage({ type: 'ws-event', id, event: 'error', error: String(err) }),
 					(data) => {
-						if (data instanceof ArrayBuffer) port.postMessage({ type: 'ws-event', id, event: 'message', data }, [data]);
+						// epoxy hands binary frames over as a Uint8Array: a page gets
+						// bytes, as a WebSocket gives them, not a view onto epoxy's memory
+						if (ArrayBuffer.isView(data)) {
+							const whole = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength;
+							const buf = whole ? data.buffer : data.slice().buffer;
+							port.postMessage({ type: 'ws-event', id, event: 'message', data: buf }, [buf]);
+						} else if (data instanceof ArrayBuffer) port.postMessage({ type: 'ws-event', id, event: 'message', data }, [data]);
 						else port.postMessage({ type: 'ws-event', id, event: 'message', data });
 					},
 				);
