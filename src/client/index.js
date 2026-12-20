@@ -16,8 +16,25 @@ import { installStorage } from './storage.js';
 import { installMisc } from './misc.js';
 import { installBlob } from './blob.js';
 
+// a runtime that dies while starting leaves its realm half-made (hooks without
+// the helpers the rewritten code calls): say where, then let it propagate
 function boot() {
 	const g = self;
+	try {
+		start(g);
+	} catch (e) {
+		try {
+			const s = g.document?.currentScript;
+			g.console.error(
+				`[dynamo] runtime failed to start in ${g.location?.href} (origin ${g.origin}, name "${g.name}", top ${g.top === g}, cfg ${String(s?.getAttribute('data-dy')).slice(0, 240)}):`,
+				e,
+			);
+		} catch {}
+		throw e;
+	}
+}
+
+function start(g) {
 	const isWindow = typeof g.window !== 'undefined' && g.window === g;
 	let cfg;
 	const adopt = isWindow ? g.$dy$adopt : null;
@@ -57,6 +74,18 @@ function boot() {
 }
 
 /**
+ * The origin the proxy's files are served from. location.origin is the URL's,
+ * and the URL about:srcdoc has none: Firefox answers "null" there, though the
+ * document has its creator's origin, which window.origin gives.
+ */
+function nativeOriginOf(win, cfg) {
+	const o = win.location.origin;
+	if (o !== 'null') return o;
+	if (win.origin && win.origin !== 'null') return win.origin;
+	return cfg.s ? new URL(cfg.s).origin : o;
+}
+
+/**
  * set up the runtime in `win` (this realm, or a same-origin child window)
  * @param {any} win
  * @param {object} cfg  { u, p, b, x, c, r, t, o, w }
@@ -66,7 +95,7 @@ export function install(win, cfg, parentEnv) {
 	const isWindow = typeof win.window !== 'undefined' && win.window === win;
 	const h = realm(win);
 	const nativeLocation = win.location;
-	const proxyOrigin = nativeLocation.origin;
+	const proxyOrigin = nativeOriginOf(win, cfg);
 	const codec = parentEnv?.codec ?? createCodec({ prefix: cfg.p, origin: proxyOrigin, codec: cfg.x });
 	const rw = parentEnv?.rw ?? createRewriter(codec);
 
@@ -79,6 +108,7 @@ export function install(win, cfg, parentEnv) {
 		rw,
 		isWindow,
 		nativeLocation,
+		nativeOrigin: proxyOrigin,
 		parent: parentEnv,
 		base: cfg.b,
 	};
@@ -265,6 +295,40 @@ export function install(win, cfg, parentEnv) {
 	// the membrane: what a window (or its location) of another emulated
 	// origin looks like from here
 	const restricted = new WeakMap();
+	// A window of a real other origin (a sandboxed frame has an opaque one):
+	// the browser lets code read a few of its properties and throws on the
+	// rest, symbols included, which is how a page reaches the postMessage of
+	// the rewriter (x[$dy$pm]). This answers that symbol and passes the rest on.
+	const crossed = new WeakMap();
+	const crossWindow = (w) => {
+		let p = crossed.get(w);
+		if (!p) {
+			const poster = (k) => {
+				if (typeof k !== 'symbol') return null;
+				return k === env.pmSym ? env : (env.symFor?.(k) ?? null);
+			};
+			p = new Proxy(Object.create(null), {
+				get(_, k) {
+					const owner = poster(k);
+					if (owner) return owner.postFrom(w);
+					const v = Reflect.get(w, k);
+					if (k === 'window' || k === 'self' || k === 'parent' || k === 'top' || k === 'opener' || k === 'frames') return env.view(v, env);
+					return typeof v === 'function' ? v.bind(w) : v;
+				},
+				set: (_, k, v) => Reflect.set(w, k, v),
+				has(_, k) {
+					if (poster(k)) return true;
+					try {
+						return Reflect.has(w, k);
+					} catch {
+						return false;
+					}
+				},
+			});
+			crossed.set(w, p);
+		}
+		return p;
+	};
 	env.view = (target, viewer) => {
 		if (target === null || target === undefined || typeof target !== 'object') return target;
 		let te;
@@ -276,6 +340,10 @@ export function install(win, cfg, parentEnv) {
 				te = target[KEY];
 			}
 		} catch {
+			// reading our own marker threw: another origin's window, or not a window
+			try {
+				if (target.window === target) return crossWindow(target);
+			} catch {}
 			return target;
 		}
 		if (!te) {
@@ -378,6 +446,22 @@ export function install(win, cfg, parentEnv) {
 						return undefined;
 				}
 				if (typeof p === 'string' && /^\d+$/.test(p)) return env.view(w[p], env);
+				if (typeof p === 'string') {
+					// a named child frame: another origin's window still gives
+					// those to code of the child's own origin (reCAPTCHA's bframe
+					// reaches its sibling anchor frame through the parent)
+					for (let i = 0; i < w.length; i++) {
+						let c;
+						try {
+							c = w[i];
+							if (c.name !== p) continue;
+						} catch {
+							continue;
+						}
+						const v = env.view(c, env);
+						if (v === c) return c;
+					}
+				}
 				if (typeof p === 'symbol') {
 					// x[$dy$pm]: postMessage, from whichever realm the code runs in
 					const owner = env.symFor?.(p);

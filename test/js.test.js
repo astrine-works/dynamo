@@ -255,6 +255,22 @@ test('dynamic import specifiers', () => {
 	}
 });
 
+test('a line break after break/continue ends the statement: no label follows', () => {
+	assert.equal(rewriteJs('for (;;) { if (x) continue\n top[k] = 1 }'), 'for (;;) { if (x) continue\n $dy$top[k] = 1 }');
+	assert.equal(rewriteJs('for (;;) { break\n location.href = "x" }'), 'for (;;) { break\n $dy$loc$.href = "x" }');
+	assert.equal(rewriteJs('for (;;) { continue /* a\nb */ top() }'), 'for (;;) { continue /* a\nb */ $dy$top() }');
+	// a label on the same line is still a label
+	assert.equal(rewriteJs('top: for (;;) { continue top }'), 'top: for (;;) { continue top }');
+});
+
+test('a line comment ends at any line terminator (CRLF files, bare \\r)', () => {
+	assert.equal(rewriteJs('if (a) {\r\n    // here.\r\n    top = 1;\r\n}'), 'if (a) {\r\n    // here.\r\n    $dy$top = 1;\r\n}');
+	assert.equal(rewriteJs('a;\r// c\rtop = 1;'), 'a;\r// c\r$dy$top = 1;');
+	assert.equal(rewriteJs('a;\u2028// c\u2028location.href'), 'a;\u2028// c\u2028$dy$loc$.href');
+	// a line comment that is the last thing in the file
+	assert.equal(rewriteJs('top = 1; // end'), '$dy$top = 1; // end');
+});
+
 test('window-style .top', () => {
 	const rw = [
 		['if (b !== b.top) for (; b && b !== b.top; b = b.parent) {}', 'if (b !== b.$dy$top) for (; b && b !== b.$dy$top; b = b.parent) {}'],

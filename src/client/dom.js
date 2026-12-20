@@ -1,7 +1,7 @@
 // The DOM: URL reflection, navigation attributes, markup sinks, script text,
 // documents and frames.
 import { refresh, SANDBOX_MARK, srcset, css } from '../shared/html.js';
-import { KEY, accessor, method } from './core.js';
+import { KEY, accessor, method, domException } from './core.js';
 
 // navigation attributes (written in proxy form, read back as written)
 const NAV = {
@@ -100,7 +100,7 @@ export function installDom(env) {
 	};
 	const injectTag = (extra) => {
 		const cfg = JSON.stringify({ ...env.cfg, c: undefined, ...extra });
-		return `<script src="${env.cfg.s ?? `${env.nativeLocation.origin}${env.base}client.js`}" data-dy="${cfg.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"></script>`;
+		return `<script src="${env.cfg.s ?? `${env.nativeOrigin}${env.base}client.js`}" data-dy="${cfg.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"></script>`;
 	};
 	env.injectTag = injectTag;
 	// the document a frame's javascript: URL evaluates to
@@ -165,6 +165,106 @@ export function installDom(env) {
 		return value;
 	};
 	env.attrIn = attrIn;
+
+	// iframe.sandbox, the property and its token list, write the attribute
+	// natively, past attrIn: the frame would stay truly opaque (no worker
+	// controls it, its window answers nothing). The property goes through
+	// attrIn afterwards. The list can not: the browser re-serialises its tokens
+	// and loses attrIn's marker, so its mutators work on the tokens the page
+	// sees and write the attribute themselves.
+	const IFR = win.HTMLIFrameElement?.prototype;
+	const DTL = win.DOMTokenList?.prototype;
+	if (IFR && DTL) {
+		// token list -> its iframe. Shared with the realms of one page: code
+		// takes the list from one realm's getter and calls add() from another's
+		const owners = env.parent?.sandboxOwners ?? new WeakMap();
+		env.sandboxOwners = owners;
+		const tokens = (el) => {
+			const v = nGetAttr.call(el, 'sandbox');
+			return v === null ? [] : [...new Set(unHtml(v).split(/[ \t\n\f\r]+/).filter(Boolean))];
+		};
+		const store = (el, list) => nSetAttr.call(el, 'sandbox', attrIn(el, 'sandbox', list.join(' ')));
+		const check = (t) => {
+			if (t === '') throw domException(win, "Failed to execute 'add' on 'DOMTokenList': The token provided must not be empty.", 'SyntaxError');
+			if (/[ \t\n\f\r]/.test(t)) throw domException(win, `Failed to execute 'add' on 'DOMTokenList': The token provided ('${t}') contains HTML space characters, which are not valid in tokens.`, 'InvalidCharacterError');
+			return t;
+		};
+		accessor(
+			h,
+			IFR,
+			'sandbox',
+			function (g) {
+				const list = g.call(this);
+				owners.set(list, this);
+				return list;
+			},
+			function (s, v) {
+				s.call(this, v);
+				const w = nGetAttr.call(this, 'sandbox');
+				if (w !== null) store(this, [w]);
+			},
+		);
+		method(h, DTL, 'add', function (n, ...a) {
+			const el = owners.get(this);
+			if (!el) return n.apply(this, a);
+			const list = tokens(el);
+			for (const t of a.map((x) => check(String(x)))) if (!list.includes(t)) list.push(t);
+			store(el, list);
+		});
+		method(h, DTL, 'remove', function (n, ...a) {
+			const el = owners.get(this);
+			if (!el) return n.apply(this, a);
+			const drop = a.map((x) => check(String(x)));
+			store(el, tokens(el).filter((t) => !drop.includes(t)));
+		});
+		method(h, DTL, 'toggle', function (n, token, force) {
+			const el = owners.get(this);
+			if (!el) return n.call(this, token, force);
+			const t = check(String(token));
+			const list = tokens(el);
+			const has = list.includes(t);
+			if (has && force !== true) {
+				store(el, list.filter((x) => x !== t));
+				return false;
+			}
+			if (!has && force !== false) {
+				list.push(t);
+				store(el, list);
+				return true;
+			}
+			return has;
+		});
+		method(h, DTL, 'replace', function (n, from, to) {
+			const el = owners.get(this);
+			if (!el) return n.call(this, from, to);
+			const f = check(String(from));
+			const t = check(String(to));
+			const list = tokens(el);
+			const i = list.indexOf(f);
+			if (i === -1) return false;
+			list[i] = t;
+			store(el, [...new Set(list)]);
+			return true;
+		});
+		accessor(
+			h,
+			DTL,
+			'value',
+			function (g) {
+				const v = g.call(this);
+				return owners.has(this) ? unHtml(v) : v;
+			},
+			function (s, v) {
+				const el = owners.get(this);
+				if (el) store(el, [String(v)]);
+				else s.call(this, v);
+			},
+		);
+		method(h, DTL, 'toString', function (n) {
+			const v = n.call(this);
+			return owners.has(this) ? unHtml(v) : v;
+		});
+	}
 
 	method(h, E, 'setAttribute', function (n, name, value) {
 		return n.call(this, name, attrIn(this, String(name), value));

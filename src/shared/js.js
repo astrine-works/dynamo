@@ -43,6 +43,16 @@ export const NAMES = {
 	name: '$dy$n',
 };
 
+// where a line comment ends: any line terminator, not only \n (a CRLF file's
+// comment would otherwise swallow its \r, and the scan back over the
+// whitespace after it would stop inside the comment)
+const LT = /[\n\r\u2028\u2029]/g;
+const lineEnd = (s, from) => {
+	LT.lastIndex = from;
+	const m = LT.exec(s);
+	return m === null ? -1 : m.index;
+};
+
 const SHORT = '/*$dy$*/:';
 const EVAL_CLOSE = ')/*$dy$*/';
 
@@ -278,7 +288,7 @@ export function rewriteJs(src) {
 			if (s.charCodeAt(j) === 47) {
 				const d = s.charCodeAt(j + 1);
 				if (d === 47) {
-					const e = s.indexOf('\n', j + 2);
+					const e = lineEnd(s, j + 2);
 					j = e === -1 ? n : e + 1;
 					continue;
 				}
@@ -295,7 +305,7 @@ export function rewriteJs(src) {
 	// --- the scan -----------------------------------------------------------
 	let i = 0;
 	if (s.charCodeAt(0) === 35 && s.charCodeAt(1) === 33) {
-		const nl = s.indexOf('\n');
+		const nl = lineEnd(s, 0);
 		i = nl === -1 ? n : nl;
 	}
 	// open template expressions: brace depth inside each
@@ -340,7 +350,7 @@ export function rewriteJs(src) {
 			const p = end - 1;
 			const d = s.charCodeAt(end);
 			if (d === 47) {
-				let e = s.indexOf('\n', end + 1);
+				let e = lineEnd(s, end + 1);
 				if (e === -1) e = n;
 				push(p, e, R_COMMENT);
 				i = e;
@@ -581,7 +591,9 @@ export function rewriteJs(src) {
 		}
 
 		const pw = pk === 0 && pc >= 0 && isId(pc) ? wordAt(j) : '';
-		if (pw === 'break' || pw === 'continue') return; // labels stay as written
+		// labels stay as written; a line break after break/continue ends the
+		// statement (no label), and what follows is an ordinary statement
+		if ((pw === 'break' || pw === 'continue') && !lineBreak(j + 1, a)) return;
 		// a function's or a class's own name (function location() {},
 		// function* top() {}, class top {}): a binding like any other
 		if (w !== 5) {
@@ -955,7 +967,7 @@ export function rewriteJs(src) {
 				}
 				prev = 34;
 			} else if (d === 47 && s.charCodeAt(j + 1) === 47) {
-				const e = s.indexOf('\n', j);
+				const e = lineEnd(s, j);
 				j = e === -1 ? n : e;
 			} else if (d === 47 && s.charCodeAt(j + 1) === 42) {
 				const e = s.indexOf('*/', j + 2);

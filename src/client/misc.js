@@ -1,6 +1,7 @@
 // Messaging, history, code from strings, and what stacks, timings and styles
 // say about URLs.
 import { KEY, accessor, method, hidden, domException } from './core.js';
+import { postForm } from '../shared/post.js';
 
 export function installMisc(env) {
 	const { win, h, codec, rw } = env;
@@ -67,15 +68,21 @@ export function installMisc(env) {
 	};
 	/** postMessage to window `target`, from this realm */
 	env.postTo = (target, message, a2, a3) => {
+		// (message, targetOrigin, transfer) or (message, options): the second
+		// argument picks the overload as WebIDL does. Anything that is an object
+		// (an array too: postMessage(m, [port]) reads its options from the array
+		// and finds none), null and undefined (one argument) are the options.
 		let to = '/';
 		let transfer = [];
-		if (a2 !== null && typeof a2 === 'object' && !Array.isArray(a2)) {
+		if (a2 === null || a2 === undefined) {
+			// no options
+		} else if (typeof a2 === 'object' || typeof a2 === 'function') {
 			to = a2.targetOrigin === undefined ? '/' : String(a2.targetOrigin);
 			transfer = a2.transfer ?? [];
-		} else if (a2 !== undefined) {
+		} else {
 			to = String(a2);
 			if (a3 !== undefined) transfer = a3;
-		} else throw new win.TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.".replace('1 argument', '2 arguments').replace('0 present', '1 present'));
+		}
 		const want = targetOriginOf(to);
 		let te = null;
 		try {
@@ -217,7 +224,7 @@ export function installMisc(env) {
 					return new URL(env.unwrap(t.url)).origin;
 				} catch {}
 			}
-			if (o === env.nativeLocation.origin) return env.origin();
+			if (o === env.nativeOrigin) return env.origin();
 			return o;
 		});
 		accessor(h, ME, 'source', function (g) {
@@ -233,19 +240,30 @@ export function installMisc(env) {
 
 	// --- history and the Navigation API --------------------------------------------
 	const HP = win.History.prototype;
+	// A page can call one realm's History.prototype on another's history: YouTube
+	// takes pristine prototypes from a throwaway iframe and binds what it finds
+	// there to window.history. The call acts on the document the history
+	// belongs to, so that document's runtime answers it, not the realm the
+	// function came from (an about:blank frame, which refuses every URL).
+	const histories = env.parent?.histories ?? new WeakMap();
+	env.histories = histories;
+	try {
+		histories.set(win.history, env);
+	} catch {}
 	for (const m of ['pushState', 'replaceState']) {
 		method(h, HP, m, function (n, state, title, url) {
 			if (url === undefined || url === null) return n.call(this, state, title);
+			const e = histories.get(this) ?? env;
 			let u;
 			try {
-				u = env.resolve(String(url));
+				u = e.resolve(String(url));
 			} catch {
-				throw domException(win, `Failed to execute '${m}' on 'History': A history state object with URL '${url}' cannot be created in a document with origin '${env.origin()}' and URL '${env.href()}'.`, 'SecurityError');
+				throw domException(win, `Failed to execute '${m}' on 'History': A history state object with URL '${url}' cannot be created in a document with origin '${e.origin()}' and URL '${e.href()}'.`, 'SecurityError');
 			}
-			const cur = new URL(env.href());
+			const cur = new URL(e.href());
 			if (u.origin !== cur.origin || (u.protocol !== 'http:' && u.protocol !== 'https:'))
-				throw domException(win, `Failed to execute '${m}' on 'History': A history state object with URL '${u.href}' cannot be created in a document with origin '${env.origin()}' and URL '${env.href()}'.`, 'SecurityError');
-			return n.call(this, state, title, codec.encode(u));
+				throw domException(win, `Failed to execute '${m}' on 'History': A history state object with URL '${u.href}' cannot be created in a document with origin '${e.origin()}' and URL '${e.href()}'.`, 'SecurityError');
+			return n.call(this, state, title, e.codec.encode(u));
 		});
 	}
 	const NHE = win.NavigationHistoryEntry?.prototype;
@@ -281,7 +299,7 @@ export function installMisc(env) {
 			try {
 				const u = new URL(dest);
 				if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
-				if (u.origin === env.nativeLocation.origin) {
+				if (u.origin === env.nativeOrigin) {
 					if (u.pathname.startsWith(env.base)) return; // ours
 					real = env.origin() + u.pathname + u.search + u.hash; // an escaped root-relative URL
 				} else real = u.href;
@@ -290,28 +308,8 @@ export function installMisc(env) {
 			}
 			e.preventDefault();
 			const to = codec.encode(real);
-			if (e.formData) {
-				const f = win.document.createElement('form');
-				f.method = 'post';
-				f.action = real;
-				const src = e.sourceElement;
-				if (src?.enctype) f.enctype = src.enctype;
-				for (const [k, v] of e.formData) {
-					const i = win.document.createElement('input');
-					i.type = v instanceof win.File ? 'file' : 'hidden';
-					i.name = k;
-					if (v instanceof win.File) {
-						const dt = new win.DataTransfer();
-						dt.items.add(v);
-						i.files = dt.files;
-					} else i.value = v;
-					f.appendChild(i);
-				}
-				f.style.display = 'none';
-				win.document.documentElement.appendChild(f);
-				f.submit();
-				f.remove();
-			} else if (e.navigationType === 'replace') env.nativeLocation.replace(to);
+			if (e.formData) postForm(win.document, real, e.formData, e.sourceElement?.enctype);
+			else if (e.navigationType === 'replace') env.nativeLocation.replace(to);
 			else env.nativeLocation.assign(to);
 		});
 	}
@@ -358,7 +356,7 @@ export function installMisc(env) {
 	const nGCS = win.getComputedStyle;
 	if (nGCS) {
 		const views = new WeakMap();
-		const proxyOrigin = env.nativeLocation.origin;
+		const proxyOrigin = env.nativeOrigin;
 		win.getComputedStyle = h.disguise(
 			function getComputedStyle(...a) {
 				const cs = nGCS.apply(this, a);
@@ -385,7 +383,7 @@ export function installMisc(env) {
 	}
 	const CSD = win.CSSStyleDeclaration?.prototype;
 	if (CSD) {
-		const fix = (v) => (typeof v === 'string' && (v.indexOf(codec.full) !== -1 || v.indexOf(env.nativeLocation.origin) !== -1) ? env.unwrapAll(v) : v);
+		const fix = (v) => (typeof v === 'string' && (v.indexOf(codec.full) !== -1 || v.indexOf(env.nativeOrigin) !== -1) ? env.unwrapAll(v) : v);
 		method(h, CSD, 'getPropertyValue', function (n, p) {
 			return fix(n.call(this, p));
 		});
@@ -423,9 +421,27 @@ function registry(env) {
 }
 
 function installErrors(env) {
-	const { win } = env;
+	const { win, h } = env;
 	const E = win.Error;
-	if (typeof E.captureStackTrace === 'function') {
+	// V8 builds a stack through Error.prepareStackTrace. Firefox has
+	// captureStackTrace and the property too, and ignores it: only an engine
+	// that uses the hook gets the V8 treatment
+	const v8 = (() => {
+		if (typeof E.captureStackTrace !== 'function') return false;
+		const had = Object.getOwnPropertyDescriptor(E, 'prepareStackTrace');
+		try {
+			E.prepareStackTrace = () => 'probe';
+			return new E().stack === 'probe';
+		} catch {
+			return false;
+		} finally {
+			try {
+				if (had) Object.defineProperty(E, 'prepareStackTrace', had);
+				else delete E.prepareStackTrace;
+			} catch {}
+		}
+	})();
+	if (v8) {
 		// V8: format stacks as V8 does, with real URLs
 		let user;
 		const fmt = (err, frames) => {
@@ -461,15 +477,10 @@ function installErrors(env) {
 				enumerable: false,
 			});
 		} catch {}
-	} else {
-		const d = Object.getOwnPropertyDescriptor(E.prototype, 'stack');
-		if (d?.get) {
-			Object.defineProperty(E.prototype, 'stack', {
-				...d,
-				get() {
-					return env.unwrapAll(d.get.call(this));
-				},
-			});
-		}
+	} else if (Object.getOwnPropertyDescriptor(E.prototype, 'stack')?.get) {
+		// Firefox, Safari: stack is an accessor on the prototype
+		accessor(h, E.prototype, 'stack', function (g) {
+			return env.unwrapAll(g.call(this));
+		});
 	}
 }

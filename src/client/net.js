@@ -5,6 +5,8 @@ import { KEY, accessor, method, domException } from './core.js';
 export function installNet(env) {
 	const { win, h, codec, rw } = env;
 	const unwrap = env.unwrap;
+	// a Request's URL as the browser has it, before the getter below unwraps it
+	const nReqUrl = win.Request && Object.getOwnPropertyDescriptor(win.Request.prototype, 'url').get;
 
 	for (const [iface, prop] of [
 		['Request', 'url'],
@@ -27,15 +29,19 @@ export function installNet(env) {
 		});
 	}
 
-	// a realm no worker controls: requests are sent in proxy form, and the
-	// relay answers them itself
-	if (!env.controlled) {
+	// Requests leave in proxy form whoever answers them: the relay in a realm
+	// no worker controls, the service worker anywhere else. In real form a
+	// request names its real host to the browser before the worker sees it, and
+	// whatever filters by host there (a content blocker, tracking protection)
+	// drops it: PerimeterX's collectors, and so its captcha, never got through.
+	{
 		const nFetch = win.fetch;
 		win.fetch = h.disguise(
 			function fetch(input, init) {
 				if (win.Request && input instanceof win.Request) {
-					const to = env.sub(Object.getOwnPropertyDescriptor(win.Request.prototype, 'url').get.call(input));
-					return nFetch.call(this, new win.Request(to, input), init);
+					const was = nReqUrl.call(input);
+					const to = env.sub(was);
+					return nFetch.call(this, to === was ? input : new win.Request(to, input), init);
 				}
 				return nFetch.call(this, typeof input === 'string' || input instanceof win.URL ? env.sub(input) : input, init);
 			},
@@ -126,7 +132,7 @@ export function installNet(env) {
 	const NWS = win.WebSocket;
 	if (NWS) {
 		const urls = new WeakMap();
-		const wsBase = `${env.nativeLocation.origin.replace(/^http/, 'ws')}${env.base}w?`;
+		const wsBase = `${env.nativeOrigin.replace(/^http/, 'ws')}${env.base}w?`;
 		const directList = String(env.cfg?.d ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
 		const direct = (host) => {
 			if (!directList.length) return false;
@@ -214,7 +220,7 @@ export function installNet(env) {
 			// code the service worker never sees: wrap it here
 			const code = syncText(u.href);
 			const cfg = { ...env.cfg, u: env.blobOut(u.href), w: 1, c: '', ck: env.cookies?.jar.dump() ?? [], o: u.protocol === 'data:' ? 'null' : env.origin(), base: env.baseHref() };
-			const runtime = syncText(env.cfg.s ?? `${env.nativeLocation.origin}${env.base}client.js`);
+			const runtime = syncText(env.cfg.s ?? `${env.nativeOrigin}${env.base}client.js`);
 			const blob = new win.Blob([`self.$dy$cfg=${JSON.stringify(cfg)};${runtime}\n${rw.js(code)}`], { type: 'text/javascript' });
 			return env.blobIn(win.URL.createObjectURL(blob));
 		}
@@ -349,19 +355,95 @@ export function installNet(env) {
 		} catch {}
 	}
 
-	// --- WebRTC: no ICE candidates that could leave the proxy ---------------------
+	// --- WebRTC: nothing leaves the browser except through the operator's relay ---
+	// Peer-to-peer media cannot cross a web proxy, and ICE would tell every
+	// STUN/TURN server the page names (and the peer) the user's own addresses.
+	// Every connection is therefore forced to relay-only through the proxy's
+	// own TURN server (server/turn.js, asked for its short-lived credentials
+	// the first time a page makes a connection), or the servers the operator
+	// configured (cfg.rt.iceServers). With neither, ICE has nothing to gather
+	// and the call fails. The page's own servers and policy are never used,
+	// only kept to be read back by getConfiguration(). The native constructor
+	// must not stay reachable: not through .constructor, not through the
+	// prototype chain, not through setConfiguration().
+	let builtin = null;
+	const rtcServers = () => {
+		if (env.cfg?.rt) return env.cfg.rt.iceServers ?? [];
+		// an about:blank or srcdoc frame has no origin of its own to ask from
+		if (env.parent?.rtcServers) return env.parent.rtcServers();
+		if (builtin && Date.now() < builtin.until) return builtin.servers;
+		let servers = [];
+		let ttl = 60e3;
+		try {
+			const x = new win.XMLHttpRequest();
+			x.open('GET', `${env.nativeOrigin}${env.cfg.b}rtc`, false);
+			x.send();
+			if (x.status === 200) {
+				servers = JSON.parse(x.responseText).iceServers ?? [];
+				if (servers.length) ttl = 6 * 3600e3;
+			}
+		} catch {}
+		builtin = { servers, until: Date.now() + ttl };
+		return servers;
+	};
+	env.rtcServers = rtcServers;
+	const isObj = (o) => o !== null && (typeof o === 'object' || typeof o === 'function');
+	const fenced = (c) => (c === undefined || c === null || isObj(c) ? { ...c, iceServers: rtcServers(), iceTransportPolicy: 'relay' } : c);
+	const asked = new win.WeakMap();
+	const askedOf = (c) => (isObj(c) ? { iceServers: c.iceServers, iceTransportPolicy: c.iceTransportPolicy } : null);
+	const urlsOf = (list) => {
+		try {
+			return [...(list ?? [])].map((s) => {
+				const o = { urls: Array.isArray(s.urls) ? [...s.urls] : [s.urls] };
+				if (s.username !== undefined) o.username = s.username;
+				if (s.credential !== undefined) o.credential = s.credential;
+				return o;
+			});
+		} catch {
+			return [];
+		}
+	};
+	const rtcBuilt = new win.Map();
 	for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) {
 		const N = win[name];
 		if (!N) continue;
-		const R = {
-			[name]: function (cfg = {}, ...rest) {
-				if (!new.target) throw new win.TypeError(`Failed to construct '${name}': Please use the 'new' operator.`);
-				return Reflect.construct(N, [{ ...cfg, iceServers: [], iceTransportPolicy: 'relay' }, ...rest], new.target);
-			},
-		}[name];
-		h.disguise(R, N);
-		R.prototype = N.prototype;
-		Object.setPrototypeOf(R, N);
+		let R = rtcBuilt.get(N);
+		if (!R) {
+			R = {
+				[N.name]: function (...a) {
+					if (!new.target) throw new win.TypeError(`Failed to construct '${N.name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.`);
+					const [cfg, ...rest] = a;
+					const pc = Reflect.construct(N, [fenced(cfg), ...rest], new.target);
+					asked.set(pc, askedOf(cfg));
+					return pc;
+				},
+			}[N.name];
+			h.disguise(R, N);
+			Object.defineProperty(R, 'prototype', { value: N.prototype, writable: false });
+			try {
+				Object.defineProperty(N.prototype, 'constructor', { value: R, writable: true, configurable: true });
+			} catch {}
+			method(h, N.prototype, 'setConfiguration', function (n, ...a) {
+				if (a.length === 0) return n.call(this);
+				const r = n.call(this, fenced(a[0]));
+				asked.set(this, askedOf(a[0]));
+				return r;
+			});
+			method(h, N.prototype, 'getConfiguration', function (n) {
+				const c = n.call(this);
+				const a = asked.get(this);
+				if (a) {
+					c.iceServers = urlsOf(a.iceServers);
+					c.iceTransportPolicy = a.iceTransportPolicy ?? 'all';
+				}
+				return c;
+			});
+			if (typeof N.generateCertificate === 'function') {
+				const gen = N.generateCertificate;
+				Object.defineProperty(R, 'generateCertificate', { value: h.disguise(function generateCertificate(...a) { return Reflect.apply(gen, N, a); }, gen), writable: true, configurable: true, enumerable: true });
+			}
+			rtcBuilt.set(N, R);
+		}
 		Object.defineProperty(win, name, { value: R, writable: true, configurable: true, enumerable: false });
 	}
 	if (win.WebTransport) {
@@ -370,7 +452,10 @@ export function installNet(env) {
 			throw domException(win, 'WebTransport is not available through this proxy.', 'NotSupportedError');
 		};
 		h.disguise(T, N);
-		T.prototype = N.prototype;
+		Object.defineProperty(T, 'prototype', { value: N.prototype, writable: false });
+		try {
+			Object.defineProperty(N.prototype, 'constructor', { value: T, writable: true, configurable: true });
+		} catch {}
 		Object.defineProperty(win, 'WebTransport', { value: T, writable: true, configurable: true, enumerable: false });
 	}
 

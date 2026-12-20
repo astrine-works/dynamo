@@ -5,12 +5,13 @@
 //   await dy.ready;
 //   dy.frame(document.querySelector('iframe')).go('https://example.com');
 import { createCodec } from '../shared/url.js';
+import { postForm } from '../shared/post.js';
 
 const SEARCH = 'https://duckduckgo.com/?q=%s';
 
 export class Dynamo {
 	/**
-	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'auto' | 'http' | 'mux' | 'conduit', directWebSockets?: string[], conduit?: { wasm?: string, module?: string } }} [opts]
+	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'auto' | 'http' | 'mux' | 'conduit', directWebSockets?: string[], webrtc?: { iceServers: { urls: string | string[], username?: string, credential?: string }[] }, conduit?: { wasm?: string, module?: string } }} [opts]
 	 */
 	constructor(opts = {}) {
 		this.base = opts.base ?? '/dynamo/';
@@ -24,6 +25,8 @@ export class Dynamo {
 		// hosts whose WebSockets the browser opens itself instead of the relay
 		if (opts.directWebSockets?.length) params.set('dws', opts.directWebSockets.join(','));
 		if (opts.transport === 'conduit') params.set('conduit', '1');
+		// the TURN servers WebRTC may relay through (relay-only, never anything else)
+		if (opts.webrtc?.iceServers?.length) params.set('rtc', JSON.stringify({ iceServers: opts.webrtc.iceServers }));
 		const q = params.size ? `?${params}` : '';
 		this.ready = Dynamo.register(`${this.base}sw.js${q}`, this.prefix);
 
@@ -31,8 +34,9 @@ export class Dynamo {
 			const baseReady = this.ready;
 			const conduitReady = this.ready.then(async (reg) => {
 				const wispUrl = `${location.origin.replace(/^http/, 'ws')}${this.base}c`;
-				const workerUrl = `${this.base}conduit-worker.js`;
-				const worker = new SharedWorker(workerUrl, { type: 'module', name: 'dynamo-conduit' });
+				const v = typeof __CONDUIT_VERSION__ === 'string' ? __CONDUIT_VERSION__ : 'dev';
+				const workerUrl = `${this.base}conduit-worker.js?v=${v}`;
+				const worker = new SharedWorker(workerUrl, { type: 'module', name: `dynamo-conduit-${v}` });
 				worker.port.start();
 				const config = { wisp: wispUrl, ...(opts.conduit || {}) };
 				worker.port.postMessage({ type: 'init', config });
@@ -129,13 +133,16 @@ export class Dynamo {
 		window.addEventListener('message', (e) => {
 			if (e.source === iframe.contentWindow && e.data?.dynamo === 'url') for (const fn of listeners) fn(e.data.url);
 		});
-		// a proxied page that navigates its "top" sends the host here: keep it in the frame
+		// a proxied page that navigates its "top" sends the host here: keep it
+		// in the frame, a POST form with its body
 		if (window.navigation) {
 			window.navigation.addEventListener('navigate', (e) => {
 				const dest = e.destination.url;
 				if (dest.startsWith(dy.codec.full) && e.cancelable && !e.hashChange) {
 					e.preventDefault();
-					iframe.src = dest;
+					const doc = e.formData ? iframe.contentDocument : null;
+					if (doc) postForm(doc, dy.codec.decode(dest) ?? dest, e.formData, e.sourceElement?.enctype);
+					else iframe.src = dest;
 				}
 			});
 		}

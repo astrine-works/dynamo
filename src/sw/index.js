@@ -32,7 +32,12 @@ let transport = createTransport({
 	mode: opts.transport || 'auto',
 });
 
-const config = (extra) => ({ p: prefix, b: base, s: clientUrl, x: opts.codec || 'plain', ...(opts.dws ? { d: opts.dws } : {}), ...(opts.conduit ? { conduit: '1' } : {}), ...extra });
+// ?rtc=<json>: the operator's TURN servers for WebRTC ({ iceServers })
+let rtc = null;
+try {
+	if (opts.rtc) rtc = JSON.parse(opts.rtc);
+} catch {}
+const config = (extra) => ({ p: prefix, b: base, s: clientUrl, x: opts.codec || 'plain', ...(opts.dws ? { d: opts.dws } : {}), ...(opts.conduit ? { conduit: '1' } : {}), ...(rtc ? { rt: rtc } : {}), ...extra });
 const conduitBridgeUrl = opts.conduit ? `${origin}${base}conduit-bridge.js` : null;
 const injectFor = (url, extra) => {
 	const tag = `<script src="${clientUrl}" data-dy="${escapeAttr(JSON.stringify(config({ u: url, ...extra })))}"></script>`;
@@ -164,7 +169,11 @@ async function route(e) {
 		}
 	} else if (url.startsWith(origin)) {
 		cl = await clientOf(e);
-		if (!cl) return fetch(req); // a page that is not ours
+		if (!cl) {
+			// a page that is not ours
+			note({ passthrough: true, url, mode: req.mode, dest: req.destination, clientId: e.clientId || null, resultingClientId: e.resultingClientId || null, referrer: req.referrer });
+			return fetch(req);
+		}
 		if (cl.origin === 'null') return fail('opaque client, root-relative', url);
 		real = cl.origin + url.slice(origin.length);
 	} else {

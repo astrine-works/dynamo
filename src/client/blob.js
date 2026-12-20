@@ -8,7 +8,7 @@ const UUID = /^blob:(?:https?:\/\/[^/]+|null)\/([0-9a-fA-F-]{36})(.*)$/s;
 
 export function installBlob(env) {
 	const { win, h } = env;
-	const realPrefix = `blob:${env.nativeLocation.origin}/`; // (the real one: workers see an emulated location by now)
+	const realPrefix = `blob:${env.nativeOrigin}/`; // (the real one: workers see an emulated location by now)
 	const fake = () => {
 		const o = env.origin();
 		return o === 'null' ? null : `blob:${o}/`;
