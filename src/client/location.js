@@ -256,24 +256,28 @@ export function installGlobals(env) {
 	];
 	const nCreate = win.Object.create;
 	const UNSC = win.Symbol.unscopables;
-	// one frozen answer per combination of missing names (none: undefined)
-	const answers = [undefined];
-	for (let bits = 1; bits < 8; bits++) {
-		const u = nCreate(null);
-		SCOPED.forEach(([name], i) => {
-			if (bits & (1 << i)) u[name] = true;
+	// one answer for every object: it says, when asked about one of the
+	// names, whether the object the lookup is at has the real one
+	let at = null;
+	const answer = nCreate(null);
+	for (const [name, real] of SCOPED)
+		nDefine(answer, name, {
+			get: () => {
+				try {
+					return at !== null && !(real in at);
+				} catch {
+					return false;
+				}
+			},
+			enumerable: true,
 		});
-		answers.push(win.Object.freeze(u));
-	}
+	win.Object.freeze(answer);
 	const scopes = {
 		get: h.disguise(
 			function () {
 				if (this === null || (typeof this !== 'object' && typeof this !== 'function')) return undefined;
-				let bits = 0;
-				try {
-					for (let i = 0; i < 3; i++) if (!(SCOPED[i][1] in this)) bits |= 1 << i;
-				} catch {}
-				return answers[bits];
+				at = this;
+				return answer;
 			},
 			null,
 			'get [Symbol.unscopables]',
@@ -351,6 +355,98 @@ export function installGlobals(env) {
 			set.call(this, toHidden(this, v));
 		},
 	);
+
+	// A Proxy's traps are asked for the names as the page wrote them:
+	// p.location, rewritten to p.$dy$loc$, reaches get(target, 'location').
+	// What the trap answers with is treated as a window's own would be: the
+	// real location, top or eval never comes back out of it. (A proxy of a
+	// window or a document keeps the new names: its target answers those.)
+	const NProxy = win.Proxy;
+	if (NProxy) {
+		const REAL = new win.Map(SCOPED);
+		const nEval = win.eval;
+		const R2 = win.Reflect;
+		const nRGet = R2.get;
+		const nRSet = R2.set;
+		const nRHas = R2.has;
+		const realOf = (k) => {
+			if (typeof k === 'string') return k.charCodeAt(0) === 36 && k.charCodeAt(1) === 100 ? REAL.get(k) : undefined;
+			return k === env.pmSym || (k.description === 'postMessage' && env.symFor?.(k)) ? 'postMessage' : undefined;
+		};
+		const out = (k, v) => {
+			if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return v;
+			if (k === '$dy$loc$') return v === env.nativeLocation ? loc : v;
+			if (k === '$dy$eval') return v === nEval ? env.evalFn : v;
+			if (k === '$dy$top') {
+				try {
+					if (v.window === v) return v[KEYP] ? env.view(v, env) : env.top();
+				} catch {
+					return env.top();
+				}
+			}
+			return v;
+		};
+		const wrappers = new win.WeakMap();
+		const wrap = (handler) => {
+			if (handler === null || typeof handler !== 'object') return handler;
+			let w = wrappers.get(handler);
+			if (w) return w;
+			let g;
+			let st;
+			let hs;
+			try {
+				g = typeof handler.get === 'function';
+				st = typeof handler.set === 'function';
+				hs = typeof handler.has === 'function';
+			} catch {
+				return handler;
+			}
+			if (!g && !st && !hs) return handler;
+			// every other trap is inherited, as live as the handler's own
+			w = nCreate(handler);
+			const def = (name, value) => nDefine(w, name, { value, writable: true, configurable: true, enumerable: true });
+			if (g)
+				def('get', function (t, k, r) {
+					const f = handler.get;
+					if (typeof f !== 'function') return nRGet(t, k, r);
+					const real = realOf(k);
+					if (real === undefined || envOf(t)) return f.call(handler, t, k, r);
+					return out(k, f.call(handler, t, real, r));
+				});
+			if (st)
+				def('set', function (t, k, v, r) {
+					const f = handler.set;
+					if (typeof f !== 'function') return nRSet(t, k, v, r);
+					const real = realOf(k);
+					return f.call(handler, t, real === undefined || envOf(t) ? k : real, v, r);
+				});
+			if (hs)
+				def('has', function (t, k) {
+					const f = handler.has;
+					if (typeof f !== 'function') return nRHas(t, k);
+					const real = realOf(k);
+					return f.call(handler, t, real === undefined || envOf(t) ? k : real);
+				});
+			wrappers.set(handler, w);
+			return w;
+		};
+		const P = new NProxy(NProxy, {
+			construct: (t, args, nt) => R2.construct(t, [args[0], wrap(args[1])], nt === P ? t : nt),
+		});
+		h.disguised.set(P, h.fnToString.call(NProxy));
+		const nRevocable = NProxy.revocable;
+		try {
+			nDefine(NProxy, 'revocable', {
+				value: h.disguise(function revocable(target, handler) {
+					return nRevocable(target, wrap(handler));
+				}, nRevocable),
+				writable: true,
+				configurable: true,
+				enumerable: false,
+			});
+			nDefine(win, 'Proxy', { value: P, writable: true, configurable: true, enumerable: false });
+		} catch {}
+	}
 
 	// Event handler attributes run inside with (document) { with (form) {
 	// with (element) { ... } } }, and every element inherits the names above

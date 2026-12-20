@@ -82,6 +82,19 @@ const cases = {
 
 	'groupBy': 'if (!Object.groupBy) return "n/a"; const g = Object.groupBy(["top", "bottom", "top"], (x) => x); return [g.top, g.location, Object.keys(g), Object.getPrototypeOf(g), Object.groupBy.name, Object.groupBy.length]',
 
+	// a Proxy's traps see the names as written
+	'proxy get': 'const seen = []; const p = new Proxy({}, { get(t, k) { seen.push(String(k)); return 1 } }); p.location; p.top; p.eval; window.x = p; return [seen, x.top]',
+	'proxy set': 'const seen = []; const o = {}; const p = new Proxy(o, { set(t, k, v) { seen.push(k); t[k] = v; return true } }); p.location = 1; p.top = 2; return [seen, Object.keys(o), o.location]',
+	'proxy has in with': 'const seen = new Set(); const p = new Proxy({ location: "own" }, { has(t, k) { seen.add(String(k)); return k in t } }); with (p) { return [location, top === window, [...seen]] }',
+	'proxy like vue': 'const data = { location: "L", top: "T", $el: 1 }; const _p = new Proxy(data, { get(t, k) { return typeof k === "string" && k[0] === "$" ? "public:" + k : t[k] }, has(t, k) { return k[0] !== "_" } }); with (_p) { return [location, top, _p.location, _p.$el] }',
+	'proxy without traps': 'const o = { location: 3 }; const p = new Proxy(o, {}); p.top = 4; return [p.location, p.top, Object.keys(o), "location" in p]',
+	'proxy handler this': 'const hd = { n: 0, get(t, k) { this.n++; return this === hd } }; const p = new Proxy({}, hd); return [p.location, p.x, hd.n]',
+	'proxy handler changed later': 'const hd = { get() { return 1 } }; const p = new Proxy({ location: 5 }, hd); const a = p.location; hd.get = (t, k) => k; const b = p.location; delete hd.get; return [a, b, p.location]',
+	'proxy other traps': 'const seen = []; const p = new Proxy({ a: 1 }, { get: (t, k) => t[k], ownKeys(t) { seen.push("ownKeys"); return Reflect.ownKeys(t) }, deleteProperty(t, k) { seen.push("delete " + k); return delete t[k] } }); delete p.location; return [Object.keys(p), seen]',
+	'proxy revocable': 'const seen = []; const r = Proxy.revocable({}, { get(t, k) { seen.push(k); return 2 } }); const v = r.proxy.location; r.revoke(); try { r.proxy.location } catch (e) { return [v, seen, e.name] }',
+	'proxy returns globals': 'const p = new Proxy({}, { get: (t, k) => window[k] }); return [p.location === location, p.location.href, typeof p.eval, p.eval("1 + 1")]',
+	'Proxy looks native': 'let threw; try { Proxy({}, {}) } catch (e) { threw = e.name } return [typeof Proxy, Proxy.name, Proxy.length, String(Proxy), "prototype" in Proxy, threw, Proxy.revocable.name, Proxy.revocable.length, String(Proxy.revocable), new Proxy(function () { return 7 }, {})()]',
+
 	// with
 	'with own': 'const o = { location: "w", top: "t" }; with (o) { return [location, top] }',
 	'with missing': 'const o = { a: 1 }; with (o) { return [location.href, top === window, typeof eval, a] }',
