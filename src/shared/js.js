@@ -15,6 +15,10 @@
 //   window[k]       (and document/self/globalThis: a computed name could
 //                    be one of the above)                  -> window[$dy$k(k)]
 //
+// A function or class named location/top/eval is renamed like every other
+// binding; `$dy$n=` in front of it (a setter the runtime answers) puts its
+// .name back.
+//
 // The scanner never walks the script char by char. V8's regex engine jumps
 // straight to the next quote, slash or one of the four trigger words; strings,
 // comments, templates and regex literals are skipped with indexOf and their
@@ -36,6 +40,7 @@ export const NAMES = {
 	key: '$dy$k',
 	post: '$dy$post',
 	imp: '$dy$i',
+	name: '$dy$n',
 };
 
 const SHORT = '/*$dy$*/:';
@@ -587,7 +592,9 @@ export function rewriteJs(src) {
 				if (q >= 0 && backKind === 0 && isId(s.charCodeAt(q)) && wordAt(q) === 'function') kw = wordStart(q);
 			}
 			if (kw >= 0 && !(kw > 0 && s.charCodeAt(kw - 1) === 46)) {
-				edit(a, b, w === 1 ? NAMES.location : w === 2 ? NAMES.top : NAMES.eval);
+				const to = w === 1 ? NAMES.location : w === 2 ? NAMES.top : NAMES.eval;
+				named(kw, to, pw === 'class');
+				edit(a, b, to);
 				return;
 			}
 		}
@@ -734,6 +741,77 @@ export function rewriteJs(src) {
 			return isId(c) && r - wordStart(r) === 5 && s.startsWith('delete', wordStart(r));
 		}
 		return false;
+	}
+
+	// A function or class whose name is being renamed, its keyword at kw:
+	// put `$dy$n=` where the runtime can give it its real .name back.
+	// A declaration gets a statement of its own in front (`$dy$n=$dy$top;`,
+	// declarations are hoisted); an expression gets `$dy$n=` as a prefix
+	// where an assignment can stand. Anywhere else nothing is added.
+	function named(kw, to, isClass) {
+		let st = kw;
+		let p = back(st);
+		if (p >= 0 && backKind === 0 && isId(s.charCodeAt(p)) && wordAt(p) === 'async') {
+			st = wordStart(p);
+			if (st > 0 && s.charCodeAt(st - 1) === 46) return; // x.async
+			p = back(st);
+		}
+		const k = backKind;
+		const decl = (at) => {
+			// (a class declaration is not hoisted: nothing to assign yet)
+			if (!isClass) edit(at, at, `${NAMES.name}=${to};`);
+		};
+		const expr = () => edit(st, st, `${NAMES.name}=`);
+		if (p < 0) return decl(st);
+		if (k === R_HEAD || k === R_MID) return expr();
+		if (k !== 0) return decl(st); // after a literal: a new statement
+		const c = s.charCodeAt(p);
+		if (c === 59 || c === 123 || c === 125 || c === 93) return decl(st);
+		if (c === 40 || c === 44 || c === 91) return expr();
+		if (c === 63) {
+			if (s.charCodeAt(p - 1) !== 63) expr(); // a ? f : g, not a ?? f
+			return;
+		}
+		if (c === 61) {
+			const d = s.charCodeAt(p - 1);
+			if (d === 61 || d === 33 || d === 60 || d === 62) return; // == != <= >=
+			return expr();
+		}
+		if (c === 62) {
+			if (s.charCodeAt(p - 1) === 61) expr(); // =>
+			return;
+		}
+		if (c === 58) {
+			// an object's value or a ternary's branch; not a label or a case
+			const o = opener(st);
+			if (o === -1 || (o >= 0 && s.charCodeAt(o) === 123 && blockBrace(o))) return;
+			return expr();
+		}
+		if (c === 41) {
+			// if (x) function f() {} is not a place for a statement
+			const o = opener(p);
+			if (o < 0) return;
+			const q = back(o);
+			if (q >= 0 && backKind === 0 && isId(s.charCodeAt(q))) {
+				const v = wordAt(q);
+				if (v === 'if' || v === 'while' || v === 'for' || v === 'with') return;
+			}
+			return decl(st);
+		}
+		if (!isId(c)) return; // an operator
+		const ws = wordStart(p);
+		if (ws > 0 && s.charCodeAt(ws - 1) === 46) return decl(st); // x.return
+		const v = s.slice(ws, p + 1);
+		// (return <newline> function f() {} is a return and a declaration)
+		if (v === 'return' || v === 'yield') return lineBreak(p + 1, st) ? decl(st) : expr();
+		if (v === 'export') return decl(ws);
+		if (v === 'default') {
+			const q = back(ws);
+			if (q >= 0 && backKind === 0 && isId(s.charCodeAt(q)) && wordAt(q) === 'export') decl(wordStart(q));
+			return;
+		}
+		if (REGEX_WORDS.has(v)) return; // typeof function..., else function...
+		decl(st);
 	}
 
 	// an identifier at a, in key position and followed by , } or =: is it a
@@ -911,7 +989,7 @@ export function rewriteJs(src) {
 }
 
 const UNDO =
-	/\$dy\$k\(|\)\/\*\$dy\$k\*\/|\$dy\$i\(|\)\/\*\$dy\$i\*\/|\$dy\$e\(|\)\/\*\$dy\$\*\/|\/\*\$dy\$\*\/:\$dy\$(?:loc\$|top|eval|post)|\$dy\$m\(import\.meta\)|\?\.\[\$dy\$pm\]|\[\$dy\$pm\]|\$dy\$loc\$|\$dy\$top|\$dy\$eval|\$dy\$post/g;
+	/\$dy\$n=(?:\$dy\$(?:loc\$|top|eval);)?|\$dy\$k\(|\)\/\*\$dy\$k\*\/|\$dy\$i\(|\)\/\*\$dy\$i\*\/|\$dy\$e\(|\)\/\*\$dy\$\*\/|\/\*\$dy\$\*\/:\$dy\$(?:loc\$|top|eval|post)|\$dy\$m\(import\.meta\)|\?\.\[\$dy\$pm\]|\[\$dy\$pm\]|\$dy\$loc\$|\$dy\$top|\$dy\$eval|\$dy\$post/g;
 
 /** the source a rewritten script came from */
 export function unrewriteJs(s) {

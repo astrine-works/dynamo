@@ -130,7 +130,12 @@ export function installMisc(env) {
 		);
 		const define = (realmEnv, owner) => {
 			try {
-				Object.defineProperty(realmEnv.win.Object.prototype, owner.pmSym, { get: getterFor(owner), set: setter, configurable: true, enumerable: false });
+				const d = { get: getterFor(owner), set: setter, configurable: true, enumerable: false };
+				Object.defineProperty(realmEnv.win.Object.prototype, owner.pmSym, d);
+				// objects without a prototype answer through their hidden one,
+				// which every realm has to recognise as one
+				if (realmEnv.np) Object.defineProperty(realmEnv.np, owner.pmSym, d);
+				if (owner.np) realmEnv.nps?.add(owner.np);
 			} catch {}
 		};
 		const me = new WeakRef(env);
@@ -151,7 +156,10 @@ export function installMisc(env) {
 			for (const ref of reg) {
 				const other = ref.deref();
 				try {
-					if (other && other !== env) delete other.win.Object.prototype[sym];
+					if (other && other !== env) {
+						delete other.win.Object.prototype[sym];
+						if (other.np) delete other.np[sym];
+					}
 				} catch {}
 			}
 			const i = reg.indexOf(me);
@@ -172,7 +180,7 @@ export function installMisc(env) {
 		};
 	} else {
 		hidden(win, '$dy$post', { value: nPost ? h.disguise((...a) => nPost.apply(win, a), nPost, 'postMessage') : undefined });
-		Object.defineProperty(win.Object.prototype, sym, {
+		const d = {
 			get() {
 				return this.postMessage;
 			},
@@ -180,7 +188,9 @@ export function installMisc(env) {
 				Object.defineProperty(this, 'postMessage', { value: v, writable: true, enumerable: true, configurable: true });
 			},
 			configurable: true,
-		});
+		};
+		Object.defineProperty(win.Object.prototype, sym, d);
+		if (env.np) Object.defineProperty(env.np, sym, d);
 	}
 
 	// what a message event says about where it came from
