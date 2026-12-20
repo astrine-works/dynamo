@@ -1,10 +1,12 @@
-# dynamo
+> [!CAUTION]
+> **Dynamo is in Alpha.** The API works and the benchmark scores are real, but expect
+> breaking changes, missing docs, and rough edges. Bug reports and pull requests welcome.
 
-> **Alpha** — the API works and the benchmark scores are real, but expect
-> breaking changes, missing docs, and rough edges. Bug reports welcome.
+<h1 align=center>dynamo</h1>
 
-A service-worker web proxy engine that is small, fast, and faithful to the web platform.
+The best rewriter engine on the internet! Dynamo is a service-worker web proxy engine that is small, fast, and faithful to the web platform.
 
+## What makes Dynamo so good?
 - **169 / 169** web-platform fidelity checks and **0 / 80** escape vectors on
   [powerMouse's benchmark battery](https://github.com/Fracital/powerMouse/tree/master/bench)
   (the best published proxy, STomp, is at 159 / 169; Scramjet 120; Ultraviolet 90)
@@ -12,6 +14,8 @@ A service-worker web proxy engine that is small, fast, and faithful to the web p
 - **~375 MB/s** JavaScript rewriting on the bench's 15 MB script corpus
   (Scramjet 3.0: 65 MB/s, Ultraviolet: 12 MB/s), with every output still parsing
 - no WebAssembly, no TLS in JavaScript, no AST, no dependencies at run time
+
+> TL;DR: Dynamo has perfect fidelity benchmarks, 0 leaks, and it's also tiny and fast (41 kb, 375mb/s rewriting speed)
 
 ```js
 // server
