@@ -514,6 +514,8 @@ export function rewriteJs(src) {
 
 		// a member: x.location, x?.location (but not ...spread)
 		if (pc === 46 && pk === 0 && s.charCodeAt(j - 1) !== 46) {
+			// delete x.location removes x's own property: the name as written
+			if (deleted(j)) return;
 			if (w === 5) {
 				const opt = s.charCodeAt(j - 1) === 63;
 				edit(opt ? j - 1 : j, b, opt ? `?.[${NAMES.pm}]` : `[${NAMES.pm}]`);
@@ -575,21 +577,37 @@ export function rewriteJs(src) {
 
 		const pw = pk === 0 && pc >= 0 && isId(pc) ? wordAt(j) : '';
 		if (pw === 'break' || pw === 'continue') return; // labels stay as written
+		// a function's or a class's own name (function location() {},
+		// function* top() {}, class top {}): a binding like any other
+		if (w !== 5) {
+			let kw = -1; // where the function/class keyword starts
+			if (pw === 'function' || pw === 'class') kw = wordStart(j);
+			else if (pk === 0 && pc === 42) {
+				const q = back(j);
+				if (q >= 0 && backKind === 0 && isId(s.charCodeAt(q)) && wordAt(q) === 'function') kw = wordStart(q);
+			}
+			if (kw >= 0 && !(kw > 0 && s.charCodeAt(kw - 1) === 46)) {
+				edit(a, b, w === 1 ? NAMES.location : w === 2 ? NAMES.top : NAMES.eval);
+				return;
+			}
+		}
+		const nk = nextSig(b);
+		const nc = s.charCodeAt(nk);
+		// async top => ...: a parameter
+		const arrow = nc === 61 && s.charCodeAt(nk + 1) === 62;
 		if (
 			pw === 'get' ||
 			pw === 'set' ||
 			pw === 'static' ||
-			pw === 'async' ||
+			(pw === 'async' && !arrow) ||
 			pw === 'accessor'
 		)
 			return; // a class or object member's name
-		const nk = nextSig(b);
-		const nc = s.charCodeAt(nk);
 		const keyPos =
 			pk === 0 &&
 			(pc === 123 ||
 				pc === 44 ||
-				pc === 42 ||
+				(pc === 42 && starKey(j)) ||
 				pw === 'get' ||
 				pw === 'set' ||
 				pw === 'static' ||
@@ -617,9 +635,10 @@ export function rewriteJs(src) {
 		if (w === 3) {
 			if (nc === 40 && pw !== 'function') {
 				// direct eval: wrap its argument (unless this is a method
-				// named eval: `eval(a) {`)
+				// named eval: `eval(a) {`, in an object or after another
+				// member of a class)
 				const close = closeParen(nk);
-				if (close > 0 && !(keyPos && s.charCodeAt(nextSig(close + 1)) === 123)) {
+				if (close > 0 && !((keyPos || pc === 59 || pc === 125) && s.charCodeAt(nextSig(close + 1)) === 123)) {
 					edit(nk + 1, nk + 1, `${NAMES.evalCall}(`);
 					closes.push(close);
 					closeKinds.push(EVAL_CLOSE);
@@ -627,22 +646,16 @@ export function rewriteJs(src) {
 				}
 				return;
 			}
-			if (keyPos && (nc === 58 || nc === 40)) return;
-			if (keyPos && (nc === 44 || nc === 125)) {
-				const k = shorthand(a);
-				if (k === 2) return;
-				if (k === 1) {
-					edit(b, b, SHORT + NAMES.eval);
-					return;
-				}
-			}
-			edit(a, b, NAMES.eval);
-			return;
+			if (keyPos && nc === 40) return;
 		}
 
-		const name = w === 1 ? NAMES.location : NAMES.top;
-		// a method's name (location and top are never callable)
-		if (nc === 40 && (keyPos || pc === 59 || pc === 125 || pc < 0)) return;
+		const name = w === 1 ? NAMES.location : w === 2 ? NAMES.top : NAMES.eval;
+		// a method's name: top() { ... } (the globals are never callable, but
+		// a local function or parameter with the name is: top(x) has no body)
+		if (nc === 40 && (keyPos || pc === 59 || pc === 125 || pc < 0)) {
+			const close = closeParen(nk);
+			if (close < 0 || s.charCodeAt(nextSig(close + 1)) === 123) return;
+		}
 		if (nc === 58) {
 			// a key, a label, or a ternary branch
 			if (keyPos) {
@@ -651,15 +664,17 @@ export function rewriteJs(src) {
 			}
 			if (pk === 0 && (pc === 59 || pc === 125 || pc === 41 || pc < 0)) return; // label
 		}
+		// a class field's name: class A { x; location = 1 }, with line breaks
+		// where the semicolons would be too
 		if (
-			pk === 0 &&
-			(pc === 59 || pc === 125) &&
-			(nc === 61 || nc === 59 || nc === 125) &&
-			s.charCodeAt(nk + 1) !== 61 &&
+			((nc === 61 && s.charCodeAt(nk + 1) !== 61) || nc === 59 || nc === 125 || lineBreak(b, nk)) &&
+			(pk === 0
+				? pc === 59 || pc === 125 || pc === 123 || ((isId(pc) || pc === 41 || pc === 93) && lineBreak(j + 1, a))
+				: (pk === R_VALUE || pk === R_TAIL) && lineBreak(j + 1, a)) &&
 			shorthand(a) === 2
 		)
-			return; // class A { x; location = 1 }
-		if (keyPos && (nc === 44 || nc === 125 || nc === 61 || nc === 59)) {
+			return;
+		if (keyPos && !arrow && (nc === 44 || nc === 125 || nc === 61 || nc === 59)) {
 			const k = shorthand(a);
 			if (k === 2) return; // a class field
 			if (k === 1) {
@@ -668,6 +683,57 @@ export function rewriteJs(src) {
 			}
 		}
 		edit(a, b, name);
+	}
+
+	// is there a line terminator in [from, to)? (comments included: one with
+	// a line break in it ends a statement as a line break does)
+	function lineBreak(from, to) {
+		for (let k = from; k < to; k++) {
+			const c = s.charCodeAt(k);
+			if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) return true;
+		}
+		return false;
+	}
+	// the * before a member's name at j: a generator method's (not a
+	// multiplication, not yield*)?
+	function starKey(j) {
+		const q = back(j);
+		if (q < 0 || backKind !== 0) return false;
+		const c = s.charCodeAt(q);
+		if (c === 123 || c === 44 || c === 59 || c === 125) return true;
+		if (!isId(c)) return false;
+		const v = wordAt(q);
+		return v === 'static' || v === 'async';
+	}
+	// is the member expression whose last `.` is at dot the operand of
+	// delete? (walks back over a.b, a?.b, a[b] and a(b))
+	function deleted(dot) {
+		let p = s.charCodeAt(dot - 1) === 63 ? dot - 1 : dot;
+		for (let n = 0; n < 64; n++) {
+			let q = back(p);
+			if (q < 0 || backKind !== 0) return false;
+			let c = s.charCodeAt(q);
+			if (c === 41 || c === 93) {
+				p = opener(q);
+				if (p < 0) return false;
+				// (a group at the start: delete (a).b)
+				q = back(p);
+				if (q >= 0 && backKind === 0 && s.charCodeAt(q) === 46 && s.charCodeAt(q - 1) === 63) p = q - 1; // a?.[b], a?.(b)
+				continue;
+			}
+			if (!isId(c)) return false;
+			const ws = wordStart(q);
+			if (q - ws === 5 && s.startsWith('delete', ws)) return !(ws > 0 && s.charCodeAt(ws - 1) === 46);
+			const r = back(ws);
+			if (r < 0 || backKind !== 0) return false;
+			c = s.charCodeAt(r);
+			if (c === 46 && s.charCodeAt(r - 1) !== 46) {
+				p = s.charCodeAt(r - 1) === 63 ? r - 1 : r;
+				continue;
+			}
+			return isId(c) && r - wordStart(r) === 5 && s.startsWith('delete', wordStart(r));
+		}
+		return false;
 	}
 
 	// an identifier at a, in key position and followed by , } or =: is it a

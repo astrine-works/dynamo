@@ -50,6 +50,40 @@ const cases = [
 	['a = "\\"location"; location', 'a = "\\"location"; $dy$loc$'],
 	['x = [/[/]location/, location]', 'x = [/[/]location/, $dy$loc$]'],
 	['nothing here', 'nothing here'],
+	// a generator's own name is a binding like any other function's
+	['function* top() {} top()', 'function* $dy$top() {} $dy$top()'],
+	['async function* location() {}', 'async function* $dy$loc$() {}'],
+	// calls to a local function or parameter with one of the names
+	['function f(top) { g(); top(1); h(2, top(3)) }', 'function f($dy$top) { g(); $dy$top(1); h(2, $dy$top(3)) }'],
+	['{ location(1) }', '{ $dy$loc$(1) }'],
+	['class A { x = 1; top() {} location() {} }', 'class A { x = 1; top() {} location() {} }'],
+	['x = { a, top() {}, location(b) {} }', 'x = { a, top() {}, location(b) {} }'],
+	// * and names: a generator method, or a multiplication
+	['x = { b: a * location }', 'x = { b: a * $dy$loc$ }'],
+	['x = { a: 1, b: c * top, d }', 'x = { a: 1, b: c * $dy$top, d }'],
+	['x = a ? b * top : c', 'x = a ? b * $dy$top : c'],
+	['x = { a: yield* top }', 'x = { a: yield* $dy$top }'],
+	['x = { a, *top() {}, async *location() {} }', 'x = { a, *top() {}, async *location() {} }'],
+	['class A { a() {} *top() {} static *location() {} }', 'class A { a() {} *top() {} static *location() {} }'],
+	// class fields with line breaks for semicolons
+	['class A { a = f()\n top = 1\n location\n b }', 'class A { a = f()\n top = 1\n location\n b }'],
+	['class A { m() { a = f()\n top = 1 } }', 'class A { m() { a = f()\n $dy$top = 1 } }'],
+	['a = f()\nlocation = b', 'a = f()\n$dy$loc$ = b'],
+	['class A { eval = 1; static eval = 2 }', 'class A { eval = 1; static eval = 2 }'],
+	// delete removes the property as written
+	['delete o.location', 'delete o.location'],
+	['delete a.b[c].d(e).location, f.location', 'delete a.b[c].d(e).location, f.$dy$loc$'],
+	['delete (o).eval; delete o?.x.top; delete w.postMessage', 'delete (o).eval; delete o?.x.top; delete w.postMessage'],
+	['o.delete.location', 'o.delete.$dy$loc$'],
+	['typeof o.location', 'typeof o.$dy$loc$'],
+	// an async arrow's parameter
+	['x = async top => top.y', 'x = async $dy$top => $dy$top.y'],
+	['x = { a: async location => location, async top() {} }', 'x = { a: async $dy$loc$ => $dy$loc$, async top() {} }'],
+	// a method named eval, after another member of its class
+	['class A { a() {} eval(e) { return 1 } }', 'class A { a() {} eval(e) { return 1 } }'],
+	['class A { x = 1; eval(e) {} }', 'class A { x = 1; eval(e) {} }'],
+	['a(); eval(b)', 'a(); eval($dy$e(b)/*$dy$*/)'],
+	['if (a) { b } eval(c)', 'if (a) { b } eval($dy$e(c)/*$dy$*/)'],
 ];
 
 test('rewrite cases', () => {
@@ -91,6 +125,40 @@ test('rewritten code runs', () => {
 		'https://real.example/5',
 		'https://real.example/',
 	]);
+});
+
+test('local bindings named location or top behave as written', () => {
+	// each body runs as written, then rewritten in a realm where the real
+	// names hold something else: a reference left unrenamed would read that
+	const bodies = [
+		'var a = 3, % = 5; return { b: a * %, c: [1].length * %, d: 2 * % + 1 }',
+		'var % = [1, 2]; function* g() { yield { a: yield* % } } return [...g()]',
+		'function* %() { yield 1 } return [...%()]',
+		'function %(a) { return a * 2 } const r = [1, %(2)]; %(3); if (r) { %(4) } return [r, %(5)]',
+		'var % = function () { return 2 }; %(); return %()',
+		'function f(%) { g(); return %(2) } function g() {} return f((x) => x + 1)',
+		'function f() {} class A { a = f()\n %\n b = 2 } return Object.keys(new A())',
+		'class A { a() {} *%() { yield 4 } static *%() { yield 3 } } return [...A["%"](), ...new A()["%"]()]',
+		'class A { a() { return 1 } eval(e) { return e } } return new A()["eval"](%)',
+		'const o = { %: 1, a: { %: 3 } }; const w = () => o; return [delete o.a.%, delete w().%, Object.keys(o), Object.keys(o.a)]',
+		'var % = 4, x = 1 ? 2 * % : 3 * %; return x',
+	];
+	for (const body of bodies)
+		for (const name of ['location', 'top']) {
+			const src = `(function () { ${body.replaceAll('%', name)}\n})()`;
+			const native = vm.createContext({});
+			vm.runInContext(`var ${name} = 7`, native);
+			const want = JSON.stringify(vm.runInContext(src, native));
+			const proxied = vm.createContext({});
+			vm.runInContext(`var ${name} = "real", $dy$${name === 'location' ? 'loc$' : 'top'} = 7`, proxied);
+			let got;
+			try {
+				got = JSON.stringify(vm.runInContext(rewriteJs(src), proxied));
+			} catch (e) {
+				got = String(e);
+			}
+			assert.equal(got, want, src);
+		}
 });
 
 test('more contexts', () => {
