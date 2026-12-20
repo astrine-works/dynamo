@@ -20,6 +20,7 @@ export function createConduitTransport(port) {
 
 	return {
 		async request(url, { method, keyed, loose, body, cache, signal }) {
+			if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
 			const id = nextId++;
 			const headers = [...keyed, ...loose];
 			return new Promise((resolve, reject) => {

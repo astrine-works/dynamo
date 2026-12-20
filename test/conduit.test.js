@@ -235,7 +235,8 @@ test('conduit SW transport: error response rejects', async () => {
 
 test('conduit SW transport: pre-aborted signal rejects immediately', async () => {
 	const { createConduitTransport } = await import('../src/conduit/index.js');
-	const port = { onmessage: null, postMessage() {} };
+	const sent = [];
+	const port = { onmessage: null, postMessage(msg) { sent.push(msg); } };
 	const t = createConduitTransport(port);
 	const ac = new AbortController();
 	ac.abort();
@@ -244,6 +245,7 @@ test('conduit SW transport: pre-aborted signal rejects immediately', async () =>
 		signal: ac.signal,
 	});
 	await assert.rejects(p, { name: 'AbortError' });
+	assert.equal(sent.length, 0, 'pre-aborted requests must not be sent');
 	t.close();
 });
 
