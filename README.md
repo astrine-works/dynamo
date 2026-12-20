@@ -113,6 +113,7 @@ link is opened cold).
 | `filter(url, req)` | | return `false` to refuse a destination (auth, allow-lists, rate limits) |
 | `timeout` | `30000` | upstream timeout, ms |
 | `http2` | `true` | speak HTTP/2 to upstream servers that offer it |
+| `impersonate` | `true` | send https requests with the requesting browser's own TLS and HTTP/2 fingerprint (needs [curl-impersonate](https://github.com/lexiforest/curl-impersonate); see Limits) |
 | `dist` | `dist/` | where the built files are |
 
 With express: `app.use(dy.middleware)` and `server.on('upgrade', dy.upgrade)`.
@@ -122,7 +123,7 @@ The relay is an open HTTP proxy for whoever can reach it. Put `filter` (or your 
 
 ### Page
 
-`new Dynamo({ base, codec, search, debug, transport, directWebSockets })`:
+`new Dynamo({ base, codec, search, debug, transport, directWebSockets, webrtc })`:
 
 - `dy.ready`: resolves once the service worker controls proxied pages
 - `dy.encode(url)` / `dy.decode(url)`: real ⇄ proxied
@@ -137,6 +138,18 @@ WebSockets itself instead of through the relay: the connection then leaves from 
 browser (its address, its network's filtering) with the proxy's origin as `Origin`, so use it only for
 services that refuse the relay and do not check `Origin`. `debug: true` makes the service worker report every
 request it refuses on the `dynamo-debug` BroadcastChannel and keep a log at `/dynamo/~/!/log`.
+
+WebRTC needs nothing configured. Peer-to-peer media cannot cross a web proxy, so every
+`RTCPeerConnection` is forced to `iceTransportPolicy: 'relay'` through the proxy's own TURN server
+(`server/turn.js`, RFC 5766 over UDP, started by the first page that makes a connection). The browser
+talks only to that server and the peer sees only its address; the STUN/TURN servers and policy a page asks
+for are never used (and read back unchanged by `getConfiguration()`). Credentials are short-lived and
+HMAC-derived, and peers on private, loopback or multicast addresses are refused unless `allowPrivate`.
+Open UDP 3478 to the internet (it takes another free port if 3478 is busy), and when the machine's first
+non-loopback IPv4 is not the address peers reach it at, say so: `dynamo({ turn: { port: 3478, externalIp: '203.0.113.7' } })`.
+`dynamo({ turn: false })` turns WebRTC off (calls fail, nothing leaves the browser). To use your own TURN servers
+instead: `new Dynamo({ webrtc: { iceServers: [{ urls: 'turn:turn.example.com:3478?transport=udp', username, credential }] } })`.
+WebTransport stays off.
 
 ### Custom transports
 
@@ -154,11 +167,18 @@ npm test
 
 ## Limits
 
-- The relay fetches from the server, so CDNs that score the client itself (its TLS and HTTP/2
-  fingerprints: Cloudflare bot management on some endpoints, some Akamai/Fastly news sites) can
-  refuse it. The **conduit** transport (`transport: 'conduit'`) solves this: it wraps
-  `@mercuryworkshop/epoxy-tls` via Wisp v2 so traffic leaves the browser with a real browser TLS
-  fingerprint. Pass `conduit: { module: '/path/to/epoxy-bundled.js' }` to `Dynamo()`.
+- Bot defences (Cloudflare, PerimeterX) compare a request's TLS handshake and HTTP/2 settings with
+  its `User-Agent`. Node's, and Epoxy's, are nobody's browser, so those sites refuse the page whatever
+  its JavaScript looks like. When the curl-impersonate commands `curl_firefoxNN` / `curl_chromeNN` are
+  in the relay's `PATH`, the relay sends https requests through the profile nearest the browser's
+  `User-Agent` (Firefox 161 → `curl_firefox160`, Chrome and Edge → `curl_chrome`), and the
+  fingerprint a server sees is the browser's own (checked against `tls.peet.ws`: identical JA3, JA4
+  and HTTP/2 fingerprint to a direct Firefox). Browsers with no profile (Safari), and machines
+  without the commands, use the plain upstream. It costs a `curl` process per request (at most 24 at
+  once) and responses reach the page uncompressed. WebSocket upgrades are not impersonated. The
+  **conduit** transport (`transport: 'conduit'`, `@mercuryworkshop/epoxy-tls` via Wisp v2) does its
+  TLS in the browser, but its handshake is Epoxy's, not a browser's: use the relay transport for
+  sites that score it. Pass `conduit: { module: '/path/to/epoxy-bundled.js' }` to `Dynamo()`.
 - Scripts are rewritten by renaming `location`/`top`/`eval` and answering the new names with
   accessors. `Object.create(null)` objects answer through a hidden prototype, `with (obj)` looks
   past an `obj` that has no such property, a Proxy's traps are asked for the names as written, and
@@ -168,7 +188,10 @@ npm test
   binding (`var top = function () {}`) or of a function expression right after an operator
   (`a || function top() {}`); and `Symbol.unscopables in Object.prototype`, which is how `with` is
   made to look past. A local binding named `eval` that gets called is taken for the real `eval`.
-- WebRTC is fenced off (no ICE candidates leave the proxy) rather than proxied.
+- WebRTC is relay-only through the proxy's TURN server (see above): no STUN/TURN server a page names is
+  ever contacted and no candidate other than the relay is gathered, so the user's addresses stay home.
+  It needs UDP reachable on the proxy's machine (a CDN in front that only carries HTTP will not do), and
+  media takes the extra hop through it.
 - `el.style.prop = 'url(blob:…)'` through a named CSS property isn't mapped (Chrome answers those
   through an interceptor); `setProperty`, `cssText`, stylesheets and markup are.
 - Service workers registered by proxied pages are emulated as registrations that never activate.
