@@ -10,12 +10,12 @@ The best rewriter engine on the internet! Dynamo is a service-worker web proxy e
 - **169 / 169** web-platform fidelity checks and **0 / 80** escape vectors on
   [powerMouse's benchmark battery](https://github.com/Fracital/powerMouse/tree/master/bench)
   (the best published proxy, STomp, is at 159 / 169; Scramjet 120; Ultraviolet 90)
-- **~41 KB** brotli shipped to the browser, all of it (Scramjet: 861 KB, STomp: 2.7 MB)
+- **~44 KB** brotli shipped to the browser, all of it (Scramjet: 861 KB, STomp: 2.7 MB)
 - **~375 MB/s** JavaScript rewriting on the bench's 15 MB script corpus
   (Scramjet 3.0: 65 MB/s, Ultraviolet: 12 MB/s), with every output still parsing
 - no WebAssembly, no TLS in JavaScript, no AST, no dependencies at run time
 
-> TL;DR: Dynamo has perfect fidelity benchmarks, 0 leaks, and it's also tiny and fast (41 kb, 375mb/s rewriting speed)
+> TL;DR: Dynamo has perfect fidelity benchmarks, 0 leaks, and it's also tiny and fast (44 kb, 375mb/s rewriting speed)
 
 ```js
 // server
@@ -83,7 +83,7 @@ adapter is in `bench/contender/`.
 | fidelity checks equal to native (of 169) | **169** | 159 | 120 | 90 | 36 |
 | escape vectors leaked (of 80) | **0** | 0 | 2 | 10 | 37 |
 | rewriter alone, MB/s (same machine) | **~375–445** | 62* | 65 | 12 | 258† |
-| shipped to the browser, brotli | **41 KB** | 2,712 KB | 861 KB | 702 KB | 1 KB‡ |
+| shipped to the browser, brotli | **44 KB** | 2,712 KB | 861 KB | 702 KB | 1 KB‡ |
 
 \* STomp's numbers are from powerMouse's published RESULTS.md (a different machine); the others ran here.
 † powerMouseV1's "rewriter" is a single string replace that parses nothing.
@@ -160,9 +160,14 @@ npm test
   `@mercuryworkshop/epoxy-tls` via Wisp v2 so traffic leaves the browser with a real browser TLS
   fingerprint. Pass `conduit: { module: '/path/to/epoxy-bundled.js' }` to `Dynamo()`.
 - Scripts are rewritten by renaming `location`/`top`/`eval` and answering the new names with
-  accessors, so a few things can tell: `.location` on an `Object.create(null)` object, a function
-  declared as `function location() {}` (its `name`), and a bare `location` inside `with (obj)` when
-  `obj` has no such property.
+  accessors. `Object.create(null)` objects answer through a hidden prototype, `with (obj)` looks
+  past an `obj` that has no such property, a Proxy's traps are asked for the names as written, and
+  a renamed function gets its `name` back, but a few things can still tell: `.location` on an
+  object the engine itself makes without a prototype (a `{ __proto__: null }` literal, a regex
+  match's `groups`); the `name` of a `class location {}` declaration, of a function named by its
+  binding (`var top = function () {}`) or of a function expression right after an operator
+  (`a || function top() {}`); and `Symbol.unscopables in Object.prototype`, which is how `with` is
+  made to look past. A local binding named `eval` that gets called is taken for the real `eval`.
 - WebRTC is fenced off (no ICE candidates leave the proxy) rather than proxied.
 - `el.style.prop = 'url(blob:…)'` through a named CSS property isn't mapped (Chrome answers those
   through an interceptor); `setProperty`, `cssText`, stylesheets and markup are.

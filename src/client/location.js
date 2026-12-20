@@ -1,5 +1,5 @@
 // The page's location: a Location-like object over the real URL.
-import { hidden, decorated } from './core.js';
+import { hidden, decorated, accessor } from './core.js';
 
 const PARTS = ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
 
@@ -149,6 +149,25 @@ export function installGlobals(env) {
 		},
 	});
 
+	// $dy$n = f: a function or class the rewriter renamed gets its .name back
+	const REAL_NAMES = { $dy$loc$: 'location', $dy$top: 'top', $dy$eval: 'eval' };
+	const nGOPD = win.Object.getOwnPropertyDescriptor;
+	const nDefine = win.Object.defineProperty;
+	hidden(win, '$dy$n', {
+		get: h.disguise(() => undefined, null, 'get n'),
+		set: h.disguise(
+			(f) => {
+				try {
+					if (typeof f !== 'function') return;
+					const d = nGOPD(f, 'name');
+					if (d && d.configurable && typeof d.value === 'string' && Object.hasOwn(REAL_NAMES, d.value)) nDefine(f, 'name', { value: REAL_NAMES[d.value] });
+				} catch {}
+			},
+			null,
+			'set n',
+		),
+	});
+
 	const KEYP = env.KEY;
 	// x.location / x.top / x.eval for any x
 	const envOf = (o) => {
@@ -226,6 +245,209 @@ export function installGlobals(env) {
 		),
 	});
 
+	// with (obj) { location }: obj inherits the names above, so the lookup
+	// would stop at it even when obj has no `location` of its own to answer
+	// with. Unscopable wherever the real name is missing, the lookup goes on
+	// to the next scope as it does natively.
+	const SCOPED = [
+		['$dy$loc$', 'location'],
+		['$dy$top', 'top'],
+		['$dy$eval', 'eval'],
+	];
+	const nCreate = win.Object.create;
+	const UNSC = win.Symbol.unscopables;
+	// one answer for every object: it says, when asked about one of the
+	// names, whether the object the lookup is at has the real one
+	let at = null;
+	const answer = nCreate(null);
+	for (const [name, real] of SCOPED)
+		nDefine(answer, name, {
+			get: () => {
+				try {
+					return at !== null && !(real in at);
+				} catch {
+					return false;
+				}
+			},
+			enumerable: true,
+		});
+	win.Object.freeze(answer);
+	const scopes = {
+		get: h.disguise(
+			function () {
+				if (this === null || (typeof this !== 'object' && typeof this !== 'function')) return undefined;
+				at = this;
+				return answer;
+			},
+			null,
+			'get [Symbol.unscopables]',
+		),
+		set: h.disguise(
+			function (v) {
+				// o[Symbol.unscopables] = v: an own property, as without the accessor
+				if (this !== null && (typeof this === 'object' || typeof this === 'function'))
+					win.Reflect.defineProperty(this, UNSC, { value: v, writable: true, enumerable: true, configurable: true });
+			},
+			null,
+			'set [Symbol.unscopables]',
+		),
+		enumerable: false,
+		configurable: true,
+	};
+	try {
+		nDefine(OP, UNSC, scopes);
+	} catch {}
+
+	// Objects without a prototype (Object.create(null)) inherit nothing, the
+	// names above included: o.location, rewritten, would find no accessor.
+	// They get a hidden prototype that carries the same accessors, and
+	// whatever reports a prototype says null for it.
+	const NP = nCreate(null);
+	try {
+		for (const [n] of SCOPED) nDefine(NP, n, nGOPD(OP, n));
+		nDefine(NP, UNSC, scopes);
+	} catch {}
+	env.np = NP;
+	/** every realm's hidden prototype this one has met */
+	const nps = env.parent?.nps ?? new WeakSet();
+	nps.add(NP);
+	env.nps = nps;
+	const shown = (p) => (p !== null && nps.has(p) ? null : p);
+	const isObj = (o) => o !== null && (typeof o === 'object' || typeof o === 'function');
+	const OO = win.Object;
+	const nGetProto = OO.getPrototypeOf;
+	const nSetProto = OO.setPrototypeOf;
+	// (an object that already has no prototype keeps what it has: setting
+	// null again is a no-op even where the prototype is immutable)
+	const toHidden = (o, p) => (p === null && isObj(o) && nGetProto(o) !== null ? NP : p);
+	OO.create = h.disguise(function create(proto, props) {
+		return nCreate(proto === null ? NP : proto, props);
+	}, nCreate);
+	OO.getPrototypeOf = h.disguise(function getPrototypeOf(o) {
+		return shown(nGetProto(o));
+	}, nGetProto);
+	OO.setPrototypeOf = h.disguise(function setPrototypeOf(o, proto) {
+		return nSetProto(o, toHidden(o, proto));
+	}, nSetProto);
+	// (Object.groupBy makes its result without a prototype itself)
+	const nGroupBy = OO.groupBy;
+	if (typeof nGroupBy === 'function')
+		OO.groupBy = h.disguise(function groupBy(items, fn) {
+			return nSetProto(nGroupBy(items, fn), NP);
+		}, nGroupBy);
+	const R = win.Reflect;
+	const nRGetProto = R.getPrototypeOf;
+	const nRSetProto = R.setPrototypeOf;
+	R.getPrototypeOf = h.disguise(function getPrototypeOf(o) {
+		return shown(nRGetProto(o));
+	}, nRGetProto);
+	R.setPrototypeOf = h.disguise(function setPrototypeOf(o, proto) {
+		return nRSetProto(o, toHidden(o, proto));
+	}, nRSetProto);
+	accessor(
+		h,
+		OP,
+		'__proto__',
+		function (g) {
+			return shown(g.call(this));
+		},
+		function (set, v) {
+			set.call(this, toHidden(this, v));
+		},
+	);
+
+	// A Proxy's traps are asked for the names as the page wrote them:
+	// p.location, rewritten to p.$dy$loc$, reaches get(target, 'location').
+	// What the trap answers with is treated as a window's own would be: the
+	// real location, top or eval never comes back out of it. (A proxy of a
+	// window or a document keeps the new names: its target answers those.)
+	const NProxy = win.Proxy;
+	if (NProxy) {
+		const REAL = new win.Map(SCOPED);
+		const nEval = win.eval;
+		const R2 = win.Reflect;
+		const nRGet = R2.get;
+		const nRSet = R2.set;
+		const nRHas = R2.has;
+		const realOf = (k) => {
+			if (typeof k === 'string') return k.charCodeAt(0) === 36 && k.charCodeAt(1) === 100 ? REAL.get(k) : undefined;
+			return k === env.pmSym || (k.description === 'postMessage' && env.symFor?.(k)) ? 'postMessage' : undefined;
+		};
+		const out = (k, v) => {
+			if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return v;
+			if (k === '$dy$loc$') return v === env.nativeLocation ? loc : v;
+			if (k === '$dy$eval') return v === nEval ? env.evalFn : v;
+			if (k === '$dy$top') {
+				try {
+					if (v.window === v) return v[KEYP] ? env.view(v, env) : env.top();
+				} catch {
+					return env.top();
+				}
+			}
+			return v;
+		};
+		const wrappers = new win.WeakMap();
+		const wrap = (handler) => {
+			if (handler === null || typeof handler !== 'object') return handler;
+			let w = wrappers.get(handler);
+			if (w) return w;
+			let g;
+			let st;
+			let hs;
+			try {
+				g = typeof handler.get === 'function';
+				st = typeof handler.set === 'function';
+				hs = typeof handler.has === 'function';
+			} catch {
+				return handler;
+			}
+			if (!g && !st && !hs) return handler;
+			// every other trap is inherited, as live as the handler's own
+			w = nCreate(handler);
+			const def = (name, value) => nDefine(w, name, { value, writable: true, configurable: true, enumerable: true });
+			if (g)
+				def('get', function (t, k, r) {
+					const f = handler.get;
+					if (typeof f !== 'function') return nRGet(t, k, r);
+					const real = realOf(k);
+					if (real === undefined || envOf(t)) return f.call(handler, t, k, r);
+					return out(k, f.call(handler, t, real, r));
+				});
+			if (st)
+				def('set', function (t, k, v, r) {
+					const f = handler.set;
+					if (typeof f !== 'function') return nRSet(t, k, v, r);
+					const real = realOf(k);
+					return f.call(handler, t, real === undefined || envOf(t) ? k : real, v, r);
+				});
+			if (hs)
+				def('has', function (t, k) {
+					const f = handler.has;
+					if (typeof f !== 'function') return nRHas(t, k);
+					const real = realOf(k);
+					return f.call(handler, t, real === undefined || envOf(t) ? k : real);
+				});
+			wrappers.set(handler, w);
+			return w;
+		};
+		const P = new NProxy(NProxy, {
+			construct: (t, args, nt) => R2.construct(t, [args[0], wrap(args[1])], nt === P ? t : nt),
+		});
+		h.disguised.set(P, h.fnToString.call(NProxy));
+		const nRevocable = NProxy.revocable;
+		try {
+			nDefine(NProxy, 'revocable', {
+				value: h.disguise(function revocable(target, handler) {
+					return nRevocable(target, wrap(handler));
+				}, nRevocable),
+				writable: true,
+				configurable: true,
+				enumerable: false,
+			});
+			nDefine(win, 'Proxy', { value: P, writable: true, configurable: true, enumerable: false });
+		} catch {}
+	}
+
 	// Event handler attributes run inside with (document) { with (form) {
 	// with (element) { ... } } }, and every element inherits the names above
 	// from Object.prototype: unscopable there, a handler's `location` and
@@ -237,7 +459,7 @@ export function installGlobals(env) {
 		try {
 			let u = Object.getOwnPropertyDescriptor(P, Symbol.unscopables)?.value;
 			if (!u || typeof u !== 'object') {
-				u = Object.create(null);
+				u = nCreate(null);
 				Object.defineProperty(P, Symbol.unscopables, { value: u, configurable: true });
 			}
 			for (const n of OWN) hidden(u, n, { value: true });
@@ -245,10 +467,19 @@ export function installGlobals(env) {
 	}
 
 	// own-key listings of the objects those names live on leave them out
+	// (and the symbols: the runtime's own on a window, the scope accessor and
+	// every realm's postMessage symbol on Object.prototype)
+	const ours = (o, k) => {
+		if (typeof k === 'string') return k.startsWith('$dy$');
+		if (o === win) return k === KEYP;
+		if (o === OP) return k === UNSC || k === env.pmSym || !!env.symFor?.(k);
+		return false;
+	};
 	const strip = (o, keys) => {
 		if (!decorated.has(o)) return keys;
-		return keys.filter((k) => typeof k !== 'string' || !k.startsWith('$dy$'));
+		return keys.filter((k) => !ours(o, k));
 	};
+	decorated.add(OP);
 	const O = win.Object;
 	const nGOPN = O.getOwnPropertyNames;
 	O.getOwnPropertyNames = h.disguise(function getOwnPropertyNames(o) {
@@ -258,10 +489,14 @@ export function installGlobals(env) {
 	win.Reflect.ownKeys = h.disguise(function ownKeys(o) {
 		return strip(o, nOwnKeys(o));
 	}, nOwnKeys);
+	const nGOPS = O.getOwnPropertySymbols;
+	O.getOwnPropertySymbols = h.disguise(function getOwnPropertySymbols(o) {
+		return strip(o, nGOPS(o));
+	}, nGOPS);
 	const nGOPDs = O.getOwnPropertyDescriptors;
 	O.getOwnPropertyDescriptors = h.disguise(function getOwnPropertyDescriptors(o) {
 		const r = nGOPDs(o);
-		if (decorated.has(o)) for (const k of nGOPN(r)) if (k.startsWith('$dy$')) delete r[k];
+		if (decorated.has(o)) for (const k of nOwnKeys(r)) if (ours(o, k)) delete r[k];
 		return r;
 	}, nGOPDs);
 }
