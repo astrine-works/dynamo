@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer as createNetServer } from 'node:net';
 import { createServer, request as httpRequest } from 'node:http';
+import { getEventListeners } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { dynamo } from '../server/index.js';
@@ -266,5 +267,20 @@ test('conduit SW transport: abort signal rejects', async () => {
 
 	ac.abort();
 	await assert.rejects(p, { name: 'AbortError' });
+	t.close();
+});
+
+test('conduit SW transport: completed requests remove abort listeners', async () => {
+	const { createConduitTransport } = await import('../src/conduit/index.js');
+	const port = { onmessage: null, postMessage(msg) { this.last = msg; } };
+	const t = createConduitTransport(port);
+	const ac = new AbortController();
+	const p = t.request('https://example.com', {
+		method: 'GET', keyed: [], loose: [], signal: ac.signal,
+	});
+	assert.equal(getEventListeners(ac.signal, 'abort').length, 1);
+	port.onmessage({ data: { type: 'fetch-res', id: port.last.id, status: 200, headers: [], body: new ArrayBuffer(0) } });
+	await p;
+	assert.equal(getEventListeners(ac.signal, 'abort').length, 0);
 	t.close();
 });

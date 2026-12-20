@@ -24,7 +24,12 @@ export function createConduitTransport(port) {
 			const id = nextId++;
 			const headers = [...keyed, ...loose];
 			return new Promise((resolve, reject) => {
+				const onAbort = () => {
+					inflight.delete(id);
+					reject(new DOMException('aborted', 'AbortError'));
+				};
 				inflight.set(id, (msg) => {
+					signal?.removeEventListener('abort', onAbort);
 					if (msg.error) return reject(new Error(msg.error));
 					resolve({
 						status: msg.status,
@@ -41,10 +46,7 @@ export function createConduitTransport(port) {
 				});
 				const transfer = body instanceof ArrayBuffer ? [body] : [];
 				port.postMessage({ type: 'fetch', id, url, method, headers, body: body ?? null }, transfer);
-				signal?.addEventListener('abort', () => {
-					inflight.delete(id);
-					reject(new DOMException('aborted', 'AbortError'));
-				});
+				signal?.addEventListener('abort', onAbort, { once: true });
 				if (signal?.aborted) {
 					inflight.delete(id);
 					reject(new DOMException('aborted', 'AbortError'));
