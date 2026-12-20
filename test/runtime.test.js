@@ -4,6 +4,7 @@
 // and the real names holding a marker no result may contain.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { build } from 'esbuild';
 import { rewriteJs } from '../src/shared/js.js';
@@ -14,7 +15,7 @@ const bundle = (
 	await build({
 		stdin: {
 			contents: "export { installGlobals } from './src/client/location.js'; export { KEY, realm } from './src/client/core.js';",
-			resolveDir: new URL('..', import.meta.url).pathname,
+			resolveDir: fileURLToPath(new URL('..', import.meta.url)),
 		},
 		bundle: true,
 		write: false,
