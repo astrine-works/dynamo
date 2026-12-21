@@ -8,8 +8,8 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 ### Changed
 
 - **Conduit is the default transport.** `new Dynamo()` does TLS in the browser (Epoxy over Wisp) when
-  the server serves `<base>epoxy.js` (`node build.js` copies it from the optional
-  `@mercuryworkshop/epoxy-tls`) and the browser has SharedWorker; otherwise it uses the relay as before.
+  the server serves `<base>epoxy.js` (from the optional `@mercuryworkshop/epoxy-tls`, AGPL-3.0-only
+  and so not bundled in this package) and the browser has SharedWorker; otherwise it uses the relay as before.
   `transport: 'auto' | 'http' | 'mux'` select the relay. The relay's curl-impersonate fingerprinting does
   not apply to conduit traffic. A request conduit cannot make (Epoxy's HTTP/2 client refuses some
   servers outright, gemini.google.com among them) is retried through the relay when it is a GET or HEAD,

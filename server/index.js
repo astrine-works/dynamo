@@ -145,11 +145,24 @@ export function dynamo(opts = {}) {
 
 	// --- static files ------------------------------------------------------
 	const files = new Map();
+	// Epoxy (the conduit's TLS, AGPL-3.0-only) is not part of this package: it is
+	// served from the optional dependency the operator installed, when there is one
+	let epoxyPath;
+	const epoxy = () => {
+		if (epoxyPath === undefined) {
+			try {
+				epoxyPath = fileURLToPath(import.meta.resolve('@mercuryworkshop/epoxy-tls/epoxy-bundled'));
+			} catch {
+				epoxyPath = null;
+			}
+		}
+		return epoxyPath;
+	};
 	function file(name) {
 		let f = files.get(name);
 		if (f !== undefined && !opts.watch) return f;
-		const path = join(dist, name);
-		if (!name || name.includes('..') || !existsSync(path) || !statSync(path).isFile()) return null;
+		const path = name === 'epoxy.js' ? epoxy() : join(dist, name);
+		if (!name || name.includes('..') || !path || !existsSync(path) || !statSync(path).isFile()) return null;
 		const body = readFileSync(path);
 		f = {
 			body,

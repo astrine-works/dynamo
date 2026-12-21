@@ -180,8 +180,10 @@ npm test
   **conduit** transport (the default; `@mercuryworkshop/epoxy-tls` via Wisp v2) does its TLS in the
   browser and never touches the relay, so none of that applies to it: its handshake is Epoxy's, not a
   browser's. For sites that score the handshake, use the relay: `new Dynamo({ transport: 'auto' })`.
-  `node build.js` copies Epoxy to `dist/epoxy.js`; without the optional dependency, or with
-  `conduit: { module: '/other/epoxy-bundled.js' }` unreachable, the relay is used.
+  The server serves Epoxy at `<base>epoxy.js` from the optional dependency `@mercuryworkshop/epoxy-tls`
+  (AGPL-3.0-only, so it is not bundled in this MIT package: `npm install @mercuryworkshop/epoxy-tls`
+  to use conduit). Without it, or with `conduit: { module: '/other/epoxy-bundled.js' }` unreachable, the
+  relay is used.
 - Scripts are rewritten by renaming `location`/`top`/`eval` and answering the new names with
   accessors. `Object.create(null)` objects answer through a hidden prototype, `with (obj)` looks
   past an `obj` that has no such property, a Proxy's traps are asked for the names as written, and

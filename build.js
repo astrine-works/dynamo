@@ -1,6 +1,6 @@
 // node build.js [--dev]
 import { build } from 'esbuild';
-import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, rmSync, statSync } from 'node:fs';
 import { brotliCompressSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -32,11 +32,8 @@ await Promise.all([
 	build({ ...common, entryPoints: ['src/host/index.js'], outfile: 'dist/host.mjs', format: 'esm', define: conduitDefine }),
 	build({ ...common, entryPoints: ['src/conduit/bridge.js'], outfile: 'dist/conduit-bridge.js', format: 'iife', define: conduitDefine }),
 ]);
-// the conduit's Epoxy (an optional dependency), served beside the rest: the
-// host page finds it at <base>epoxy.js, and uses the relay where it is absent
-const epoxy = 'node_modules/@mercuryworkshop/epoxy-tls/full/epoxy-bundled.js';
-if (existsSync(epoxy)) copyFileSync(epoxy, 'dist/epoxy.js');
-else rmSync('dist/epoxy.js', { force: true });
+// (Epoxy, AGPL-3.0-only, is not copied here: the server serves it from node_modules)
+rmSync('dist/epoxy.js', { force: true });
 let total = 0;
 for (const f of ['client.js', 'sw.js', 'host.js']) {
 	const b = readFileSync(`dist/${f}`);
