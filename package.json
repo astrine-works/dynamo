@@ -1,6 +1,6 @@
 {
 	"name": "dynamo-proxy",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "A tiny, fast, high-fidelity service-worker web proxy engine.",
 	"type": "module",
 	"license": "MIT",
