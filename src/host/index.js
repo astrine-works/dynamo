@@ -11,7 +11,11 @@ const SEARCH = 'https://duckduckgo.com/?q=%s';
 
 export class Dynamo {
 	/**
-	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'auto' | 'http' | 'mux' | 'conduit', directWebSockets?: string[], webrtc?: { iceServers: { urls: string | string[], username?: string, credential?: string }[] }, conduit?: { wasm?: string, module?: string } }} [opts]
+	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'conduit' | 'auto' | 'http' | 'mux', directWebSockets?: string[], webrtc?: { iceServers: { urls: string | string[], username?: string, credential?: string }[] }, conduit?: { module?: string } }} [opts]
+	 *   `transport`: 'conduit' (the default) does TLS in the browser through Epoxy and
+	 *   reaches the server over Wisp; it falls back to the relay (`'auto'`) where the
+	 *   server serves no Epoxy or the browser has no SharedWorker. 'auto' | 'http' | 'mux'
+	 *   pick how the relay itself is spoken to.
 	 */
 	constructor(opts = {}) {
 		this.base = opts.base ?? '/dynamo/';
@@ -21,52 +25,63 @@ export class Dynamo {
 		const params = new URLSearchParams();
 		if (opts.codec && opts.codec !== 'plain') params.set('codec', opts.codec);
 		if (opts.debug) params.set('debug', '1');
-		if (opts.transport && opts.transport !== 'auto') params.set('transport', opts.transport);
 		// hosts whose WebSockets the browser opens itself instead of the relay
 		if (opts.directWebSockets?.length) params.set('dws', opts.directWebSockets.join(','));
-		if (opts.transport === 'conduit') params.set('conduit', '1');
 		// the TURN servers WebRTC may relay through (relay-only, never anything else)
 		if (opts.webrtc?.iceServers?.length) params.set('rtc', JSON.stringify({ iceServers: opts.webrtc.iceServers }));
-		const q = params.size ? `?${params}` : '';
-		this.ready = Dynamo.register(`${this.base}sw.js${q}`, this.prefix);
+		const wanted = opts.transport ?? 'conduit';
+		const epoxy = opts.conduit?.module ?? `${this.base}epoxy.js`;
+		this.ready = (async () => {
+			// Conduit needs a SharedWorker and the Epoxy module (an optional
+			// dependency, served from dist/epoxy.js when it was installed at build time)
+			const conduit = wanted === 'conduit' && typeof SharedWorker !== 'undefined' && (await Dynamo.reachable(epoxy));
+			if (wanted === 'conduit' && !conduit) console.warn('dynamo: conduit is unavailable here (no SharedWorker, or no Epoxy at', epoxy, '); using the relay');
+			if (conduit) params.set('conduit', '1');
+			else if (wanted !== 'conduit' && wanted !== 'auto') params.set('transport', wanted);
+			const q = params.size ? `?${params}` : '';
+			const reg = await Dynamo.register(`${this.base}sw.js${q}`, this.prefix);
+			if (!conduit) return reg;
+			try {
+				await this.#conduit(reg, { module: epoxy, ...opts.conduit });
+			} catch (err) {
+				console.warn('dynamo: conduit setup failed, using the relay:', err);
+			}
+			return reg;
+		})();
+	}
 
-		if (opts.transport === 'conduit') {
-			const baseReady = this.ready;
-			const conduitReady = this.ready.then(async (reg) => {
-				const wispUrl = `${location.origin.replace(/^http/, 'ws')}${this.base}c`;
-				const v = typeof __CONDUIT_VERSION__ === 'string' ? __CONDUIT_VERSION__ : 'dev';
-				const workerUrl = `${this.base}conduit-worker.js?v=${v}`;
-				const worker = new SharedWorker(workerUrl, { type: 'module', name: `dynamo-conduit-${v}` });
-				worker.port.start();
-				const config = { wisp: wispUrl, ...(opts.conduit || {}) };
-				worker.port.postMessage({ type: 'init', config });
-				await new Promise((resolve, reject) => {
-					const handler = (e) => {
-						if (e.data.type === 'ready') { worker.port.removeEventListener('message', handler); resolve(); }
-						else if (e.data.type === 'error') { worker.port.removeEventListener('message', handler); reject(new Error(e.data.error)); }
-					};
-					worker.port.addEventListener('message', handler);
-				});
-				// send a MessagePort to the service worker for fetch transport
-				const channel = new MessageChannel();
-				reg.active.postMessage({ dy: 'conduit', port: channel.port1 }, [channel.port1]);
-				worker.port.postMessage({ type: 'port', port: channel.port2 }, [channel.port2]);
-				this._conduitWorker = worker;
-				// re-establish the conduit port when the SW restarts
-				navigator.serviceWorker.addEventListener('controllerchange', () => {
-					const ctrl = navigator.serviceWorker.controller;
-					if (!ctrl) return;
-					const ch = new MessageChannel();
-					ctrl.postMessage({ dy: 'conduit', port: ch.port1 }, [ch.port1]);
-					worker.port.postMessage({ type: 'port', port: ch.port2 }, [ch.port2]);
-				});
-				return reg;
-			});
-			this.ready = conduitReady.catch((err) => {
-				console.warn('dynamo: conduit setup failed, falling back to relay:', err);
-				return baseReady;
-			});
-		}
+	/** whether a URL answers (the Epoxy module a server may or may not serve) */
+	static reachable(url) {
+		return fetch(url, { method: 'HEAD' }).then((r) => r.ok, () => false);
+	}
+
+	/** start the conduit SharedWorker and hand the service worker a port to it */
+	async #conduit(reg, config) {
+		const wispUrl = `${location.origin.replace(/^http/, 'ws')}${this.base}c`;
+		const v = typeof __CONDUIT_VERSION__ === 'string' ? __CONDUIT_VERSION__ : 'dev';
+		const worker = new SharedWorker(`${this.base}conduit-worker.js?v=${v}`, { type: 'module', name: `dynamo-conduit-${v}` });
+		worker.port.start();
+		worker.port.postMessage({ type: 'init', config: { wisp: wispUrl, ...config } });
+		await new Promise((resolve, reject) => {
+			const handler = (e) => {
+				if (e.data.type === 'ready') { worker.port.removeEventListener('message', handler); resolve(); }
+				else if (e.data.type === 'error') { worker.port.removeEventListener('message', handler); reject(new Error(e.data.error)); }
+			};
+			worker.port.addEventListener('message', handler);
+		});
+		// send a MessagePort to the service worker for fetch transport
+		const channel = new MessageChannel();
+		reg.active.postMessage({ dy: 'conduit', port: channel.port1 }, [channel.port1]);
+		worker.port.postMessage({ type: 'port', port: channel.port2 }, [channel.port2]);
+		this._conduitWorker = worker;
+		// re-establish the conduit port when the SW restarts
+		navigator.serviceWorker.addEventListener('controllerchange', () => {
+			const ctrl = navigator.serviceWorker.controller;
+			if (!ctrl) return;
+			const ch = new MessageChannel();
+			ctrl.postMessage({ dy: 'conduit', port: ch.port1 }, [ch.port1]);
+			worker.port.postMessage({ type: 'port', port: ch.port2 }, [ch.port2]);
+		});
 	}
 
 	/** register the worker; resolves once it controls new navigations under the prefix */

@@ -1,6 +1,6 @@
 // Messaging, history, code from strings, and what stacks, timings and styles
 // say about URLs.
-import { KEY, accessor, method, hidden, domException } from './core.js';
+import { CSS_URL_PROPS, KEY, accessor, method, hidden, domException } from './core.js';
 import { postForm } from '../shared/post.js';
 
 export function installMisc(env) {
@@ -387,17 +387,13 @@ export function installMisc(env) {
 		method(h, CSD, 'getPropertyValue', function (n, p) {
 			return fix(n.call(this, p));
 		});
-		// (Chrome keeps the named properties on CSSStyleProperties now)
-		const CSP = win.CSSStyleProperties?.prototype;
-		if (CSP)
-			for (const p of ['background', 'backgroundImage', 'background-image', 'borderImage', 'borderImageSource', 'border-image-source', 'listStyle', 'listStyleImage', 'list-style-image', 'content', 'cursor', 'mask', 'maskImage', 'mask-image', 'webkitMaskImage'])
-				accessor(h, CSP, p, function (g) {
-					return fix(g.call(this));
-				});
-		for (const p of ['background', 'backgroundImage', 'background-image', 'borderImage', 'borderImageSource', 'border-image-source', 'listStyle', 'listStyleImage', 'list-style-image', 'content', 'cursor', 'mask', 'maskImage', 'mask-image', 'webkitMaskImage', 'cssText'])
-			accessor(h, CSD, p, function (g) {
-				return fix(g.call(this));
-			});
+		// (the named properties live on CSSStyleProperties / CSS2Properties in newer engines)
+		for (const P of new Set([CSD, win.CSSStyleProperties?.prototype, win.CSS2Properties?.prototype]))
+			if (P)
+				for (const p of [...CSS_URL_PROPS, 'cssText'])
+					accessor(h, P, p, function (g) {
+						return fix(g.call(this));
+					});
 	}
 }
 

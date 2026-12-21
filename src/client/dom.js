@@ -1,7 +1,7 @@
 // The DOM: URL reflection, navigation attributes, markup sinks, script text,
 // documents and frames.
 import { refresh, SANDBOX_MARK, srcset, css } from '../shared/html.js';
-import { KEY, accessor, method, domException } from './core.js';
+import { CSS_URL_PROPS, KEY, accessor, method, domException } from './core.js';
 
 // navigation attributes (written in proxy form, read back as written)
 const NAV = {
@@ -26,7 +26,7 @@ const SUB = {
 	audio: ['src'],
 	track: ['src'],
 	input: ['src'],
-	link: ['href'],
+	link: ['href', 'imagesrcset'],
 	image: ['href'],
 	use: ['href'],
 	body: ['background'],
@@ -113,7 +113,7 @@ export function installDom(env) {
 		configurable: false,
 		enumerable: false,
 	});
-	const fragment = (html) => rw.fragment(env.blobInAll(String(html)), env.baseHref(), !env.controlled);
+	const fragment = (html) => rw.fragment(env.blobInAll(String(html)), env.baseHref(), true);
 	// a srcdoc document: rewritten whole (no worker controls it), with the
 	// runtime, its base and referrer the creator's
 	const srcdocMarkup = (html) => {
@@ -123,6 +123,18 @@ export function installDom(env) {
 		});
 		return r.write(String(html)) + r.end();
 	};
+
+	// A subresource URL leaves for the browser in proxy form, whoever answers
+	// it: a request that names its real host reaches the browser's own
+	// filters (content blockers, tracking protection, the network panel)
+	// before the worker. Where the worker controls the document a relative URL
+	// resolves under the proxy by itself and stays as written; elsewhere the
+	// document's base is not ours and every URL is made absolute.
+	const subUrl = (u) => (env.controlled ? (rw.nav(u, env.baseHref(), 'sub') ?? String(u)) : env.sub(u));
+	const unSub = (u) => rw.unnav(u, origin());
+	const subCss = (v) => (typeof v === 'string' ? css(v, subUrl) : v);
+	const unCss = (v) => (typeof v === 'string' && v.indexOf(codec.prefix) !== -1 ? css(v, unSub) : v);
+	env.subCss = subCss;
 
 	/** an attribute's value on the way in */
 	const attrIn = (el, name, value) => {
@@ -144,8 +156,9 @@ export function installDom(env) {
 			return refresh(String(value), (u) => rw.nav(u, env.baseHref()));
 		if (tag === 'meta' && n === 'http-equiv' && /content-security-policy/i.test(String(value))) return 'x-dy-csp';
 		if (tag === 'script' && n === 'integrity') return '';
-		if (!env.controlled && SUB[tag]?.includes(n)) return n === 'srcset' ? srcset(String(value), (u) => env.sub(u)) : env.sub(value);
-		if (!env.controlled && n === 'style') return css(String(value), (u) => env.sub(u));
+		if (SUB[tag]?.includes(n)) return n === 'srcset' || n === 'imagesrcset' ? srcset(String(value), subUrl) : subUrl(value);
+		if (n === 'style') return css(String(value), subUrl);
+		if (tag === 'link' && n === 'integrity') return '';
 		return value;
 	};
 	/** and on the way out */
@@ -162,6 +175,8 @@ export function installDom(env) {
 		}
 		if (n === 'sandbox' || n === 'srcdoc' || n === 'ping') return unHtml(value);
 		if (tag === 'meta' && n === 'content') return refresh(value, (u) => rw.unnav(u, origin()));
+		if (SUB[tag]?.includes(n)) return n === 'srcset' || n === 'imagesrcset' ? srcset(value, unSub) : unSub(value);
+		if (n === 'style') return unCss(value);
 		return value;
 	};
 	env.attrIn = attrIn;
@@ -281,24 +296,27 @@ export function installDom(env) {
 	});
 	const A = win.Attr.prototype;
 	const nOwner = Object.getOwnPropertyDescriptor(A, 'ownerElement').get;
-	for (const prop of ['value', 'nodeValue', 'textContent']) {
-		const target = Object.getOwnPropertyDescriptor(A, prop) ? A : N;
-		if (target !== A && prop !== 'value') continue;
-		accessor(
-			h,
-			A,
-			prop,
-			function (g) {
-				const v = g.call(this);
-				const el = nOwner.call(this);
-				return el ? attrOut(el, this.localName, v) : v;
-			},
-			function (s, v) {
-				const el = nOwner.call(this);
-				s.call(this, el ? attrIn(el, this.localName, v) : v);
-			},
-		);
-	}
+	// an attribute node's text as the page wrote it / as the element takes it
+	// (nodeValue and textContent are Node's, so those hooks below ask here too)
+	const attrRead = (attr, v) => {
+		const el = nOwner.call(attr);
+		return el && typeof v === 'string' ? attrOut(el, attr.localName, v) : v;
+	};
+	const attrWrite = (attr, v) => {
+		const el = nOwner.call(attr);
+		return el ? attrIn(el, attr.localName, v) : v;
+	};
+	accessor(
+		h,
+		A,
+		'value',
+		function (g) {
+			return attrRead(this, g.call(this));
+		},
+		function (s, v) {
+			s.call(this, attrWrite(this, v));
+		},
+	);
 	for (const m of ['setAttributeNode', 'setAttributeNodeNS']) {
 		method(h, E, m, function (n, attr) {
 			try {
@@ -334,6 +352,21 @@ export function installDom(env) {
 				return unwrap(g.call(this));
 			});
 	}
+	// String(anchor) is its href
+	for (const iface of ['HTMLAnchorElement', 'HTMLAreaElement']) {
+		const P = win[iface]?.prototype;
+		if (P && Object.getOwnPropertyDescriptor(P, 'toString'))
+			method(h, P, 'toString', function () {
+				return this.href;
+			});
+	}
+	// <svg:a href>, <svg:image href>: the URL behind an SVGAnimatedString
+	const SAS = win.SVGAnimatedString?.prototype;
+	if (SAS)
+		for (const p of ['baseVal', 'animVal'])
+			accessor(h, SAS, p, function (g) {
+				return unwrap(g.call(this));
+			});
 	const navProps = [
 		['HTMLAnchorElement', 'href'],
 		['HTMLAreaElement', 'href'],
@@ -363,12 +396,12 @@ export function installDom(env) {
 			},
 		);
 	}
-	if (!env.controlled) {
+	{
 		for (const [iface, props] of [
 			['HTMLImageElement', ['src', 'srcset']],
 			['HTMLSourceElement', ['src', 'srcset']],
 			['HTMLScriptElement', ['src']],
-			['HTMLLinkElement', ['href']],
+			['HTMLLinkElement', ['href', 'imageSrcset']],
 			['HTMLMediaElement', ['src']],
 			['HTMLVideoElement', ['poster']],
 			['HTMLTrackElement', ['src']],
@@ -383,13 +416,86 @@ export function installDom(env) {
 					p,
 					function (g) {
 						const v = g.call(this);
-						return p === 'srcset' ? srcset(v, (u) => rw.unnav(u, origin())) : unwrap(v);
+						return p === 'srcset' || p === 'imageSrcset' ? srcset(v, unSub) : unwrap(v);
 					},
 					function (s, v) {
-						s.call(this, p === 'srcset' ? srcset(String(v), (u) => env.sub(u)) : env.sub(v));
+						s.call(this, p === 'srcset' || p === 'imageSrcset' ? srcset(String(v), subUrl) : subUrl(v));
 					},
 				);
 		}
+	}
+
+	// --- CSS from script: url() and @import leave in proxy form too ----------------
+	// (what comes back out is unwrapped on the read side, misc.js)
+	{
+		const CSD = win.CSSStyleDeclaration?.prototype;
+		if (CSD) {
+			method(h, CSD, 'setProperty', function (n, p, v, ...rest) {
+				return n.call(this, p, subCss(typeof v === 'string' ? v : v === null || v === undefined ? v : String(v)), ...rest);
+			});
+			for (const P of new Set([CSD, win.CSSStyleProperties?.prototype, win.CSS2Properties?.prototype])) {
+				if (!P) continue;
+				accessor(
+					h,
+					P,
+					'cssText',
+					function (g) {
+						return g.call(this);
+					},
+					function (s, v) {
+						s.call(this, subCss(String(v)));
+					},
+				);
+				for (const p of CSS_URL_PROPS)
+					accessor(
+						h,
+						P,
+						p,
+						function (g) {
+							return g.call(this);
+						},
+						function (s, v) {
+							s.call(this, typeof v === 'string' ? subCss(v) : v);
+						},
+					);
+			}
+		}
+		const SS = win.CSSStyleSheet?.prototype;
+		if (SS) {
+			method(h, SS, 'insertRule', function (n, rule, ...rest) {
+				return n.call(this, subCss(String(rule)), ...rest);
+			});
+			for (const m of ['replace', 'replaceSync'])
+				method(h, SS, m, function (n, text) {
+					return n.call(this, subCss(String(text)));
+				});
+			if (SS.addRule)
+				method(h, SS, 'addRule', function (n, sel, style, ...rest) {
+					return n.call(this, sel, subCss(String(style)), ...rest);
+				});
+		}
+		// Typed OM: el.attributeStyleMap.set('background-image', 'url(...)')
+		const SPM = win.StylePropertyMap?.prototype;
+		if (SPM)
+			for (const m of ['set', 'append'])
+				method(h, SPM, m, function (n, prop, ...values) {
+					return n.call(this, prop, ...values.map((v) => (typeof v === 'string' ? subCss(v) : v)));
+				});
+		const GR = win.CSSGroupingRule?.prototype;
+		if (GR)
+			method(h, GR, 'insertRule', function (n, rule, ...rest) {
+				return n.call(this, subCss(String(rule)), ...rest);
+			});
+		const CR = win.CSSRule?.prototype;
+		if (CR)
+			accessor(h, CR, 'cssText', function (g) {
+				return env.unwrapAll(g.call(this));
+			});
+		const IR = win.CSSImportRule?.prototype;
+		if (IR)
+			accessor(h, IR, 'href', function (g) {
+				return unwrap(g.call(this));
+			});
 	}
 
 	// a.hostname, a.pathname, ... of the real URL
@@ -474,6 +580,7 @@ export function installDom(env) {
 
 	// --- markup sinks ----------------------------------------------------------------
 	const isScript = (el) => el && el.localName === 'script';
+	const isStyle = (el) => el && el.localName === 'style';
 	for (const P of [E, win.ShadowRoot?.prototype]) {
 		if (!P) continue;
 		accessor(
@@ -482,10 +589,11 @@ export function installDom(env) {
 			'innerHTML',
 			function (g) {
 				const v = g.call(this);
-				return isScript(this) ? rw.unjs(v) : unHtml(v);
+				return isScript(this) ? rw.unjs(v) : isStyle(this) ? unCss(v) : unHtml(v);
 			},
 			function (s, v) {
 				if (isScript(this)) return s.call(this, rw.js(String(v)));
+				if (isStyle(this)) return s.call(this, subCss(String(v)));
 				s.call(this, this.localName === 'template' || !(this instanceof win.HTMLElement || this instanceof win.ShadowRoot) ? fragment(v) : fragment(v));
 				adoptFrames(this);
 			},
@@ -530,7 +638,7 @@ export function installDom(env) {
 	const writer = (doc) => {
 		let w = writers.get(doc);
 		if (!w) {
-			w = rw.document(env.baseHref(), { inject: '', full: !env.controlled });
+			w = rw.document(env.baseHref(), { inject: '', full: true });
 			writers.set(doc, w);
 		}
 		return w;
@@ -614,9 +722,13 @@ export function installDom(env) {
 		'textContent',
 		function (g) {
 			const v = g.call(this);
+			if (this.nodeType === 2) return attrRead(this, v);
+			if (isStyle(this)) return unCss(v);
 			return typeof v === 'string' && v.indexOf('$dy$') !== -1 ? rw.unjs(v) : v;
 		},
 		function (s, v) {
+			if (this.nodeType === 2) return s.call(this, attrWrite(this, v));
+			if (isStyle(this) && v !== null) return s.call(this, subCss(String(v)));
 			s.call(this, isScript(this) && v !== null ? rw.js(String(v)) : v);
 		},
 	);
@@ -639,18 +751,29 @@ export function installDom(env) {
 		'innerText',
 		function (g) {
 			const v = g.call(this);
-			return isScript(this) ? rw.unjs(v) : v;
+			return isScript(this) ? rw.unjs(v) : isStyle(this) ? unCss(v) : v;
 		},
 		function (s, v) {
-			s.call(this, isScript(this) ? rw.js(String(v)) : v);
+			s.call(this, isScript(this) ? rw.js(String(v)) : isStyle(this) ? subCss(String(v)) : v);
 		},
 	);
-	accessor(h, N, 'nodeValue', function (g) {
-		const v = g.call(this);
-		return typeof v === 'string' && v.indexOf('$dy$') !== -1 && isScript(this.parentNode) ? rw.unjs(v) : v;
-	});
+	accessor(
+		h,
+		N,
+		'nodeValue',
+		function (g) {
+			const v = g.call(this);
+			if (this.nodeType === 2) return attrRead(this, v);
+			if (isStyle(this.parentNode)) return unCss(v);
+			return typeof v === 'string' && v.indexOf('$dy$') !== -1 && isScript(this.parentNode) ? rw.unjs(v) : v;
+		},
+		function (s, v) {
+			s.call(this, this.nodeType === 2 ? attrWrite(this, v) : v);
+		},
+	);
 	accessor(h, win.CharacterData.prototype, 'data', function (g) {
 		const v = g.call(this);
+		if (isStyle(this.parentNode)) return unCss(v);
 		return v.indexOf('$dy$') !== -1 && isScript(this.parentNode) ? rw.unjs(v) : v;
 	});
 
@@ -658,9 +781,9 @@ export function installDom(env) {
 	const nDataSet = Object.getOwnPropertyDescriptor(win.CharacterData.prototype, 'data').set;
 	const nDataGet = Object.getOwnPropertyDescriptor(win.CharacterData.prototype, 'data').get;
 	const scriptText = (parent, node) => {
-		if (isScript(parent) && node && node.nodeType === 3) {
+		if (node && node.nodeType === 3 && (isScript(parent) || isStyle(parent))) {
 			const v = nDataGet.call(node);
-			const r = rw.js(v);
+			const r = isScript(parent) ? rw.js(v) : subCss(v);
 			if (r !== v) nDataSet.call(node, r);
 		}
 	};
@@ -683,7 +806,7 @@ export function installDom(env) {
 	env.adoptFrames = adoptFrames;
 	const ins = (P, name, which) =>
 		method(h, P, name, function (n, ...args) {
-			if (isScript(this)) for (const a of args) scriptText(this, a);
+			if (isScript(this) || isStyle(this)) for (const a of args) scriptText(this, a);
 			const r = n.apply(this, args);
 			for (const i of which) {
 				const a = args[i];

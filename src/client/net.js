@@ -36,12 +36,35 @@ export function installNet(env) {
 	// drops it: PerimeterX's collectors, and so its captcha, never got through.
 	{
 		const nFetch = win.fetch;
+		// A Request for another URL. `new Request(url, request)` reads the
+		// request as a RequestInit, whose body is not the request's stream: the
+		// body is lost (a POST arrives empty) or rejected. The body is read out
+		// instead, which also marks the original used, as fetch(request) does.
+		const retarget = (req, to) => {
+			const m = req.method;
+			const init = {
+				method: m,
+				headers: req.headers,
+				mode: req.mode,
+				credentials: req.credentials,
+				cache: req.cache,
+				redirect: req.redirect,
+				referrerPolicy: req.referrerPolicy,
+				integrity: req.integrity,
+				keepalive: req.keepalive,
+				signal: req.signal,
+			};
+			if (m === 'GET' || m === 'HEAD' || req.body === null) return new win.Request(to, init);
+			return req.arrayBuffer().then((body) => new win.Request(to, { ...init, body }));
+		};
 		win.fetch = h.disguise(
 			function fetch(input, init) {
 				if (win.Request && input instanceof win.Request) {
 					const was = nReqUrl.call(input);
 					const to = env.sub(was);
-					return nFetch.call(this, to === was ? input : new win.Request(to, input), init);
+					if (to === was) return nFetch.call(this, input, init);
+					const req = retarget(input, to);
+					return req instanceof win.Request ? nFetch.call(this, req, init) : req.then((r) => nFetch.call(this, r, init));
 				}
 				return nFetch.call(this, typeof input === 'string' || input instanceof win.URL ? env.sub(input) : input, init);
 			},

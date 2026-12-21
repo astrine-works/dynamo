@@ -19,11 +19,22 @@ const safeDecode = (s) => {
 
 /**
  * @param {ReturnType<import('./url.js').createCodec>} codec
- * @param {{ inject?: (url: string, extra?: object) => string }} [opts]
+ * @param {{ inject?: (url: string, extra?: object) => string, full?: boolean }} [opts]
+ *   full: documents get every URL rewritten (subresources too), not only navigations
  */
 export function createRewriter(codec, opts = {}) {
 	const { prefix, origin, host } = codec;
 	const protoRel = `//${host}${prefix}`;
+	// a module specifier naming an absolute URL: the proxy form of it
+	const spec = (u) => {
+		if (u.startsWith(origin)) return null;
+		try {
+			return codec.encode(new URL(u));
+		} catch {
+			return null;
+		}
+	};
+	const js = (code) => rewriteJs(code, spec);
 
 	/**
 	 * a navigation URL as written in a document whose real base is `base`:
@@ -40,10 +51,10 @@ export function createRewriter(codec, opts = {}) {
 					// a frame's javascript: URL makes a document of its result:
 					// run it through the runtime so that document is rewritten too
 					// (the browser percent-decodes the URL first, and # would end it)
-					const json = JSON.stringify(rewriteJs(safeDecode(code))).replace(/%/g, '%25').replace(/#/g, '%23');
+					const json = JSON.stringify(js(safeDecode(code))).replace(/%/g, '%25').replace(/#/g, '%23');
 					return `javascript:$dy$jsr(eval(${json}))`;
 				}
-				const r = rewriteJs(code);
+				const r = js(code);
 				return r === code ? null : `javascript:${r}`;
 			}
 			if (scheme === 'data' && kind && FRAMEISH.has(kind) && /^data:\s*text\/html/i.test(v)) {
@@ -111,14 +122,14 @@ export function createRewriter(codec, opts = {}) {
 		const ctx = {
 			url,
 			nav,
-			js: rewriteJs,
-			full: !!extra?.full,
+			js,
+			full: extra?.full ?? !!opts.full,
 			// a srcdoc document is never controlled by the worker: full mode
 			srcdoc: (html, base) =>
 				rewriteHtml(html, {
 					url: base,
 					nav,
-					js: rewriteJs,
+					js,
 					full: true,
 					srcdoc: ctx.srcdoc,
 					// (its referrer: the creator, cut to its origin as the default policy does for about:srcdoc)
@@ -136,7 +147,7 @@ export function createRewriter(codec, opts = {}) {
 		nav,
 		unnav,
 		real,
-		js: rewriteJs,
+		js,
 		unjs: unrewriteJs,
 		/** streaming rewriter for a document at `url` */
 		document(url, extra) {

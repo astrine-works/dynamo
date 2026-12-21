@@ -122,11 +122,15 @@ export function installGlobals(env) {
 	hidden(win, '$dy$eval', { value: env.evalFn, writable: true });
 	hidden(win, '$dy$e', { value: (x) => (typeof x === 'string' ? env.rw.js(x) : x) });
 	hidden(win, '$dy$m', { value: env.meta });
-	// import(x): a blob: specifier, mapped to its real (rewritten) URL
+	// import(x): a blob: specifier mapped to its real (rewritten) URL, an
+	// absolute http(s) one to its proxy form (a relative one resolves against
+	// the module's own proxied URL by itself)
 	hidden(win, '$dy$i', {
 		value: (x) => {
 			const v = typeof x === 'string' ? x : win.URL && x instanceof win.URL ? x.href : x;
-			if (typeof v !== 'string' || !v.startsWith('blob:') || !env.blobIn) return x;
+			if (typeof v !== 'string') return x;
+			if (/^(?:https?:)?\/\//i.test(v) && env.sub) return env.sub(v);
+			if (!v.startsWith('blob:') || !env.blobIn) return x;
 			const r = env.blobIn(v);
 			return env.blobScript ? env.blobScript(r) : r;
 		},

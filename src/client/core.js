@@ -8,6 +8,17 @@ import { unrewriteJs } from '../shared/js.js';
 
 export const KEY = Symbol.for('dynamo');
 
+/** the CSS properties whose values can hold a url(): a declaration's accessors for them (camelCase and dashed, as engines name them) */
+export const CSS_URL_PROPS = [
+	'background', 'backgroundImage', 'background-image',
+	'borderImage', 'border-image', 'borderImageSource', 'border-image-source',
+	'listStyle', 'list-style', 'listStyleImage', 'list-style-image',
+	'content', 'cursor',
+	'mask', 'maskImage', 'mask-image', 'maskBorderSource', 'mask-border-source',
+	'webkitMask', 'webkitMaskImage', '-webkit-mask-image',
+	'shapeOutside', 'shape-outside', 'filter', 'clipPath', 'clip-path', 'offsetPath', 'offset-path',
+];
+
 /** objects hidden() put names on: own-key listings of them leave those out */
 export const decorated = new WeakSet();
 

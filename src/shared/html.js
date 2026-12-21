@@ -238,7 +238,7 @@ export class HtmlRewriter {
 				const close = findClose(s, i, this.raw);
 				if (close === -1) {
 					if (!final) {
-						if (this.rawJs || this.rawCss) break; // rewritten whole
+						if (this.rawJs || this.rawCss || this.rawMap) break; // rewritten whole
 						// keep a tail that could start the end tag
 						const keep = Math.max(i, n - this.raw.length - 2);
 						out += s.slice(i, keep);
@@ -246,16 +246,17 @@ export class HtmlRewriter {
 						break;
 					}
 					const rest = s.slice(i);
-					out += this.rawJs ? this.ctx.js(rest) : this.rawCss ? css(rest, (u) => this.ctx.nav(u, this.base, 'sub')) : rest;
+					out += this.rawJs ? this.ctx.js(rest) : this.rawCss ? css(rest, (u) => this.ctx.nav(u, this.base, 'sub')) : this.rawMap ? importMap(rest, (u) => this.ctx.nav(u, this.base, 'sub')) : rest;
 					i = n;
 					break;
 				}
 				const body = s.slice(i, close);
-				out += this.rawJs ? this.ctx.js(body) : this.rawCss ? css(body, (u) => this.ctx.nav(u, this.base, 'sub')) : body;
+				out += this.rawJs ? this.ctx.js(body) : this.rawCss ? css(body, (u) => this.ctx.nav(u, this.base, 'sub')) : this.rawMap ? importMap(body, (u) => this.ctx.nav(u, this.base, 'sub')) : body;
 				i = close;
 				this.raw = null;
 				this.rawJs = false;
 				this.rawCss = false;
+				this.rawMap = false;
 				continue;
 			}
 			const lt = s.indexOf('<', i);
@@ -360,6 +361,7 @@ export class HtmlRewriter {
 				this.raw = tag.name;
 				this.rawJs = tag.name === 'script' && this.scriptIsJs;
 				this.rawCss = tag.name === 'style' && !!this.ctx.full;
+				this.rawMap = tag.name === 'script' && this.scriptIsMap && !!this.ctx.full;
 			}
 		}
 		this.buf = i < n ? s.slice(i) : '';
@@ -376,6 +378,7 @@ export class HtmlRewriter {
 		};
 		const navAttr = ATTR_NAV[name];
 		this.scriptIsJs = false;
+		this.scriptIsMap = false;
 
 		if (name === 'base') {
 			for (const a of attrs)
@@ -452,7 +455,7 @@ export class HtmlRewriter {
 				if (a.vs < 0) continue;
 				if (sub && sub.includes(a.name)) {
 					const v = attrValue(s, a);
-					const r = a.name === 'srcset' ? srcset(v, map) : map(v);
+					const r = a.name === 'srcset' || a.name === 'imagesrcset' ? srcset(v, map) : map(v);
 					if (r !== null && r !== v) set(a, `${s.slice(a.start, a.start + a.name.length)}="${escapeAttr(r)}"`);
 				} else if (a.name === 'style') {
 					const v = attrValue(s, a);
@@ -467,6 +470,8 @@ export class HtmlRewriter {
 			this.scriptIsJs = js;
 			if (js) {
 				for (const a of attrs) if (a.name === 'integrity') set(a, '');
+			} else if (scriptType && /^\s*importmap\s*$/i.test(scriptType)) {
+				this.scriptIsMap = true;
 			} else if (scriptType && /^\s*speculationrules\s*$/i.test(scriptType)) {
 				for (const a of attrs) if (a.name === 'type') set(a, 'type="text/dy-speculationrules"');
 			}
@@ -488,7 +493,8 @@ export class HtmlRewriter {
 			const proxy = /(?:^|\s)(?:prefetch|prerender|dns-prefetch|preconnect)(?:\s|$)/.test(
 				linkRel,
 			);
-			const integ = /(?:^|\s)(?:modulepreload|preload)(?:\s|$)/.test(linkRel);
+			// (a stylesheet's URLs are rewritten on its way through, so its hash no longer holds)
+			const integ = /(?:^|\s)(?:modulepreload|preload|stylesheet)(?:\s|$)/.test(linkRel);
 			for (const a of attrs) {
 				if (proxy && a.name === 'href' && a.vs >= 0) {
 					const v = attrValue(s, a);
@@ -522,7 +528,7 @@ const ATTR_SUB = {
 	audio: ['src'],
 	track: ['src'],
 	input: ['src'],
-	link: ['href'],
+	link: ['href', 'imagesrcset'],
 	image: ['href', 'xlink:href'],
 	use: ['href', 'xlink:href'],
 	body: ['background'],
@@ -536,6 +542,37 @@ export function srcset(v, map) {
 		const r = map(url);
 		return r === null ? m : sep + sp + r;
 	});
+}
+
+/**
+ * map the URLs of an import map (JSON): what its `imports` and `scopes` send
+ * modules to, and the scopes' own prefixes. Text that is not an import map
+ * comes back as it is.
+ */
+export function importMap(text, map) {
+	let m;
+	try {
+		m = JSON.parse(text);
+	} catch {
+		return text;
+	}
+	if (m === null || typeof m !== 'object') return text;
+	const url = (u) => (typeof u === 'string' ? (map(u) ?? u) : u);
+	const specifiers = (o) => {
+		if (o === null || typeof o !== 'object') return o;
+		const r = {};
+		for (const [k, v] of Object.entries(o)) r[k] = url(v);
+		return r;
+	};
+	if (m.imports) m.imports = specifiers(m.imports);
+	if (m.scopes && typeof m.scopes === 'object') {
+		const r = {};
+		for (const [k, v] of Object.entries(m.scopes)) r[url(k)] = specifiers(v);
+		m.scopes = r;
+	}
+	// (integrity metadata is keyed by URL; the scripts it covered are rewritten, so it no longer holds)
+	delete m.integrity;
+	return JSON.stringify(m);
 }
 
 /** map url() and @import URLs in CSS text */

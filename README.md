@@ -131,8 +131,9 @@ The relay is an open HTTP proxy for whoever can reach it. Put `filter` (or your 
 - `dy.frame(iframe)`: `{ go(input), url, back(), forward(), reload(), onnavigate(fn) }` (`onnavigate`
   also fires on same-document navigations)
 
-`codec: 'xor'` hides the origin in proxied URLs. `transport` is `'auto'` (default), `'http'`, `'mux'`
-or `'conduit'`.
+`codec: 'xor'` hides the origin in proxied URLs. `transport` is `'conduit'` (default: TLS happens in the
+browser, through Epoxy over Wisp; used where the server serves `epoxy.js` and the browser has
+SharedWorker, otherwise the relay answers) or one of the relay's own modes, `'auto'`, `'http'`, `'mux'`.
 `directWebSockets: ['gateway.discord.gg', '*.example.com']` lets the browser open those hosts'
 WebSockets itself instead of through the relay: the connection then leaves from the user's own
 browser (its address, its network's filtering) with the proxy's origin as `Origin`, so use it only for
@@ -176,9 +177,11 @@ npm test
   and HTTP/2 fingerprint to a direct Firefox). Browsers with no profile (Safari), and machines
   without the commands, use the plain upstream. It costs a `curl` process per request (at most 24 at
   once) and responses reach the page uncompressed. WebSocket upgrades are not impersonated. The
-  **conduit** transport (`transport: 'conduit'`, `@mercuryworkshop/epoxy-tls` via Wisp v2) does its
-  TLS in the browser, but its handshake is Epoxy's, not a browser's: use the relay transport for
-  sites that score it. Pass `conduit: { module: '/path/to/epoxy-bundled.js' }` to `Dynamo()`.
+  **conduit** transport (the default; `@mercuryworkshop/epoxy-tls` via Wisp v2) does its TLS in the
+  browser and never touches the relay, so none of that applies to it: its handshake is Epoxy's, not a
+  browser's. For sites that score the handshake, use the relay: `new Dynamo({ transport: 'auto' })`.
+  `node build.js` copies Epoxy to `dist/epoxy.js`; without the optional dependency, or with
+  `conduit: { module: '/other/epoxy-bundled.js' }` unreachable, the relay is used.
 - Scripts are rewritten by renaming `location`/`top`/`eval` and answering the new names with
   accessors. `Object.create(null)` objects answer through a hidden prototype, `with (obj)` looks
   past an `obj` that has no such property, a Proxy's traps are asked for the names as written, and

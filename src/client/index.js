@@ -196,7 +196,7 @@ export function install(win, cfg, parentEnv) {
 	const ownRoot = `${proxyOrigin}/`;
 	env.unwrap = (u) => {
 		if (typeof u !== 'string') return u;
-		if (u.startsWith(codec.full)) return codec.decode(u) ?? u;
+		if (codec.isProxied(u)) return codec.decode(u) ?? u;
 		// a root-relative URL resolved against the proxy's origin
 		if (u.startsWith(ownRoot) && !u.startsWith(proxyOrigin + cfg.b)) {
 			const o = env.origin();

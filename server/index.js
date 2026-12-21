@@ -153,7 +153,8 @@ export function dynamo(opts = {}) {
 		const body = readFileSync(path);
 		f = {
 			body,
-			br: body.length > 512 ? brotliCompressSync(body, { params: { [zc.BROTLI_PARAM_QUALITY]: 11 } }) : null,
+			// (the 1.7 MB Epoxy takes two seconds at 11, in a request: 6 is 50x quicker for 10% more bytes)
+			br: body.length > 512 ? brotliCompressSync(body, { params: { [zc.BROTLI_PARAM_QUALITY]: body.length > 262144 ? 6 : 11 } }) : null,
 			gz: body.length > 512 ? gzipSync(body, { level: 9 }) : null,
 			type: MIME[extname(name)] ?? 'application/octet-stream',
 			etag: `"${createHash('sha1').update(body).digest('base64url').slice(0, 16)}"`,

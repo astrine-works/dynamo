@@ -131,6 +131,11 @@ export const mayNeedRewrite = (src) => {
 	return /\b(?:location|top|eval|import|postMessage|(?:window|document|self|globalThis)\s*\[)/.test(src);
 };
 
+// the specifier of a static import that names an absolute URL: `import "u"`,
+// `import a, { b as c } from "u"` (the clause holds no quote, `;` or paren, so
+// it cannot run on into the next statement)
+const STATIC_IMPORT = /(?:\s*|[^"'`;()]*?\bfrom\s*)(["'])(https?:\/\/[^"'\\\n]*)\1/y;
+
 let rS = new Int32Array(1024);
 let rE = new Int32Array(1024);
 let rK = new Uint8Array(1024);
@@ -138,9 +143,14 @@ let rK = new Uint8Array(1024);
 /**
  * Rewrite a script. Returns the input string itself when nothing changed.
  * @param {string} src
+ * @param {(url: string) => string | null} [spec] where an absolute http(s)
+ *   module specifier (`import x from "https://…"`) goes instead: its proxy
+ *   form, or null to leave it. A module is one instance per URL, so every way
+ *   of naming it (static import, import(), import map, script tag) has to
+ *   agree on the URL.
  * @returns {string}
  */
-export function rewriteJs(src) {
+export function rewriteJs(src, spec) {
 	const s = src;
 	const n = s.length;
 	let rn = 0; // recorded spans
@@ -581,11 +591,22 @@ export function rewriteJs(src) {
 				if (s.charCodeAt(nextSig(close + 1)) === 123) return; // import() { : a method
 				const arg = closeParen(k, 41, true);
 				if (arg < 0 || nextSig(k + 1) === arg) return;
-				if (/^(["'])(?!blob:)[^"'\\\n]*\1$/.test(s.slice(k + 1, arg).trim())) return; // import("./x.js")
+				if (/^(["'])(?!blob:|https?:|\/\/)[^"'\\\n]*\1$/.test(s.slice(k + 1, arg).trim())) return; // import("./x.js"): resolved by the browser against the module's own URL
 				edit(k + 1, k + 1, `${NAMES.imp}(`);
 				closes.push(arg);
 				closeKinds.push(IMPORT_CLOSE);
 				i = k + 1;
+			} else if (spec && pc !== 46) {
+				// import "https://…" / import x, { y } from "https://…"
+				STATIC_IMPORT.lastIndex = b;
+				const m = STATIC_IMPORT.exec(s);
+				if (m) {
+					const to = spec(m[2]);
+					if (to !== null && to !== m[2]) {
+						const at = b + m[0].length - m[2].length - 1;
+						edit(at, at + m[2].length, to); // (the scan goes on over the literal as written)
+					}
+				}
 			}
 			return;
 		}

@@ -8,15 +8,15 @@
 //                           is the requesting client's
 //   https://other.example   a cross-origin URL: proxied as it is
 //
-// and only rewrites what has to be rewritten: HTML documents (streamed) and
-// scripts. Everything else passes through as a stream.
+// and only rewrites what has to be rewritten: HTML documents (streamed),
+// scripts and stylesheets. Everything else passes through as a stream.
 import { CookieJar, site } from '../shared/cookie.js';
-import { escapeAttr } from '../shared/html.js';
+import { css, escapeAttr } from '../shared/html.js';
 import { rewriteJs } from '../shared/js.js';
 import { createRewriter } from '../shared/rewrite.js';
 import { createCodec } from '../shared/url.js';
 import { createTransport } from './transport.js';
-import { createConduitTransport } from '../conduit/index.js';
+import { createConduitTransport, withFallback } from '../conduit/index.js';
 
 const sw = self;
 const swUrl = new URL(sw.location.href);
@@ -26,11 +26,12 @@ const prefix = `${base}~/`;
 const opts = Object.fromEntries(swUrl.searchParams);
 const codec = createCodec({ prefix, origin, codec: opts.codec || 'plain' });
 const clientUrl = `${origin}${base}client.js?v=${typeof __CLIENT_VERSION__ === 'string' ? __CLIENT_VERSION__ : Date.now()}`;
-let transport = createTransport({
+const relayTransport = createTransport({
 	relay: `${origin}${base}r`,
 	mux: `${origin.replace(/^http/, 'ws')}${base}m`,
 	mode: opts.transport || 'auto',
 });
+let transport = relayTransport;
 
 // ?rtc=<json>: the operator's TURN servers for WebRTC ({ iceServers })
 let rtc = null;
@@ -43,7 +44,10 @@ const injectFor = (url, extra) => {
 	const tag = `<script src="${clientUrl}" data-dy="${escapeAttr(JSON.stringify(config({ u: url, ...extra })))}"></script>`;
 	return conduitBridgeUrl ? `<script src="${conduitBridgeUrl}"></script>${tag}` : tag;
 };
-const rw = createRewriter(codec, { inject: injectFor });
+// every URL of a document goes through the proxy, subresources too: the
+// browser then never names a real host (a content blocker, tracking
+// protection and the network panel all see the proxy's own)
+const rw = createRewriter(codec, { inject: injectFor, full: true });
 // ?debug=1 on the worker's URL: every refused request says why on the
 // "dynamo-debug" BroadcastChannel
 const debug = opts.debug ? new BroadcastChannel('dynamo-debug') : null;
@@ -138,7 +142,7 @@ sw.addEventListener('message', (e) => {
 		}
 	}
 	if (d.dy === 'conduit' && d.port) {
-		transport = createConduitTransport(d.port);
+		transport = withFallback(createConduitTransport(d.port), relayTransport);
 	}
 });
 
@@ -517,6 +521,18 @@ async function proxy(e, real, cl) {
 			return new Response(out, init);
 		}
 	}
+	if ((mime === 'text/css' || dest === 'style') && status >= 200 && status < 300) {
+		// url() and @import: the same rewrite a <style> gets
+		const cs = charsetOf(contentType);
+		if (cs === null || isUtf8(cs)) {
+			const buf = await res.arrayBuffer();
+			const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf);
+			const out = css(text, (u) => rw.nav(u, target.href, 'sub'));
+			if (out === text) return new Response(buf, init);
+			headers.delete('content-length');
+			return new Response(out, init);
+		}
+	}
 	return new Response(resBody, init);
 }
 
@@ -635,7 +651,7 @@ async function script(buf, contentType, isWorker, url) {
 	const bytes = new Uint8Array(buf);
 	const utf8 = cs === null ? !hasHighBytes(bytes) || validUtf8(bytes) : isUtf8(cs);
 	const text = utf8 ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes) : bytesDecoder.decode(bytes);
-	let out = rewriteJs(text);
+	let out = rw.js(text);
 	if (isWorker) {
 		const rt = await runtime();
 		const cfg = `self.$dy$cfg=${JSON.stringify(config({ u: url, w: 1, ck: jar.dump() }))};`;

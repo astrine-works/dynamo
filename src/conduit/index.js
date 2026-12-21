@@ -78,3 +78,41 @@ export function createConduitTransport(port) {
 		},
 	};
 }
+
+/**
+ * `primary` with `fallback` behind it. Epoxy's HTTP/2 client refuses some
+ * servers outright (gemini.google.com answers every request with a
+ * PROTOCOL_ERROR it raises itself), and the page should load all the same: a
+ * GET or HEAD that primary fails before any response comes back goes to
+ * `fallback`, and that origin stays there for a while, so its other requests
+ * (and the ones that must not be sent twice) do not pay for a failure first.
+ * A request that was cancelled is not a failure.
+ */
+export function withFallback(primary, fallback, { ttl = 10 * 60e3, max = 256 } = {}) {
+	const avoid = new Map(); // origin -> until (ms)
+	return {
+		async request(url, init) {
+			const origin = new URL(url).origin;
+			const until = avoid.get(origin);
+			if (until !== undefined) {
+				if (until > Date.now()) return fallback.request(url, init);
+				avoid.delete(origin);
+			}
+			try {
+				return await primary.request(url, init);
+			} catch (err) {
+				if (init.signal?.aborted || err?.name === 'AbortError') throw err;
+				// a body is sent once: only what can be asked again is
+				const again = init.method === 'GET' || init.method === 'HEAD' || init.method === undefined;
+				avoid.set(origin, Date.now() + ttl);
+				if (avoid.size > max) avoid.delete(avoid.keys().next().value);
+				if (!again) throw err;
+				return fallback.request(url, init);
+			}
+		},
+		close() {
+			primary.close?.();
+			fallback.close?.();
+		},
+	};
+}

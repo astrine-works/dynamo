@@ -28,6 +28,12 @@ const unb64u = (s) => atob(s.replace(/-/g, '+').replace(/_/g, '/'));
 export function createCodec({ prefix, origin, codec = 'plain' }) {
 	const host = new URL(origin).host;
 	const full = origin + prefix;
+	// A proxied URL under the other scheme: a page that sees an http: URL in
+	// an https: document (or the reverse) is free to "fix" the scheme, and
+	// what it hands back is ours all the same. Never a real site: nothing
+	// proxied lives at <this host><prefix>.
+	const flip = origin.startsWith('https:') ? 'http:' : 'https:';
+	const altFull = flip + full.slice(full.indexOf(':') + 1);
 	const tokens = new Map(); // origin -> token
 	const origins = new Map(); // token -> origin
 
@@ -94,6 +100,7 @@ export function createCodec({ prefix, origin, codec = 'plain' }) {
 				return String(real);
 			}
 			if (!SAFE_PROTOCOLS.test(u.protocol)) return u.href;
+			if (u.protocol === flip && u.host === host && u.pathname.startsWith(prefix)) return origin + u.pathname + u.search + u.hash;
 			return origin + path(u);
 		},
 		/**
@@ -103,6 +110,7 @@ export function createCodec({ prefix, origin, codec = 'plain' }) {
 		decode(url) {
 			let s = String(url);
 			if (s.startsWith(full)) s = s.slice(full.length);
+			else if (s.startsWith(altFull)) s = s.slice(altFull.length);
 			else if (s.startsWith(prefix)) s = s.slice(prefix.length);
 			else return null;
 			let e = 0;
@@ -118,7 +126,8 @@ export function createCodec({ prefix, origin, codec = 'plain' }) {
 		},
 		/** is this absolute URL string on the proxy origin under the prefix? */
 		isProxied(url) {
-			return String(url).startsWith(full);
+			const s = String(url);
+			return s.startsWith(full) || s.startsWith(altFull);
 		},
 	};
 }

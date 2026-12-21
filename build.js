@@ -1,6 +1,6 @@
 // node build.js [--dev]
 import { build } from 'esbuild';
-import { mkdirSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { brotliCompressSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -19,7 +19,7 @@ const common = {
 // client.js?v=<hash> (so the file can be cached forever)
 await build({ ...common, entryPoints: ['src/client/index.js'], outfile: 'dist/client.js', format: 'iife' });
 const version = createHash('sha256').update(readFileSync('dist/client.js')).digest('hex').slice(0, 12);
-// conduit: opt-in transport through epoxy-tls (SharedWorker + SW adapter +
+// conduit: the default transport, through epoxy-tls (SharedWorker + SW adapter +
 // page bridge). A SharedWorker outlives a rebuild until every tab using it
 // closes, so the worker's hash is part of its URL and name: the page and the
 // service worker never talk to one of an older protocol.
@@ -32,6 +32,11 @@ await Promise.all([
 	build({ ...common, entryPoints: ['src/host/index.js'], outfile: 'dist/host.mjs', format: 'esm', define: conduitDefine }),
 	build({ ...common, entryPoints: ['src/conduit/bridge.js'], outfile: 'dist/conduit-bridge.js', format: 'iife', define: conduitDefine }),
 ]);
+// the conduit's Epoxy (an optional dependency), served beside the rest: the
+// host page finds it at <base>epoxy.js, and uses the relay where it is absent
+const epoxy = 'node_modules/@mercuryworkshop/epoxy-tls/full/epoxy-bundled.js';
+if (existsSync(epoxy)) copyFileSync(epoxy, 'dist/epoxy.js');
+else rmSync('dist/epoxy.js', { force: true });
 let total = 0;
 for (const f of ['client.js', 'sw.js', 'host.js']) {
 	const b = readFileSync(`dist/${f}`);
