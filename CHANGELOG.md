@@ -3,6 +3,16 @@
 All notable changes to `dynamo-proxy`. Format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [semver](https://semver.org/) (0.x: minor releases may change behaviour).
 
+## [0.3.1] - 2026-12-21
+
+### Added
+
+- `new Dynamo({ webrtc: { direct: true } })`: WebRTC connections are made by the browser itself, with
+  the page's own ICE servers (Google's public STUN when it names none), instead of being forced
+  through the proxy's TURN server. The user's addresses are then visible to the service and its peers;
+  in return the proxy needs no open UDP ports and works behind a CDN. For services such as GeForce NOW
+  whose relay-only streams fail when the TURN server is not reachable.
+
 ## [0.3.0] - 2026-12-21
 
 ### Changed

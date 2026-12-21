@@ -11,7 +11,7 @@ const SEARCH = 'https://duckduckgo.com/?q=%s';
 
 export class Dynamo {
 	/**
-	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'conduit' | 'auto' | 'http' | 'mux', directWebSockets?: string[], webrtc?: { iceServers: { urls: string | string[], username?: string, credential?: string }[] }, conduit?: { module?: string } }} [opts]
+	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'conduit' | 'auto' | 'http' | 'mux', directWebSockets?: string[], webrtc?: { iceServers?: { urls: string | string[], username?: string, credential?: string }[], direct?: boolean }, conduit?: { module?: string } }} [opts]
 	 *   `transport`: 'conduit' (the default) does TLS in the browser through Epoxy and
 	 *   reaches the server over Wisp; it falls back to the relay (`'auto'`) where the
 	 *   server serves no Epoxy or the browser has no SharedWorker. 'auto' | 'http' | 'mux'
@@ -28,7 +28,8 @@ export class Dynamo {
 		// hosts whose WebSockets the browser opens itself instead of the relay
 		if (opts.directWebSockets?.length) params.set('dws', opts.directWebSockets.join(','));
 		// the TURN servers WebRTC may relay through (relay-only, never anything else)
-		if (opts.webrtc?.iceServers?.length) params.set('rtc', JSON.stringify({ iceServers: opts.webrtc.iceServers }));
+		// (direct: the browser makes WebRTC connections itself, with the page's own servers, and so shows its addresses to them)
+		if (opts.webrtc?.iceServers?.length || opts.webrtc?.direct) params.set('rtc', JSON.stringify({ iceServers: opts.webrtc.iceServers ?? [], ...(opts.webrtc.direct ? { direct: true } : {}) }));
 		const wanted = opts.transport ?? 'conduit';
 		const epoxy = opts.conduit?.module ?? `${this.base}epoxy.js`;
 		this.ready = (async () => {

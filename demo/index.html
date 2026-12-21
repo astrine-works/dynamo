@@ -29,7 +29,7 @@
 <script>
 	const qs = new URLSearchParams(location.search);
 	const transport = qs.get('transport') || undefined;
-	const dy = new Dynamo({ debug: qs.has('debug'), transport, directWebSockets: (qs.get('dws') || '').split(',').filter(Boolean), ...(qs.get('turn') ? { webrtc: { iceServers: [{ urls: qs.get('turn'), username: qs.get('turn-user') || undefined, credential: qs.get('turn-pass') || undefined }] } } : {}) });
+	const dy = new Dynamo({ debug: qs.has('debug'), transport, directWebSockets: (qs.get('dws') || '').split(',').filter(Boolean), ...(qs.get('rtc') === 'direct' ? { webrtc: { direct: true } } : qs.get('turn') ? { webrtc: { iceServers: [{ urls: qs.get('turn'), username: qs.get('turn-user') || undefined, credential: qs.get('turn-pass') || undefined }] } } : {}) });
 	new BroadcastChannel('dynamo-debug').onmessage = (e) => console.warn('[dynamo]', e.data.why, e.data.url);
 	const frame = dy.frame(document.getElementById('view'));
 	const input = document.getElementById('url');

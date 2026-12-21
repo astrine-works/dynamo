@@ -152,6 +152,13 @@ non-loopback IPv4 is not the address peers reach it at, say so: `dynamo({ turn: 
 instead: `new Dynamo({ webrtc: { iceServers: [{ urls: 'turn:turn.example.com:3478?transport=udp', username, credential }] } })`.
 WebTransport stays off.
 
+If the viewers' addresses showing to a service is acceptable, and the relay is more trouble than it
+is worth (a CDN in front that carries only HTTP, no UDP to open), WebRTC can go direct:
+`new Dynamo({ webrtc: { direct: true } })`. Connections are then the page's own, made by the browser
+from the user's machine with the servers the page names (Google's public STUN where it names none),
+so the service and its peers see the user's real addresses. Nothing needs opening on the proxy. Cloud
+gaming (GeForce NOW) is the usual reason.
+
 ### Custom transports
 
 The service worker's transport is one function. Set `self.dynamoTransport = { request(url, init) }`

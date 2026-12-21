@@ -386,7 +386,10 @@ export function installNet(env) {
 	// the first time a page makes a connection), or the servers the operator
 	// configured (cfg.rt.iceServers). With neither, ICE has nothing to gather
 	// and the call fails. The page's own servers and policy are never used,
-	// only kept to be read back by getConfiguration(). The native constructor
+	// only kept to be read back by getConfiguration(). Unless the operator
+	// asked for `direct` (cfg.rt.direct): then the connection is the page's own,
+	// made from the user's machine, whose addresses its servers and its peer
+	// see; a page that names no servers gets Google's public STUN. The native constructor
 	// must not stay reachable: not through .constructor, not through the
 	// prototype chain, not through setConfiguration().
 	let builtin = null;
@@ -411,7 +414,19 @@ export function installNet(env) {
 	};
 	env.rtcServers = rtcServers;
 	const isObj = (o) => o !== null && (typeof o === 'object' || typeof o === 'function');
-	const fenced = (c) => (c === undefined || c === null || isObj(c) ? { ...c, iceServers: rtcServers(), iceTransportPolicy: 'relay' } : c);
+	const direct = () => (env.cfg?.rt ? !!env.cfg.rt.direct : (env.parent?.rtcDirect?.() ?? false));
+	env.rtcDirect = direct;
+	const STUN = [{ urls: 'stun:stun.l.google.com:19302' }];
+	const open = (c) => {
+		if (c !== undefined && c !== null && !isObj(c)) return c;
+		if (c?.iceServers?.length) return c;
+		const own = env.cfg?.rt?.iceServers;
+		return { ...c, iceServers: own?.length ? own : STUN };
+	};
+	const fenced = (c) => {
+		if (direct()) return open(c);
+		return c === undefined || c === null || isObj(c) ? { ...c, iceServers: rtcServers(), iceTransportPolicy: 'relay' } : c;
+	};
 	const asked = new win.WeakMap();
 	const askedOf = (c) => (isObj(c) ? { iceServers: c.iceServers, iceTransportPolicy: c.iceTransportPolicy } : null);
 	const urlsOf = (list) => {
