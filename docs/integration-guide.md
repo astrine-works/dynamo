@@ -115,6 +115,38 @@ view.onnavigate((realUrl) => { input.value = realUrl; });                // also
 | `conduit` | | `{ module: '/path/epoxy.js' }` to serve Epoxy from elsewhere. |
 | `debug` | `false` | Logs refused requests to `BroadcastChannel('dynamo-debug')` and `/dynamo/~/!/log`. |
 
+### Static site + external Wisp server
+
+No Node server is needed if the transport is conduit and you have a Wisp v2 server elsewhere.
+
+1. Copy these into your site's `<base>` directory (default `/dynamo/`): `host.js`, `sw.js`, `client.js`,
+   `conduit-worker.js`, `conduit-bridge.js` (all from `dist/`, built with `node build.js`) and `epoxy.js`.
+   `build.js` does not produce `epoxy.js`: copy it from
+   `node_modules/@mercuryworkshop/epoxy-tls/epoxy-bundled.js` (AGPL-3.0-only, so you are distributing it).
+2. Point the page at your Wisp server:
+   ```html
+   <script src="/dynamo/host.js"></script>
+   <script>
+     const dy = new Dynamo({
+       transport: 'conduit',
+       conduit: { wisp: 'wss://wisp.example.com/' },   // must speak Wisp v2
+     });
+     await dy.ready;
+     dy.frame(document.getElementById('view')).go('https://example.com');
+   </script>
+   ```
+
+Limits of this setup:
+- There is no relay (`/dynamo/r`). If Epoxy is unreachable (`HEAD <base>epoxy.js` must return 200) or the
+  browser has no `SharedWorker`, requests fail instead of falling back. Watch for the console warning
+  "conduit is unavailable".
+- Proxied links opened cold (`/dynamo/~/…` with no worker registered) 404, because only the Node server
+  registers the worker for them. Always load a page that runs `new Dynamo()` first.
+- `filter` and `allowPrivate` are server options, so the Wisp server must enforce its own policy.
+- Not available: `transport: 'auto'`, curl-impersonate, `directWebSockets`, and the built-in TURN server
+  (use `webrtc: { direct: true }` or your own `iceServers`).
+- Serve over HTTPS and keep `sw.js` uncached (`Cache-Control: no-cache`).
+
 ## 5. Securing it
 
 The relay is an **open proxy** for anyone who can reach it. Before going public:
