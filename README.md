@@ -36,6 +36,7 @@ http.createServer((req, res) => dy.handle(req, res) || app(req, res))
 ```
 
 That's the whole integration. `demo/` has a small browser UI: `node build.js && node demo/server.js`.
+For a step-by-step walkthrough and a cheat sheet, see the [integration guide](docs/integration-guide.md).
 
 ## Why it's different
 
