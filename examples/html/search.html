@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Search</title>
+<style>
+	body { margin: 0; height: 100vh; display: flex; flex-direction: column; font: 14px system-ui, sans-serif; }
+	nav, form { display: flex; gap: 6px; padding: 6px; }
+	input { flex: 1; font: inherit; padding: 6px; }
+	iframe { flex: 1; border: 0; }
+</style>
+<form id="bar"><input id="q" placeholder="Search Wikipedia, or enter a URL" autofocus></form>
+<iframe id="view"></iframe>
+<script src="/dynamo/host.js"></script>
+<script>
+	const dy = new Dynamo({ search: 'https://en.wikipedia.org/w/index.php?search=%s' });
+	const frame = dy.frame(document.getElementById('view'));
+	document.getElementById('bar').onsubmit = async (e) => {
+		e.preventDefault();
+		await dy.ready;
+		frame.go(document.getElementById('q').value);
+	};
+</script>

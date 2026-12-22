@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deep link</title>
+<style>
+	body { margin: 0; height: 100vh; display: flex; flex-direction: column; font: 14px system-ui, sans-serif; }
+	nav, form { display: flex; gap: 6px; padding: 6px; }
+	input { flex: 1; font: inherit; padding: 6px; }
+	iframe { flex: 1; border: 0; }
+</style>
+<iframe id="view"></iframe>
+<script src="/dynamo/host.js"></script>
+<script>
+	// /deep-link.html?url=example.com
+	const dy = new Dynamo();
+	const frame = dy.frame(document.getElementById('view'));
+	const url = new URLSearchParams(location.search).get('url') || 'https://example.com';
+	dy.ready.then(() => frame.go(url));
+</script>

@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 import { createCodec } from '../src/shared/url.js';
 import { createRewriter } from '../src/shared/rewrite.js';
 import { acceptWebSocket, serveMux } from './mux.js';
-import { createUpstream, requestPath } from './upstream.js';
+import { createUpstream, requestPath, MAX_HEADER_SIZE } from './upstream.js';
 import { createImpersonating } from './impersonate.js';
 import { serveWisp } from './wisp.js';
 import { startTurn } from './turn.js';
@@ -137,7 +137,7 @@ export function dynamo(opts = {}) {
 	const http = new HttpAgent({ ...agentOpts, lookup });
 	// these connections speak HTTP/1.1, and say so in the TLS handshake
 	const https = new HttpsAgent({ ...agentOpts, lookup, ALPNProtocols: ['http/1.1'] });
-	const nodeUpstream = createUpstream({ httpAgent: http, httpsAgent: https, lookup, timeout, http2: opts.http2 !== false });
+	const nodeUpstream = createUpstream({ httpAgent: http, httpsAgent: https, lookup, timeout });
 	// Requests that look, on the wire, like the browser that made them (see
 	// impersonate.js). Where curl-impersonate is not installed, or the browser is
 	// not one it has a profile for, the plain upstream answers.
@@ -146,23 +146,27 @@ export function dynamo(opts = {}) {
 
 	// --- static files ------------------------------------------------------
 	const files = new Map();
-	// Epoxy (the conduit's TLS, AGPL-3.0-only) is not part of this package: it is
-	// served from the optional dependency the operator installed, when there is one
-	let epoxyPath;
-	const epoxy = () => {
-		if (epoxyPath === undefined) {
+	// The conduit's TLS clients, Epoxy (AGPL-3.0-only) and libcurl.js
+	// (LGPL-3.0-or-later), are not part of this package: each is served from the
+	// optional dependency the operator installed, when there is one
+	const CLIENTS = { 'epoxy.js': '@mercuryworkshop/epoxy-tls/epoxy-bundled', 'libcurl.js': 'libcurl.js/bundled' };
+	const clientPaths = new Map();
+	const clientPath = (name) => {
+		let path = clientPaths.get(name);
+		if (path === undefined) {
 			try {
-				epoxyPath = fileURLToPath(import.meta.resolve('@mercuryworkshop/epoxy-tls/epoxy-bundled'));
+				path = fileURLToPath(import.meta.resolve(CLIENTS[name]));
 			} catch {
-				epoxyPath = null;
+				path = null;
 			}
+			clientPaths.set(name, path);
 		}
-		return epoxyPath;
+		return path;
 	};
 	function file(name) {
 		let f = files.get(name);
 		if (f !== undefined && !opts.watch) return f;
-		const path = name === 'epoxy.js' ? epoxy() : join(dist, name);
+		const path = Object.hasOwn(CLIENTS, name) ? clientPath(name) : join(dist, name);
 		if (!name || name.includes('..') || !path || !existsSync(path) || !statSync(path).isFile()) return null;
 		const body = readFileSync(path);
 		f = {
@@ -434,6 +438,7 @@ export function dynamo(opts = {}) {
 			servername: isIP(url.hostname) ? undefined : url.hostname,
 			...(secure ? { ALPNProtocols: ['http/1.1'] } : {}),
 			timeout,
+			maxHeaderSize: MAX_HEADER_SIZE,
 		});
 		up.on('timeout', () => up.destroy());
 		up.on('error', () => socket.destroy());
@@ -525,7 +530,8 @@ export function dynamo(opts = {}) {
 			if (ws) serveMux(ws, (meta, body, out) => muxStart(req, meta, body, out));
 			return true;
 		}
-		if (u === `${base}c` || u.startsWith(`${base}c?`)) {
+		// (libcurl.js wants a Wisp URL that ends in a slash)
+		if (u === `${base}c` || u === `${base}c/` || u.startsWith(`${base}c?`)) {
 			const ws = acceptWebSocket(req, socket, ['wisp-v2', 'wisp-v1']);
 			if (ws) serveWisp(ws, { lookup, filter: opts.filter, allowPrivate, timeout, isPrivate });
 			return true;

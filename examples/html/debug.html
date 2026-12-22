@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Debug</title>
+<style>
+	body { margin: 0; height: 100vh; display: flex; flex-direction: column; font: 14px system-ui, sans-serif; }
+	nav, form { display: flex; gap: 6px; padding: 6px; }
+	input { flex: 1; font: inherit; padding: 6px; }
+	iframe { flex: 1; border: 0; } pre { height: 30vh; overflow: auto; margin: 0; padding: 6px; }
+</style>
+<iframe id="view"></iframe>
+<pre id="log"></pre>
+<script src="/dynamo/host.js"></script>
+<script>
+	// every request the service worker refuses, and why
+	new BroadcastChannel('dynamo-debug').onmessage = (e) => (document.getElementById('log').textContent += `${e.data.why}  ${e.data.url}\n`);
+	const dy = new Dynamo({ debug: true });
+	const frame = dy.frame(document.getElementById('view'));
+	dy.ready.then(() => frame.go('https://en.wikipedia.org/'));
+</script>

@@ -28,7 +28,7 @@ await dy.ready;
 | `codec` | `'plain'` | How the real origin appears in proxied URLs: `'plain'` or `'xor'`. See [URLs](#proxied-urls). |
 | `search` | DuckDuckGo | Where `resolve()` sends text that is not a URL. `%s` is replaced by the query. |
 | `transport` | `'conduit'` | `'conduit'`, `'auto'`, `'http'` or `'mux'`. See [Transports](transports.md). |
-| `conduit` | server's own | `{ wisp, module }`: another Wisp server URL, or another URL for the Epoxy module. |
+| `conduit` | Epoxy, own server | `{ client, wisp, module }`: `'epoxy'` or [`'libcurl'`](transports.md#libcurljs), another Wisp server URL, another URL for the client's module. |
 | `directWebSockets` | `[]` | Hosts whose WebSockets the browser opens itself. See [WebSockets](transports.md#websockets). |
 | `webrtc` | built-in TURN | `{ iceServers }` or `{ direct: true }`. See [WebRTC](transports.md#webrtc). |
 | `debug` | `false` | Report every request the service worker refuses. See [Troubleshooting](troubleshooting.md#debugging). |

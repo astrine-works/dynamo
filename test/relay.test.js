@@ -58,6 +58,26 @@ test('relay over http and over the mux', async () => {
 	upstream.close();
 });
 
+test('upstream response headers over 16 KB get through', async (t) => {
+	const csp = `default-src ${'a'.repeat(40000)}`;
+	const upstream = createServer((req, res) => res.writeHead(200, { 'content-security-policy': csp }).end('ok'));
+	const up = await listen(upstream);
+	const dy = dynamo({ allowPrivate: true });
+	const proxy = createServer((req, res) => dy.handle(req, res) || res.writeHead(404).end());
+	const port = await listen(proxy);
+	t.after(() => {
+		dy.close();
+		proxy.close();
+		upstream.close();
+	});
+	const url = `http://127.0.0.1:${port}/dynamo/r?u=${encodeURIComponent(`http://127.0.0.1:${up}/`)}`;
+	// (the relay repeats them in x-dy-h, so this client needs the room too)
+	const r = await new Promise((resolve, reject) => httpGet(url, { maxHeaderSize: 1 << 20 }, resolve).on('error', reject));
+	assert.equal(r.statusCode, 200);
+	assert.ok(decodeURIComponent(r.headers['x-dy-h']).includes(csp));
+	r.resume();
+});
+
 test('private addresses are refused by default', async () => {
 	const dy = dynamo();
 	const proxy = createServer((req, res) => dy.handle(req, res) || res.writeHead(404).end());

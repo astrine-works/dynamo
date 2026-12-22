@@ -15,12 +15,12 @@ const common = {
 	legalComments: 'none',
 	logLevel: 'warning',
 };
-// conduit: the default transport, through epoxy-tls (a SharedWorker, the
+// conduit: the default transport, through epoxy-tls or libcurl.js (a SharedWorker, the
 // service worker's adapter and the pages' side). A SharedWorker outlives a
 // rebuild until every tab using it closes, so the worker's hash is part of its
 // URL and name: the page and the service worker never talk to one of an older
 // protocol.
-await build({ ...common, entryPoints: ['src/conduit/worker.js'], outfile: 'dist/conduit-worker.js', format: 'esm', external: ['@mercuryworkshop/epoxy-tls', '@mercuryworkshop/epoxy-tls/*'] });
+await build({ ...common, entryPoints: ['src/conduit/worker.js'], outfile: 'dist/conduit-worker.js', format: 'esm', external: ['@mercuryworkshop/epoxy-tls', '@mercuryworkshop/epoxy-tls/*', 'libcurl.js', 'libcurl.js/*'] });
 const conduitVersion = createHash('sha256').update(readFileSync('dist/conduit-worker.js')).digest('hex').slice(0, 12);
 const conduitDefine = { __CONDUIT_VERSION__: JSON.stringify(conduitVersion) };
 // the client before the service worker: its hash goes into the worker, which

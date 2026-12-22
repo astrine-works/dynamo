@@ -95,7 +95,8 @@ Two things matter here:
 - Mount it before `express.json()`, `express.urlencoded()` and friends. The relay streams request
   bodies itself; a parser that runs first consumes them, and every proxied `POST` arrives empty.
 
-`examples/express.mjs` is a runnable version.
+`examples/express.mjs` is a runnable version. [`examples/`](https://github.com/x8rr/dynamo/tree/master/examples) also has plain HTML,
+React, Vue, Svelte, Next.js, Fastify, Koa and Hono.
 
 ## Next
 

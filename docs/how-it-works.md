@@ -58,7 +58,7 @@ Cookies are stored by the service worker in IndexedDB and mirrored to pages for 
 | `src/host/` | the page API (`host.js`) |
 | `src/sw/` | the service worker and relay transport |
 | `src/client/` | the in-page runtime |
-| `src/conduit/` | Epoxy in a SharedWorker, and the fallback logic |
+| `src/conduit/` | Epoxy or libcurl.js in a SharedWorker, and the fallback logic |
 | `src/shared/` | URL codec, cookie jar, JavaScript and HTML rewriters |
 | `server/` | Node handler, upstream client, Wisp, TURN, curl-impersonate |
 | `bench/semantics/` | behaviour comparison: each case runs directly and proxied, results must match |

@@ -29,7 +29,7 @@ Before reporting a site bug, try these, in order:
 | `dynamo needs service workers (and a secure context)` | Served over plain HTTP from something other than `localhost`, or a private-browsing mode without service workers. |
 | Pages load partly, then hang | The `upgrade` event is not wired up, or a reverse proxy drops WebSocket upgrades. |
 | Proxied `POST`s arrive empty (Express) | A body parser runs before `dy.middleware`. |
-| `conduit is unavailable here` in the console | Epoxy is not installed, Node is older than 20.6, or the browser has no SharedWorker. The relay is in use. |
+| `conduit is unavailable here` in the console | The client (Epoxy or libcurl.js) is not installed, Node is older than 20.6, or the browser has no SharedWorker. The relay is in use. |
 | "Access denied", 403, or endless bot checks | The site rejects the connection's fingerprint. Use `transport: 'auto'` with [curl-impersonate](transports.md#tls-fingerprints). Some still refuse data-centre addresses, whatever you do. |
 | `refusing private address` | The destination resolves to a private address. For local testing only: `allowPrivate: true`. |
 | `431 Request Header Fields Too Large` | See [reverse proxies](deployment.md#behind-a-reverse-proxy). |

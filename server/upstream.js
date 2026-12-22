@@ -1,6 +1,7 @@
 // Requests to the real servers: HTTP/2 where a server speaks it (one TLS
 // connection per origin, multiplexed, as a browser would), HTTP/1.1
-// keep-alive otherwise. Both look the same to the relay:
+// keep-alive otherwise. HTTP/2 is tried for every https request: a fallback
+// is never remembered. Both look the same to the relay:
 //   upstream(opts) -> { on('response', r), on('error', e), end(body), destroy(), setTimeout }
 //   r: { statusCode, statusMessage, rawHeaders, pipe(), on('data'|'end'|'error'), pause(), resume() }
 import { EventEmitter } from 'node:events';
@@ -11,12 +12,14 @@ import { isIP } from 'node:net';
 
 const H2_FORBIDDEN = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'host', 'te', 'http2-settings']);
 
+/** response headers accepted over HTTP/1.1; Node's 16 KB default is too small for sites like Gemini (~30 KB) */
+export const MAX_HEADER_SIZE = 256 * 1024;
+
 /** a URL's request-target; an empty query is still one (`search` drops its `?`) */
 export const requestPath = (url) => url.pathname + (url.search || (url.href.split('#', 1)[0].endsWith('?') ? '?' : ''));
 
-export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 = true }) {
+export function createUpstream({ httpAgent, httpsAgent, lookup, timeout }) {
 	const sessions = new Map(); // origin -> ClientHttp2Session
-	const h1only = new Map(); // origin -> until (ms)
 
 	function session(url) {
 		const key = url.origin;
@@ -26,7 +29,7 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 =
 			lookup,
 			servername: isIP(url.hostname) ? undefined : url.hostname,
 			ALPNProtocols: ['h2'],
-			settings: { enablePush: false },
+			settings: { enablePush: false, maxHeaderListSize: MAX_HEADER_SIZE },
 		});
 		s.setMaxListeners?.(0);
 		const drop = () => {
@@ -54,15 +57,14 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 =
 			servername: isIP(url.hostname) ? undefined : url.hostname,
 			lookup,
 			timeout,
+			maxHeaderSize: MAX_HEADER_SIZE,
 		});
 	}
 
 	return function upstream(url, method, headers) {
-		const until = h1only.get(url.origin);
-		if (!http2 || url.protocol !== 'https:' || (until && until > Date.now())) return viaH1(url, method, headers);
+		if (url.protocol !== 'https:') return viaH1(url, method, headers);
 
-		// HTTP/2, falling back to HTTP/1.1 (for this origin, for a while) when
-		// the server will not negotiate it
+		// HTTP/2, falling back to HTTP/1.1 when the server will not negotiate it
 		const out = new EventEmitter();
 		let inner = null;
 		let h2stream = null;
@@ -71,7 +73,6 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 =
 		let ended = false;
 		let destroyed = false;
 		const h1 = () => {
-			h1only.set(url.origin, Date.now() + 10 * 60 * 1000);
 			inner = viaH1(url, method, headers);
 			for (const ev of ['response', 'error', 'timeout', 'upgrade']) inner.on(ev, (...a) => out.emit(ev, ...a));
 			if (ended) inner.end(body);

@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Address bar</title>
+<style>
+	body { margin: 0; height: 100vh; display: flex; flex-direction: column; font: 14px system-ui, sans-serif; }
+	nav, form { display: flex; gap: 6px; padding: 6px; }
+	input { flex: 1; font: inherit; padding: 6px; }
+	iframe { flex: 1; border: 0; }
+</style>
+<form id="bar">
+	<button type="button" id="back">&larr;</button>
+	<button type="button" id="forward">&rarr;</button>
+	<button type="button" id="reload">&#x21bb;</button>
+	<input id="url" placeholder="Search or enter a URL" autofocus>
+</form>
+<iframe id="view"></iframe>
+<script src="/dynamo/host.js"></script>
+<script>
+	const $ = (id) => document.getElementById(id);
+	const dy = new Dynamo();
+	const frame = dy.frame($('view'));
+	frame.onnavigate((u) => ($('url').value = u));
+	$('bar').onsubmit = async (e) => {
+		e.preventDefault();
+		await dy.ready;
+		frame.go($('url').value);
+	};
+	$('back').onclick = frame.back;
+	$('forward').onclick = frame.forward;
+	$('reload').onclick = frame.reload;
+</script>

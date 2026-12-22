@@ -5,6 +5,28 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Added
+
+- libcurl.js as a second conduit client: `new Dynamo({ conduit: { client: 'libcurl' } })`, with
+  `libcurl.js` installed on the server. It loads sites Epoxy cannot, such as Gemini.
+- `examples/`: plain HTML, React, Vue, Svelte, Next.js and server setups.
+
+### Changed
+
+- HTTP/2 is tried for every HTTPS request to an upstream server; a fallback to HTTP/1.1 is no longer
+  remembered for ten minutes.
+- Upstream response headers may be up to 256 KB (was 16 KB over HTTP/1.1).
+
+### Removed
+
+- The `http2` server option.
+
+### Fixed
+
+- `upstream: HPE_HEADER_OVERFLOW` on sites with large response headers, such as Gemini.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

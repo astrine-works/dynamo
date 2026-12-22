@@ -1,81 +1,17 @@
-// Conduit SharedWorker: holds the EpoxyClient (Rust/WASM) and proxies
-// fetch and WebSocket requests from the service worker and page bridge.
+// Conduit SharedWorker: holds the TLS client (Epoxy or libcurl.js, both WASM) and
+// proxies fetch and WebSocket requests from the service worker and page bridge.
 //
-// Started as: new SharedWorker('conduit-worker.js', { type: 'module', name: 'dynamo-conduit' })
-// All pages and the SW share one EpoxyClient instance through this worker.
+// Started as: new SharedWorker('conduit-worker.js', { type: 'module', name: 'dynamo-conduit-…' })
+// All pages and the SW share one client instance through this worker.
+import { loadEpoxy } from './epoxy.js';
+import { loadLibcurl } from './libcurl.js';
 
 let client = null;
-let connect = null;
-let epoxyModule = null;
-// resolves once Epoxy is loaded; a failed start is tried again by the next init
+// resolves once the client is loaded; a failed start is tried again by the next init
 let starting = null;
 
-// Epoxy 2 keeps an HTTP/1.1 connection pooled after the far end has closed it,
-// and sends nothing for the next request it gives that connection, which then
-// waits a minute and fails. The wisp socket says which host lost a connection:
-// that host's next request gets a client of its own, with an empty pool.
-const stale = new Set(); // host:port
-const own = new Map(); // host:port -> client
-
-function watchStreams() {
-	const [CONNECT, CLOSE] = [1, 4];
-	const view = (d) => (ArrayBuffer.isView(d) ? new DataView(d.buffer, d.byteOffset, d.byteLength) : new DataView(d));
-	const utf8 = new TextDecoder();
-	self.WebSocket = class extends self.WebSocket {
-		#hosts = new Map(); // stream id -> host:port
-
-		constructor(...args) {
-			super(...args);
-			this.addEventListener('message', ({ data }) => {
-				if (!(data instanceof ArrayBuffer) || data.byteLength < 5 || view(data).getUint8(0) !== CLOSE) return;
-				const id = view(data).getUint32(1, true);
-				const host = this.#hosts.get(id);
-				if (this.#hosts.delete(id)) stale.add(host);
-			});
-		}
-
-		send(data) {
-			if (typeof data !== 'string') {
-				const v = view(data);
-				const type = v.getUint8(0);
-				// CONNECT: type, stream id, stream type, port, hostname
-				if (type === CONNECT) this.#hosts.set(v.getUint32(1, true), `${utf8.decode(new Uint8Array(v.buffer, v.byteOffset + 8, v.byteLength - 8))}:${v.getUint16(6, true)}`);
-				else if (type === CLOSE) this.#hosts.delete(v.getUint32(1, true));
-			}
-			super.send(data);
-		}
-	};
-}
-
-function clientFor(url) {
-	const u = new URL(url);
-	const host = `${u.hostname.replace(/^\[|\]$/g, '')}:${u.port || (u.protocol === 'http:' || u.protocol === 'ws:' ? 80 : 443)}`;
-	if (stale.delete(host)) {
-		// (the one it had is collected once nothing is running on it)
-		own.delete(host);
-		own.set(host, connect());
-		// each holds a socket: the oldest goes, and its host starts over
-		if (own.size > 32) {
-			const [oldest] = own.keys();
-			own.delete(oldest);
-			stale.add(oldest);
-		}
-	}
-	return own.get(host) ?? client;
-}
-
 async function init(config) {
-	const epoxy = await import(config.module || '@mercuryworkshop/epoxy-tls/epoxy-bundled');
-	await epoxy.default();
-	if (!epoxyModule) watchStreams();
-	epoxyModule = epoxy;
-	connect = () => {
-		const opts = new epoxy.EpoxyClientOptions();
-		opts.wisp_v2 = true;
-		if (typeof navigator !== 'undefined') opts.user_agent = navigator.userAgent;
-		return new epoxy.EpoxyClient(config.wisp, opts);
-	};
-	client = connect();
+	client = await (config.client === 'libcurl' ? loadLibcurl : loadEpoxy)(config);
 }
 
 // what a browser's network stack adds to every request, and a service worker
@@ -136,27 +72,12 @@ function handleMessage(port, msg) {
 				const headers = {};
 				if (msg.headers) for (const [k, v] of msg.headers) headers[k] = v;
 				if (acceptLanguage) headers['accept-language'] ??= acceptLanguage;
-				const res = await clientFor(msg.url).fetch(msg.url, {
-					method: msg.method || 'GET',
-					headers,
-					body: msg.body ?? undefined,
-					redirect: 'manual',
-				});
-				// a Response built in JS drops Set-Cookie (a forbidden response
-				// header); epoxy keeps every header, repeated ones as arrays, on
-				// rawHeaders
-				const resHeaders = [];
-				if (res.rawHeaders) {
-					for (const [k, v] of Object.entries(res.rawHeaders)) {
-						if (Array.isArray(v)) for (const x of v) resHeaders.push([k, String(x)]);
-						else resHeaders.push([k, String(v)]);
-					}
-				} else for (const [k, v] of res.headers) resHeaders.push([k, v]);
+				const res = await client.fetch(msg.url, { method: msg.method || 'GET', headers, body: msg.body ?? undefined });
 				// the head goes out now and the body as it arrives: a stream
 				// (server-sent events, a chat reply) is usable while it runs
 				const reader = res.body ? res.body.getReader() : null;
 				if (reader) fetches.set(id, reader);
-				port.postMessage({ type: 'fetch-res', id, status: res.status, statusText: res.statusText || '', headers: resHeaders });
+				port.postMessage({ type: 'fetch-res', id, status: res.status, statusText: res.statusText, headers: res.headers });
 				sent = true;
 				while (reader) {
 					const { done, value } = await reader.read();
@@ -188,16 +109,18 @@ function handleMessage(port, msg) {
 			const id = msg.id;
 			try {
 				await starting;
-				const handlers = new epoxyModule.EpoxyHandlers(
-					() => port.postMessage({ type: 'ws-event', id, event: 'open' }),
-					(code, reason) => {
+				const headers = {};
+				if (msg.headers) for (const [k, v] of Object.entries(msg.headers)) headers[k] = v;
+				const ws = await client.socket(msg.url, msg.protocols || [], headers, {
+					open: () => port.postMessage({ type: 'ws-event', id, event: 'open' }),
+					close: (code, reason) => {
 						getSockets(port).delete(id);
 						port.postMessage({ type: 'ws-event', id, event: 'close', code, reason });
 					},
-					(err) => port.postMessage({ type: 'ws-event', id, event: 'error', error: String(err) }),
-					(data) => {
-						// epoxy hands binary frames over as a Uint8Array: a page gets
-						// bytes, as a WebSocket gives them, not a view onto epoxy's memory
+					error: (err) => port.postMessage({ type: 'ws-event', id, event: 'error', error: String(err) }),
+					message: (data) => {
+						// binary frames arrive as a Uint8Array: a page gets bytes, as a
+						// WebSocket gives them, not a view onto WASM memory
 						if (ArrayBuffer.isView(data)) {
 							const whole = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength;
 							const buf = whole ? data.buffer : data.slice().buffer;
@@ -205,10 +128,7 @@ function handleMessage(port, msg) {
 						} else if (data instanceof ArrayBuffer) port.postMessage({ type: 'ws-event', id, event: 'message', data }, [data]);
 						else port.postMessage({ type: 'ws-event', id, event: 'message', data });
 					},
-				);
-				const headers = {};
-				if (msg.headers) for (const [k, v] of Object.entries(msg.headers)) headers[k] = v;
-				const ws = await clientFor(msg.url).connect_websocket(handlers, msg.url, msg.protocols || [], headers);
+				});
 				getSockets(port).set(id, ws);
 			} catch (e) {
 				port.postMessage({ type: 'ws-event', id, event: 'error', error: String(e) });

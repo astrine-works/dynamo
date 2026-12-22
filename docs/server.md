@@ -33,7 +33,6 @@ const dy = dynamo({
 | [`filter`](#access-control) | allow all | `(url, req) => boolean`; return `false` to refuse a destination. |
 | [`allowPrivate`](#private-addresses) | `false` | Allow loopback, private and link-local destinations. |
 | `timeout` | `30000` | Upstream connect/response timeout, in ms. |
-| `http2` | `true` | Speak HTTP/2 to upstream servers that offer it. |
 | [`impersonate`](transports.md#tls-fingerprints) | `true` | Use curl-impersonate, when installed, so HTTPS requests look like the visitor's browser. |
 | `impersonateProfiles` | from `PATH` | `{ firefox: [[133, '/path/curl_firefox133']], chrome: [...] }`, oldest first. |
 | [`turn`](transports.md#webrtc) | UDP 3478 | `{ port, bindHost, externalIp }`, or `false` to disable WebRTC. |
@@ -108,7 +107,7 @@ Everything lives under `base`:
 |---|---|---|
 | `host.js`, `host.mjs` | static | The page API. |
 | `sw.js`, `client.js`, `conduit-worker.js` | static | Service worker, in-page runtime, conduit's SharedWorker. |
-| `epoxy.js` | static | Epoxy, only if the optional dependency is installed. |
+| `epoxy.js`, `libcurl.js` | static | Conduit's clients, each only if its optional dependency is installed. |
 | `~/…` | HTTP | Proxied URLs. Normally answered by the service worker before they reach you. |
 | `r` | HTTP | The relay. |
 | `m` | WebSocket | The multiplexed relay. |

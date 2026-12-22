@@ -8,7 +8,8 @@
 - [ ] A **dedicated host name** for the proxy (see [below](#use-a-separate-origin)).
 - [ ] WebSocket upgrades forwarded.
 - [ ] UDP 3478 open and `turn.externalIp` set, or `turn: false`.
-- [ ] `npm install @mercuryworkshop/epoxy-tls` succeeded, if you want conduit.
+- [ ] `npm install @mercuryworkshop/epoxy-tls` succeeded, if you want conduit (or
+      [`libcurl.js`](transports.md#libcurljs)).
 - [ ] curl-impersonate installed, if sites reject the relay.
 
 ## Use a separate origin

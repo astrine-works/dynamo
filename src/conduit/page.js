@@ -24,7 +24,7 @@ export function conduitPage(win, base, config) {
 
 	const connect = () => {
 		if (port) return port;
-		const worker = new SharedWorker(`${base}conduit-worker.js?v=${VERSION}`, { type: 'module', name: `dynamo-conduit-${VERSION}` });
+		const worker = new SharedWorker(`${base}conduit-worker.js?v=${VERSION}`, { type: 'module', name: `dynamo-conduit-${config.client}-${VERSION}` });
 		port = worker.port;
 		port.onmessage = (e) => {
 			const msg = e.data;
@@ -74,7 +74,11 @@ export function conduitPage(win, base, config) {
 	};
 }
 
-/** the SharedWorker's configuration: the server's own Wisp endpoint and Epoxy, unless the host page names others */
+/**
+ * the SharedWorker's configuration: the server's own Wisp endpoint and the chosen
+ * client ('epoxy', the default, or 'libcurl'), unless the host page names others
+ */
 export function conduitConfig(origin, base, custom) {
-	return { wisp: `${origin.replace(/^http/, 'ws')}${base}c`, module: `${origin}${base}epoxy.js`, ...custom };
+	const client = custom?.client ?? 'epoxy';
+	return { wisp: `${origin.replace(/^http/, 'ws')}${base}c`, module: `${origin}${base}${client}.js`, ...custom, client };
 }

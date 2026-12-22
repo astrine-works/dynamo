@@ -395,23 +395,29 @@ let epoxyModule;
 try {
 	epoxyModule = import.meta.resolve('@mercuryworkshop/epoxy-tls/epoxy-bundled');
 } catch {}
+let libcurlModule;
+try {
+	libcurlModule = import.meta.resolve('libcurl.js/bundled');
+} catch {}
 
-test('a request after the server has dropped an idle connection is answered', { skip: !epoxyModule, timeout: 10000 }, async (t) => {
+// what libcurl.js (built for browsers only) looks for, in place of Node's own
+const BROWSER_WORKER = `globalThis.importScripts = () => {};
+	globalThis.location = new URL('file:///worker.js');
+	Object.defineProperty(globalThis, 'process', { value: undefined });`;
+
+/** the SharedWorker on a thread of its own (neither client lets go of the loop), talking to a dynamo server */
+async function conduitWorker(t, client, module, upstream) {
 	const dy = dynamo({ allowPrivate: true });
 	const upgraded = [];
 	const proxy = createServer((q, s) => dy.handle(q, s)).on('upgrade', (q, s, h) => {
 		upgraded.push(s);
 		if (!dy.upgrade(q, s, h)) s.destroy();
 	});
-	const upstream = createServer((q, s) => s.end(q.url));
-	upstream.keepAliveTimeout = 100;
-	const dropped = new Promise((r) => upstream.once('connection', (s) => s.once('close', r)));
 	const [proxyPort, port] = [await listen(proxy), await listen(upstream)];
-
-	// the SharedWorker on a thread of its own: Epoxy never lets go of the loop
 	const thread = new Worker(
 		`const { parentPort, workerData } = require('node:worker_threads');
 		globalThis.self = globalThis;
+		${client === 'libcurl' ? BROWSER_WORKER : ''}
 		import(workerData).then(() => self.onconnect({ ports: [{ postMessage: (m, t) => parentPort.postMessage(m, t), set onmessage(f) { parentPort.on('message', (data) => f({ data })); }, start() {} }] }));`,
 		{ eval: true, workerData: new URL('../src/conduit/worker.js', import.meta.url).href },
 	);
@@ -424,20 +430,66 @@ test('a request after the server has dropped an idle connection is answered', { 
 		}
 		for (const s of upgraded) s.destroy();
 	});
-	thread.postMessage({ type: 'init', config: { module: epoxyModule, wisp: `ws://127.0.0.1:${proxyPort}/dynamo/c` } });
-	const get = (id, path) =>
+	thread.postMessage({ type: 'init', config: { client, module, wisp: `ws://127.0.0.1:${proxyPort}/dynamo/c` } });
+	let id = 0;
+	/** one request: its status, headers and whole body */
+	return (path, init) =>
 		new Promise((resolve, reject) => {
+			const mine = ++id;
+			let head;
+			let body = '';
 			const timer = setTimeout(() => reject(new Error(`${path} got no answer`)), 3000);
-			thread.removeAllListeners('message').on('message', (data) => {
-				if (data.id !== id || (data.type === 'fetch-res' && !data.error)) return;
+			const done = (settle, value) => {
 				clearTimeout(timer);
-				data.error ? reject(new Error(data.error)) : resolve();
+				settle(value);
+			};
+			thread.removeAllListeners('message').on('message', (data) => {
+				if (data.id !== mine) return;
+				if (data.error) done(reject, new Error(data.error));
+				else if (data.type === 'fetch-res') head = data;
+				else if (data.type === 'fetch-chunk') body += Buffer.from(data.chunk);
+				else if (data.type === 'fetch-end') done(resolve, { status: head.status, headers: head.headers, body });
 			});
-			thread.postMessage({ type: 'fetch', id, url: `http://127.0.0.1:${port}${path}` });
+			thread.postMessage({ type: 'fetch', id: mine, url: `http://127.0.0.1:${port}${path}`, ...init });
 		});
+}
 
-	await get(1, '/first');
-	await dropped;
-	await new Promise((r) => setTimeout(r, 50));
-	await get(2, '/second');
+for (const [client, module] of [['epoxy', epoxyModule], ['libcurl', libcurlModule]])
+	test(`${client}: a request after the server has dropped an idle connection is answered`, { skip: !module, timeout: 10000 }, async (t) => {
+		const upstream = createServer((q, s) => s.end(q.url));
+		upstream.keepAliveTimeout = 100;
+		const dropped = new Promise((r) => upstream.once('connection', (s) => s.once('close', r)));
+		const get = await conduitWorker(t, client, module, upstream);
+
+		await get('/first');
+		await dropped;
+		await new Promise((r) => setTimeout(r, 50));
+		assert.equal((await get('/second')).body, '/second');
+	});
+
+test('libcurl: HEAD, bodies, redirects, 304 and a cut-off response', { skip: !libcurlModule, timeout: 20000 }, async (t) => {
+	const upstream = createServer((req, res) => {
+		let sent = '';
+		req.on('data', (c) => (sent += c));
+		req.on('end', () => {
+			if (req.url === '/304') return res.writeHead(304).end();
+			if (req.url === '/redirect') return res.writeHead(302, { location: '/x', 'set-cookie': ['a=1', 'b=2'] }).end();
+			if (req.url === '/cut') {
+				res.writeHead(200, { 'content-length': 100 });
+				return res.write('part', () => res.socket.destroy());
+			}
+			res.writeHead(200, { 'content-length': Buffer.byteLength(req.method + sent) }).end(req.method + sent);
+		});
+	});
+	const get = await conduitWorker(t, 'libcurl', libcurlModule, upstream);
+
+	const head = await get('/', { method: 'HEAD' });
+	assert.deepEqual([head.status, head.body], [200, '']);
+	assert.equal((await get('/', { method: 'POST', body: new TextEncoder().encode('abc').buffer })).body, 'POSTabc');
+	assert.equal((await get('/', { method: 'POST' })).body, 'POST');
+	assert.equal((await get('/304')).status, 304);
+	const redirect = await get('/redirect');
+	assert.equal(redirect.status, 302, 'redirects are not followed');
+	assert.deepEqual(redirect.headers.filter(([k]) => k === 'set-cookie').map(([, v]) => v), ['a=1', 'b=2']);
+	await assert.rejects(get('/cut'), /partial file/, 'a body cut short is an error, not a short body');
 });

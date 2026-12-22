@@ -14,13 +14,13 @@ flowchart LR
 
 | | Conduit (default) | Relay (`'auto'`) |
 |---|---|---|
-| TLS to the site is done by | the browser, using [Epoxy](https://github.com/MercuryWorkshop/epoxy-tls) | your server |
+| TLS to the site is done by | the browser, using [Epoxy](https://github.com/MercuryWorkshop/epoxy-tls) or [libcurl.js](#libcurljs) | your server |
 | Your server can read the traffic | no, only host and port | yes |
-| Handshake the site sees | Epoxy's | Node's, or your visitor's browser with [curl-impersonate](#tls-fingerprints) |
+| Handshake the site sees | Epoxy's or libcurl's | Node's, or your visitor's browser with [curl-impersonate](#tls-fingerprints) |
 | Browser's HTTP cache | not used | used |
 | Server CPU | a byte pipe | parses and forwards HTTP |
 | `filter` sees | host and port | full URL and request |
-| Requires | Epoxy, SharedWorker, Node 20.6 | nothing |
+| Requires | Epoxy or libcurl.js, SharedWorker, Node 20.6 | nothing |
 
 **Choose conduit** when visitors should not have to trust the server with page contents.
 **Choose the relay** when sites you care about reject the proxy (bot protection), when you want to
@@ -44,13 +44,36 @@ readable by your server**, so do not promise visitors otherwise:
   goes through the relay.
 - A page that refuses conduit with a 403 is retried through the relay, and if that works the site
   stays on the relay.
-- A site whose connection fails under Epoxy is sent to the relay for ten minutes.
+- A site whose connection fails in the browser's client is sent to the relay for ten minutes.
 
 To use a Wisp server or an Epoxy build of your own:
 
 ```js
 new Dynamo({ conduit: { wisp: 'wss://wisp.example.com/', module: '/vendor/epoxy-bundled.js' } });
 ```
+
+### libcurl.js
+
+Conduit's TLS and HTTP can come from [libcurl.js](https://github.com/ading2210/libcurl.js) instead of
+Epoxy. It loads some sites Epoxy cannot, `gemini.google.com` among them. Install it on the server
+(LGPL-3.0-or-later, not bundled) and ask for it in the page:
+
+```sh
+npm install libcurl.js@~0.7.5
+```
+
+```js
+new Dynamo({ conduit: { client: 'libcurl' } });
+```
+
+dynamo relies on libcurl.js internals, so stay on 0.7. Compared with Epoxy:
+
+- WebSockets carry no close code or reason in either direction: a close by the site reads as `1000`,
+  and the site sees the connection end without a close frame.
+- Incoming WebSocket messages are collected one per timer tick, which limits very busy sockets.
+- The download is larger (about 2 MB before compression).
+
+If it is not installed, the page logs a warning and uses the relay.
 
 ## The relay
 

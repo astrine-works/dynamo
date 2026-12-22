@@ -12,10 +12,10 @@ const SEARCH = 'https://duckduckgo.com/?q=%s';
 
 export class Dynamo {
 	/**
-	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'conduit' | 'auto' | 'http' | 'mux', directWebSockets?: string[], webrtc?: { iceServers?: { urls: string | string[], username?: string, credential?: string }[], direct?: boolean }, conduit?: { module?: string } }} [opts]
-	 *   `transport`: 'conduit' (the default) does TLS in the browser through Epoxy and
-	 *   reaches the server over Wisp; it falls back to the relay (`'auto'`) where the
-	 *   server serves no Epoxy or the browser has no SharedWorker. 'auto' | 'http' | 'mux'
+	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'conduit' | 'auto' | 'http' | 'mux', directWebSockets?: string[], webrtc?: { iceServers?: { urls: string | string[], username?: string, credential?: string }[], direct?: boolean }, conduit?: { client?: 'epoxy' | 'libcurl', wisp?: string, module?: string } }} [opts]
+	 *   `transport`: 'conduit' (the default) does TLS in the browser, through Epoxy or
+	 *   (`conduit: { client: 'libcurl' }`) libcurl.js, and reaches the server over Wisp;
+	 *   it falls back to the relay (`'auto'`) where the server does not serve that client or the browser has no SharedWorker. 'auto' | 'http' | 'mux'
 	 *   pick how the relay itself is spoken to.
 	 */
 	constructor(opts = {}) {
@@ -34,13 +34,13 @@ export class Dynamo {
 		const wanted = opts.transport ?? 'conduit';
 		const config = conduitConfig(location.origin, this.base, opts.conduit);
 		this.ready = (async () => {
-			// Conduit needs a SharedWorker and the Epoxy module (an optional
-			// dependency, served from dist/epoxy.js when it was installed at build time)
+			// Conduit needs a SharedWorker and its client's module (an optional
+			// dependency, which the server serves when it is installed)
 			const conduit = wanted === 'conduit' && typeof SharedWorker !== 'undefined' && (await Dynamo.reachable(config.module));
-			if (wanted === 'conduit' && !conduit) console.warn('dynamo: conduit is unavailable here (no SharedWorker, or no Epoxy at', config.module, '); using the relay');
+			if (wanted === 'conduit' && !conduit) console.warn(`dynamo: conduit is unavailable here (no SharedWorker, or no ${config.client} at`, config.module, '); using the relay');
 			if (conduit) {
 				params.set('conduit', opts.conduit ? JSON.stringify(opts.conduit) : '1');
-				// answers the worker when it asks for a port, and starts Epoxy now
+				// answers the worker when it asks for a port, and starts the client now
 				// (the SharedWorker lives as long as a page that started it)
 				try {
 					conduitPage(window, this.base, config).connect();
@@ -53,7 +53,7 @@ export class Dynamo {
 		})();
 	}
 
-	/** whether a URL answers (the Epoxy module a server may or may not serve) */
+	/** whether a URL answers (a conduit client a server may or may not serve) */
 	static reachable(url) {
 		return fetch(url, { method: 'HEAD' }).then((r) => r.ok, () => false);
 	}

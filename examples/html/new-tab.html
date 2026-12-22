@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Full page</title>
+<style>
+	body { margin: 0; height: 100vh; display: flex; flex-direction: column; font: 14px system-ui, sans-serif; }
+	nav, form { display: flex; gap: 6px; padding: 6px; }
+	input { flex: 1; font: inherit; padding: 6px; }
+	iframe { flex: 1; border: 0; }
+</style>
+<form id="bar"><input id="url" placeholder="Search or enter a URL" autofocus></form>
+<script src="/dynamo/host.js"></script>
+<script>
+	// no iframe: the proxied page takes over the tab
+	const dy = new Dynamo();
+	document.getElementById('bar').onsubmit = async (e) => {
+		e.preventDefault();
+		await dy.ready;
+		location.href = dy.encode(dy.resolve(document.getElementById('url').value));
+	};
+</script>

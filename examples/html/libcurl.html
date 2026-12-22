@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>libcurl.js</title>
+<style>
+	body { margin: 0; height: 100vh; display: flex; flex-direction: column; }
+	iframe { flex: 1; border: 0; }
+</style>
+<iframe id="view"></iframe>
+<script src="/dynamo/host.js"></script>
+<script>
+	// TLS in the browser through libcurl.js (`npm i libcurl.js@~0.7.5` on the server)
+	const dy = new Dynamo({ conduit: { client: 'libcurl' } });
+	const frame = dy.frame(document.getElementById('view'));
+	dy.ready.then(() => frame.go('https://gemini.google.com/'));
+</script>

@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tabs</title>
+<style>
+	body { margin: 0; height: 100vh; display: flex; flex-direction: column; font: 14px system-ui, sans-serif; }
+	nav, form { display: flex; gap: 6px; padding: 6px; }
+	input { flex: 1; font: inherit; padding: 6px; }
+	iframe { flex: 1; border: 0; } iframe[hidden] { display: none; }
+</style>
+<nav id="tabs"><button id="add">+</button></nav>
+<form id="bar"><input id="url" placeholder="Search or enter a URL"></form>
+<script src="/dynamo/host.js"></script>
+<script>
+	const dy = new Dynamo();
+	const tabs = document.getElementById('tabs');
+	const input = document.getElementById('url');
+	let current;
+
+	function select(tab) {
+		current = tab;
+		for (const t of document.querySelectorAll('iframe')) t.hidden = t !== tab.frame.element;
+		input.value = tab.frame.url ?? '';
+	}
+
+	function open() {
+		const iframe = document.body.appendChild(document.createElement('iframe'));
+		const button = document.createElement('button');
+		const tab = { frame: dy.frame(iframe) };
+		button.textContent = 'New tab';
+		button.onclick = () => select(tab);
+		tabs.insertBefore(button, tabs.lastElementChild);
+		tab.frame.onnavigate((u) => {
+			button.textContent = new URL(u).hostname;
+			if (tab === current) input.value = u;
+		});
+		select(tab);
+	}
+
+	document.getElementById('add').onclick = open;
+	document.getElementById('bar').onsubmit = async (e) => {
+		e.preventDefault();
+		await dy.ready;
+		current.frame.go(input.value);
+	};
+	open();
+</script>
