@@ -15,6 +15,7 @@ import { installNet } from './net.js';
 import { installStorage } from './storage.js';
 import { installMisc } from './misc.js';
 import { installBlob } from './blob.js';
+import { conduitPage } from '../conduit/page.js';
 
 // a runtime that dies while starting leaves its realm half-made (hooks without
 // the helpers the rewritten code calls): say where, then let it propagate
@@ -86,6 +87,28 @@ function nativeOriginOf(win, cfg) {
 }
 
 /**
+ * The runtime's own synchronous requests, with the natives as they are before
+ * any page script: a page's wrapper around open() (TikTok's makes http: into
+ * https:) is not for these.
+ */
+function syncGet(win) {
+	const X = win.XMLHttpRequest;
+	if (!X) return null;
+	const { apply } = win.Reflect;
+	const P = X.prototype;
+	const { open, send, overrideMimeType, getResponseHeader } = P;
+	const status = Object.getOwnPropertyDescriptor(P, 'status').get;
+	const responseText = Object.getOwnPropertyDescriptor(P, 'responseText').get;
+	return (url, mime) => {
+		const x = new X();
+		apply(open, x, ['GET', url, false]);
+		if (mime) apply(overrideMimeType, x, [mime]);
+		apply(send, x, []);
+		return { ok: apply(status, x, []) === 200, text: apply(responseText, x, []), type: apply(getResponseHeader, x, ['content-type']) ?? '' };
+	};
+}
+
+/**
  * set up the runtime in `win` (this realm, or a same-origin child window)
  * @param {any} win
  * @param {object} cfg  { u, p, b, x, c, r, t, o, w }
@@ -97,9 +120,12 @@ export function install(win, cfg, parentEnv) {
 	const nativeLocation = win.location;
 	const proxyOrigin = nativeOriginOf(win, cfg);
 	const codec = parentEnv?.codec ?? createCodec({ prefix: cfg.p, origin: proxyOrigin, codec: cfg.x });
-	const rw = parentEnv?.rw ?? createRewriter(codec);
+	// (env.swc is set below, before anything can point a frame anywhere)
+	const rw = parentEnv?.rw ?? createRewriter(codec, { frame: (u) => env.swc?.postMessage({ dy: 'frame', u }) });
 
 	const env = {
+		/** SpiderMonkey: its refusals are worded unlike V8's */
+		gecko: typeof win.InternalError === 'function',
 		KEY,
 		win,
 		h,
@@ -118,8 +144,18 @@ export function install(win, cfg, parentEnv) {
 		// ServiceWorker object belongs to)
 		env.swc = isWindow ? win.navigator.serviceWorker?.controller : null;
 	} catch {}
+	// conduit, likewise: this page hands the worker a port when it asks
+	if (cfg.conduit && isWindow) {
+		try {
+			env.conduit = parentEnv ? parentEnv.conduit : conduitPage(win, `${proxyOrigin}${cfg.b}`, cfg.conduit);
+		} catch {}
+	}
 	win[KEY] = env;
 	Object.defineProperty(win, KEY, { enumerable: false });
+	env.get = syncGet(win);
+	// a blob: worker tells the service worker which it is (sw: rememberClient),
+	// with the native fetch and before the page's code can block the thread
+	if (!isWindow && nativeLocation.protocol === 'blob:') win.fetch(`${proxyOrigin}${cfg.p}!/worker?u=${encodeURIComponent(nativeLocation.href)}`).catch(() => {});
 
 	// a realm the service worker does not control (about:blank, srcdoc,
 	// blob: documents and workers in Chrome) gets every URL rewritten
@@ -137,7 +173,8 @@ export function install(win, cfg, parentEnv) {
 			if (r.pathname.startsWith(cfg.b)) return r.href;
 			const o = env.origin();
 			if (o === 'null') return u;
-			r = new URL(o + r.pathname + r.search + r.hash);
+			// (the rest of the href as it is: an empty `?` or `#` with it)
+			r = new URL(o + r.href.slice(r.origin.length));
 		}
 		return codec.encode(r);
 	};
@@ -231,8 +268,10 @@ export function install(win, cfg, parentEnv) {
 		let u;
 		try {
 			u = env.resolve(to);
-		} catch {
-			throw domException(win, `Failed to execute 'assign' on 'Location': '${to}' is not a valid URL.`, 'SyntaxError');
+		} catch (e) {
+			// an invalid URL: the real Location refuses it in its own words
+			nativeLocation[replace ? 'replace' : 'assign']?.(String(to));
+			throw e;
 		}
 		let target;
 		if (u.protocol === 'javascript:') target = `javascript:${rw.js(decodeURIComponent(u.href.slice(11)))}`;
@@ -376,31 +415,58 @@ export function install(win, cfg, parentEnv) {
 		if (replace) L.replace(target);
 		else L.assign(target);
 	};
-	const securityError = (what) =>
-		domException(win, `Blocked a frame with origin "${env.origin()}" from accessing a cross-origin frame${what ? ` (${String(what)})` : ''}.`, 'SecurityError');
+	// what a page may not touch across origins, refused in the engine's words
+	const securityError = (what, verb = 'access') =>
+		domException(
+			win,
+			env.gecko ? `Permission denied to ${verb} property ${typeof what === 'symbol' ? String(what) : `"${what}"`} on cross-origin object` : `Blocked a frame with origin "${env.origin()}" from accessing a cross-origin frame.`,
+			'SecurityError',
+		);
+	// The members a cross-origin window or location does have, in the order an
+	// engine lists them: all a page can ask about without being refused
+	const CROSS_SYMBOLS = ['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable];
+	const WINDOW_ACCESSORS = ['window', 'self', 'location', 'closed', 'frames', 'length', 'top', 'opener', 'parent'];
+	const WINDOW_METHODS = ['close', 'focus', 'blur', 'postMessage'];
+	const hiddenProp = (value) => ({ value, writable: false, enumerable: false, configurable: true });
+	const crossDescriptor = (get, set) => ({ get, set, enumerable: false, configurable: true });
+	const refusals = {
+		defineProperty: (_, p) => {
+			throw securityError(p, 'define');
+		},
+		deleteProperty: (_, p) => {
+			throw securityError(p, 'delete');
+		},
+		getPrototypeOf: () => null,
+		setPrototypeOf: () => false,
+		preventExtensions: () => false,
+	};
 	function restrictedLocation(te) {
-		const o = Object.create(null);
-		return new Proxy(o, {
+		const replace = h.disguise((u) => env.navigateOther(te.win, u, true), null, 'replace');
+		const setHref = h.disguise((v) => env.navigateOther(te.win, v, false), null, 'set href');
+		const KEYS = ['href', 'replace', ...CROSS_SYMBOLS];
+		return new Proxy(Object.create(null), {
+			...refusals,
 			get(_, p) {
-				if (p === 'replace') return (u) => env.navigateOther(te.win, u, true);
-				if (p === 'assign') return () => {
-					throw securityError('assign');
-				};
-				if (p === Symbol.toPrimitive || p === 'then') return undefined;
-				throw securityError(p);
+				if (p === 'replace') return replace;
+				if (CROSS_SYMBOLS.includes(p) || p === Symbol.toPrimitive) return undefined;
+				throw securityError(p, p === 'href' ? 'get' : 'access');
 			},
 			set(_, p, v) {
-				if (p === 'href') {
-					env.navigateOther(te.win, v, false);
-					return true;
-				}
+				if (p !== 'href') throw securityError(p);
+				env.navigateOther(te.win, v, false);
+				return true;
+			},
+			has(_, p) {
+				if (KEYS.includes(p)) return true;
 				throw securityError(p);
 			},
-			has: () => {
-				throw securityError();
+			ownKeys: () => KEYS,
+			getOwnPropertyDescriptor(_, p) {
+				if (p === 'href') return crossDescriptor(undefined, setHref);
+				if (p === 'replace') return hiddenProp(replace);
+				if (CROSS_SYMBOLS.includes(p)) return hiddenProp(undefined);
+				throw securityError(p);
 			},
-			ownKeys: () => [],
-			getPrototypeOf: () => null,
 		});
 	}
 	function restrictedWindow(w, te) {
@@ -478,17 +544,22 @@ export function install(win, cfg, parentEnv) {
 				throw securityError(p);
 			},
 			has(_, p) {
-				return ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage'].includes(p);
+				if (WINDOW_ACCESSORS.includes(p) || WINDOW_METHODS.includes(p) || CROSS_SYMBOLS.includes(p) || p === '$dy$loc$' || p === '$dy$top') return true;
+				if (typeof p === 'string' && /^\d+$/.test(p) && p < w.length) return true;
+				throw securityError(p);
 			},
-			ownKeys: () => [],
-			getOwnPropertyDescriptor: () => {
-				throw securityError();
+			ownKeys: () => [...Array.from({ length: w.length }, (_, i) => String(i)), ...WINDOW_ACCESSORS, ...WINDOW_METHODS, ...CROSS_SYMBOLS],
+			getOwnPropertyDescriptor(_, p) {
+				if (WINDOW_ACCESSORS.includes(p))
+					return crossDescriptor(
+						h.disguise(() => self_[p], null, `get ${p}`),
+						p === 'location' ? h.disguise((v) => env.navigateOther(w, v, false), null, 'set location') : undefined,
+					);
+				if (WINDOW_METHODS.includes(p)) return hiddenProp(self_[p]);
+				if (CROSS_SYMBOLS.includes(p)) return hiddenProp(undefined);
+				if (typeof p === 'string' && /^\d+$/.test(p) && p < w.length) return { value: self_[p], writable: false, enumerable: true, configurable: true };
+				throw securityError(p);
 			},
-			defineProperty: () => {
-				throw securityError();
-			},
-			getPrototypeOf: () => null,
-			setPrototypeOf: () => false,
 		});
 		return self_;
 	}
@@ -537,10 +608,8 @@ export function install(win, cfg, parentEnv) {
 		if (source === null && isWindow) {
 			source = '';
 			try {
-				const x = new win.XMLHttpRequest();
-				x.open('GET', env.cfg.s ?? `${proxyOrigin}${env.base}client.js`, false);
-				x.send();
-				if (x.status === 200) source = x.responseText;
+				const r = env.get(env.cfg.s ?? `${proxyOrigin}${env.base}client.js`);
+				if (r.ok) source = r.text;
 			} catch {}
 		}
 		return source;
@@ -572,15 +641,14 @@ export function install(win, cfg, parentEnv) {
 		} catch {}
 		return m;
 	};
+	if (cfg.rl) h.lines = cfg.rl;
 	installGlobals(env);
 
 	if (isWindow) installWindow(env, nParent, nOpener, nFrameElement);
 	else {
 		// a worker: its location and origin
 		accessor(h, win.WorkerGlobalScope?.prototype, 'location', () => env.location);
-		try {
-			Object.defineProperty(win, 'origin', { get: () => env.origin(), configurable: true, enumerable: true });
-		} catch {}
+		accessor(h, win.WorkerGlobalScope?.prototype, 'origin', () => env.origin());
 	}
 	installDom(env);
 	installNet(env);

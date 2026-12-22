@@ -2,7 +2,8 @@
 // see blob:<their origin>/<uuid>; everything that takes a URL gets the real
 // blob:<proxy origin>/<uuid> back (the uuid is the same, so this is only a
 // prefix swap, and it works for blob URLs from any frame).
-import { accessor, method } from './core.js';
+import { css } from '../shared/html.js';
+import { accessor, construct, method, replace } from './core.js';
 
 const UUID = /^blob:(?:https?:\/\/[^/]+|null)\/([0-9a-fA-F-]{36})(.*)$/s;
 
@@ -31,14 +32,17 @@ export function installBlob(env) {
 		if (known !== undefined) return known;
 		let out = real;
 		try {
-			const x = new win.XMLHttpRequest();
-			x.open('GET', real, false);
-			x.send();
-			if (x.status === 200) {
-				const src = x.responseText;
-				const code = env.rw.js(src);
+			// (a blob with no type is taken for XML, and the failure logged)
+			const r = env.get(real, 'text/plain;charset=utf-8');
+			if (r.ok) {
+				const src = r.text;
+				// a module's static imports of other blobs: the page's names for
+				// them are literals nothing else maps, and their code wants the
+				// same (no cycles: a blob can not name one made after it)
+				const code = env.rw.js(src).replace(BLOB_IMPORT, (_, lead, q, spec) => lead + q + env.blobScript(blobIn(spec)) + q);
 				if (code !== src) {
-					out = nCreateUrl.call(win.URL, new win.Blob([code], { type: x.getResponseHeader('content-type') || 'text/javascript' }));
+					// (not r.type: Gecko answers that with the override; a module wants a script's type)
+					out = nCreateUrl.call(win.URL, new win.Blob([code], { type: 'text/javascript' }));
 					original.set(out, real);
 				}
 			}
@@ -57,6 +61,7 @@ export function installBlob(env) {
 	};
 	/** every blob URL in markup or CSS text, either way */
 	const ALL_IN = /blob:(?:https?:\/\/[^/"'\s)<>]+|null)\/(?=[0-9a-fA-F-]{36})/g;
+	const BLOB_IMPORT = /(\b(?:from|import)\s*\(?\s*)(["'])(blob:[^"'\s]+)\2/g;
 	const blobInAll = (s) => (typeof s === 'string' && s.indexOf('blob:') !== -1 ? s.replace(ALL_IN, realPrefix) : s);
 	const blobOutAll = (s) => {
 		if (typeof s !== 'string' || s.indexOf(realPrefix) === -1) return s;
@@ -92,7 +97,7 @@ export function installBlob(env) {
 		const nFetch = win.fetch;
 		const RP = win.Request?.prototype;
 		const reqUrl = RP && Object.getOwnPropertyDescriptor(RP, 'url').get;
-		win.fetch = h.disguise(
+		replace(win, 'fetch', h.disguise(
 			function fetch(input, init) {
 				if (typeof input === 'string') return nFetch.call(this, blobIn(input), init);
 				if (RP && input instanceof win.Request) {
@@ -102,7 +107,7 @@ export function installBlob(env) {
 				return nFetch.call(this, input instanceof win.URL ? blobIn(input.href) : input, init);
 			},
 			nFetch,
-		);
+		));
 	}
 	if (win.XMLHttpRequest)
 		method(h, win.XMLHttpRequest.prototype, 'open', function (n, m, url, ...rest) {
@@ -110,14 +115,9 @@ export function installBlob(env) {
 		});
 	if (win.FontFace) {
 		const NF = win.FontFace;
-		const F = function FontFace(family, source, desc) {
-			if (!new.target) throw new win.TypeError("Failed to construct 'FontFace': Please use the 'new' operator.");
-			return Reflect.construct(NF, [family, typeof source === 'string' ? blobInAll(source) : source, desc], new.target);
-		};
-		h.disguise(F, NF);
-		F.prototype = NF.prototype;
-		Object.setPrototypeOf(F, NF);
-		Object.defineProperty(win, 'FontFace', { value: F, writable: true, configurable: true, enumerable: false });
+		// (its url() is fetched by the browser: in proxy form, as a stylesheet's)
+		const fontSource = (s) => (env.subCss ? env.subCss(s) : css(blobInAll(s), env.sub));
+		construct(h, win, 'FontFace', ([family, source, desc], nt) => Reflect.construct(NF, [family, typeof source === 'string' ? fontSource(source) : source, desc], nt));
 	}
 
 	if (!env.isWindow) return;

@@ -1,5 +1,6 @@
 // The page's location: a Location-like object over the real URL.
-import { hidden, decorated, accessor } from './core.js';
+import { hidden, decorated, accessor, method } from './core.js';
+import { dataScript } from '../shared/html.js';
 
 const PARTS = ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
 
@@ -26,53 +27,52 @@ export function createLocation(env) {
 		return lastUrl;
 	};
 	const go = (to, replace) => env.navigate(to, replace);
-	const fn = (name, f) => h.disguise(f, null, name);
-
-	const desc = {};
-	desc.ancestorOrigins = {
-		get: fn('get ancestorOrigins', () => env.ancestorOrigins()),
-		enumerable: true,
-		configurable: false,
-	};
-	for (const part of PARTS) {
-		const d = {
-			get: fn(`get ${part}`, () => {
-				const u = url();
-				if (u === null) return part === 'href' ? env.href() : part === 'origin' ? env.origin() : '';
-				if (part === 'origin') return env.origin();
-				return u[part];
-			}),
-			enumerable: true,
-			configurable: false,
-		};
-		if (part !== 'origin') {
-			d.set = fn(`set ${part}`, (v) => {
-				if (part === 'href') return go(String(v), false);
-				const u = url();
-				if (u === null) return;
-				if (part === 'hash') {
-					// a fragment navigation never leaves the document
-					let s = String(v);
-					native.hash = s;
-					return;
-				}
-				const next = new URL(u.href);
-				next[part] = String(v);
-				if (part === 'search' || part === 'pathname') {
-					if (next.href !== u.href) go(next.href, false);
-					return;
-				}
-				go(next.href, false);
-			});
+	const valid = (to) => {
+		try {
+			env.resolve(to);
+			return true;
+		} catch {
+			return false;
 		}
-		desc[part] = d;
+	};
+
+	const get = (part) => () => {
+		if (part === 'ancestorOrigins') return env.ancestorOrigins();
+		if (part === 'origin') return env.origin();
+		const u = url();
+		if (u === null) return part === 'href' ? env.href() : '';
+		return u[part];
+	};
+	const set = (part) => (v) => {
+		// (an invalid URL goes to the real Location, which refuses it in its own words)
+		if (part === 'href') return valid(String(v)) ? go(String(v), false) : void (native.href = String(v));
+		const u = url();
+		if (u === null) return;
+		// a fragment navigation never leaves the document
+		if (part === 'hash') return void (native.hash = String(v));
+		const next = new URL(u.href);
+		next[part] = String(v);
+		if ((part === 'search' || part === 'pathname') && next.href === u.href) return;
+		go(next.href, false);
+	};
+	const methods = {
+		assign: (v) => go(String(v), false),
+		reload: () => native.reload(),
+		replace: (v) => go(String(v), true),
+		toString: () => loc.href,
+	};
+
+	// Location's members are the object's own: the real one's, in its order,
+	// with its flags, each function looking like the one it stands for
+	const desc = {};
+	for (const key of Reflect.ownKeys(native)) {
+		const d = Object.getOwnPropertyDescriptor(native, key);
+		if (PARTS.includes(key) || key === 'ancestorOrigins') {
+			d.get = h.disguise(get(key), d.get);
+			if (d.set) d.set = h.disguise(set(key), d.set);
+		} else if (Object.hasOwn(methods, key)) d.value = h.disguise(methods[key], d.value);
+		desc[key] = d;
 	}
-	desc.assign = { value: fn('assign', (v) => go(String(v), false)), enumerable: true, configurable: false, writable: false };
-	desc.reload = { value: fn('reload', () => native.reload()), enumerable: true, configurable: false, writable: false };
-	desc.replace = { value: fn('replace', (v) => go(String(v), true)), enumerable: true, configurable: false, writable: false };
-	desc.toString = { value: fn('toString', () => loc.href), enumerable: true, configurable: false, writable: false };
-	desc.valueOf = { value: win.Object.prototype.valueOf, enumerable: false, configurable: false, writable: false };
-	desc[Symbol.toPrimitive] = { value: undefined, enumerable: false, configurable: false, writable: false };
 	Object.defineProperties(loc, desc);
 	return loc;
 }
@@ -80,17 +80,17 @@ export function createLocation(env) {
 /** the WorkerLocation-like object of a worker */
 export function createWorkerLocation(env) {
 	const { win, h } = env;
-	const proto = win.WorkerLocation?.prototype ?? Object.prototype;
+	const proto = win.WorkerLocation.prototype;
 	const loc = Object.create(proto);
-	const u = () => new URL(env.href());
-	for (const part of PARTS) {
-		Object.defineProperty(loc, part, {
-			get: h.disguise(() => (part === 'origin' ? env.origin() : u()[part]), null, `get ${part}`),
-			enumerable: true,
-			configurable: true,
+	// natively the members are the prototype's, and the object has none
+	for (const part of PARTS)
+		accessor(h, proto, part, function (g) {
+			if (this !== loc) return g.call(this);
+			return part === 'origin' ? env.origin() : new URL(env.href())[part];
 		});
-	}
-	Object.defineProperty(loc, 'toString', { value: h.disguise(() => env.href(), null, 'toString'), configurable: true, writable: true });
+	method(h, proto, 'toString', function (n) {
+		return this === loc ? env.href() : n.call(this);
+	});
 	return loc;
 }
 
@@ -119,7 +119,7 @@ export function installGlobals(env) {
 		get: h.disguise(() => env.top(), null, 'get top'),
 		set: h.disguise(() => {}, null, 'set top'),
 	});
-	hidden(win, '$dy$eval', { value: env.evalFn, writable: true });
+	hidden(win, '$dy$eval', { value: env.evalFn, writable: true, configurable: true });
 	hidden(win, '$dy$e', { value: (x) => (typeof x === 'string' ? env.rw.js(x) : x) });
 	hidden(win, '$dy$m', { value: env.meta });
 	// import(x): a blob: specifier mapped to its real (rewritten) URL, an
@@ -130,6 +130,7 @@ export function installGlobals(env) {
 			const v = typeof x === 'string' ? x : win.URL && x instanceof win.URL ? x.href : x;
 			if (typeof v !== 'string') return x;
 			if (/^(?:https?:)?\/\//i.test(v) && env.sub) return env.sub(v);
+			if (/^data:/i.test(v)) return dataScript(v, env.rw.js) ?? x;
 			if (!v.startsWith('blob:') || !env.blobIn) return x;
 			const r = env.blobIn(v);
 			return env.blobScript ? env.blobScript(r) : r;
@@ -324,6 +325,24 @@ export function installGlobals(env) {
 	// (an object that already has no prototype keeps what it has: setting
 	// null again is a no-op even where the prototype is immutable)
 	const toHidden = (o, p) => (p === null && isObj(o) && nGetProto(o) !== null ? NP : p);
+	// The engine's own cycle check stops at a Proxy, and a constructor dynamo
+	// stands in for is one: a chain that closes through it would be accepted,
+	// and every walk up that chain would spin for ever (Turnstile tries it)
+	const closes = (o, p) => {
+		if (!isObj(o)) return false;
+		let through = h.proxied.has(o);
+		// (bounded: a page's own proxies can already have closed a chain)
+		for (let i = 0; i < 1000 && isObj(p); i++, p = nGetProto(p)) {
+			if (p === o) return through;
+			through ||= h.proxied.has(p);
+		}
+		return false;
+	};
+	// throws the engine's own error for a cycle
+	const refuseCycle = () => {
+		const a = {};
+		nSetProto(a, a);
+	};
 	OO.create = h.disguise(function create(proto, props) {
 		return nCreate(proto === null ? NP : proto, props);
 	}, nCreate);
@@ -331,6 +350,7 @@ export function installGlobals(env) {
 		return shown(nGetProto(o));
 	}, nGetProto);
 	OO.setPrototypeOf = h.disguise(function setPrototypeOf(o, proto) {
+		if (closes(o, proto)) refuseCycle();
 		return nSetProto(o, toHidden(o, proto));
 	}, nSetProto);
 	// (Object.groupBy makes its result without a prototype itself)
@@ -346,7 +366,7 @@ export function installGlobals(env) {
 		return shown(nRGetProto(o));
 	}, nRGetProto);
 	R.setPrototypeOf = h.disguise(function setPrototypeOf(o, proto) {
-		return nRSetProto(o, toHidden(o, proto));
+		return closes(o, proto) ? false : nRSetProto(o, toHidden(o, proto));
 	}, nRSetProto);
 	accessor(
 		h,
@@ -356,6 +376,7 @@ export function installGlobals(env) {
 			return shown(g.call(this));
 		},
 		function (set, v) {
+			if (closes(this, v)) refuseCycle();
 			set.call(this, toHidden(this, v));
 		},
 	);
@@ -470,13 +491,13 @@ export function installGlobals(env) {
 		} catch {}
 	}
 
-	// own-key listings of the objects those names live on leave them out
-	// (and the symbols: the runtime's own on a window, the scope accessor and
-	// every realm's postMessage symbol on Object.prototype)
+	// own-key listings of the objects those names live on leave them out, this
+	// realm's or another's (and the symbols: the runtime's own on a window, the
+	// scope accessor and every realm's postMessage symbol on Object.prototype)
 	const ours = (o, k) => {
 		if (typeof k === 'string') return k.startsWith('$dy$');
-		if (o === win) return k === KEYP;
-		if (o === OP) return k === UNSC || k === env.pmSym || !!env.symFor?.(k);
+		if (k === KEYP) return true;
+		if (nGetProto(o) === null) return k === UNSC || k === env.pmSym || !!env.symFor?.(k);
 		return false;
 	};
 	const strip = (o, keys) => {
@@ -501,6 +522,54 @@ export function installGlobals(env) {
 	O.getOwnPropertyDescriptors = h.disguise(function getOwnPropertyDescriptors(o) {
 		const r = nGOPDs(o);
 		if (decorated.has(o)) for (const k of nOwnKeys(r)) if (ours(o, k)) delete r[k];
+		if (r.top) r.top = shownAs(o, 'top', r.top);
+		if (r.location) r.location = shownAs(o, 'location', r.location);
 		return r;
 	}, nGOPDs);
+
+	// The same names asked for by string: a window's (or a document's) own
+	// top and location are the browser's, the host page and the proxy's
+	// address, whichever way they are reached
+	const renamed = (o, k) => (k === 'top' || k === 'location') && envOf(o) !== null;
+	const to = (k) => (k === 'top' ? '$dy$top' : '$dy$loc$');
+	const nRGetKey = R.get;
+	R.get = h.disguise(function get(o, k, ...receiver) {
+		return renamed(o, k) ? nRGetKey(o, to(k), ...receiver) : nRGetKey(o, k, ...receiver);
+	}, nRGetKey);
+	const nRSetKey = R.set;
+	R.set = h.disguise(function set(o, k, v, ...receiver) {
+		return renamed(o, k) ? nRSetKey(o, to(k), v, ...receiver) : nRSetKey(o, k, v, ...receiver);
+	}, nRSetKey);
+	// their accessors, answering as the renamed ones: one of each, so two
+	// looks give the same function
+	const accessors = new Map();
+	const shownAs = (o, k, d) => {
+		if (!d?.get || !renamed(o, k)) return d;
+		let a = accessors.get(d.get);
+		if (!a) {
+			const nGet = d.get;
+			const nSet = d.set;
+			a = {
+				get: h.disguise(function () {
+					return envOf(this) ? this[to(k)] : nGet.call(this);
+				}, nGet),
+				set:
+					nSet &&
+					h.disguise(function (v) {
+						if (envOf(this)) this[to(k)] = v;
+						else nSet.call(this, v);
+					}, nSet),
+			};
+			accessors.set(nGet, a);
+		}
+		return { ...d, ...a };
+	};
+	const nGOPD1 = O.getOwnPropertyDescriptor;
+	O.getOwnPropertyDescriptor = h.disguise(function getOwnPropertyDescriptor(o, k) {
+		return shownAs(o, k, nGOPD1(o, k));
+	}, nGOPD1);
+	const nRGOPD = R.getOwnPropertyDescriptor;
+	R.getOwnPropertyDescriptor = h.disguise(function getOwnPropertyDescriptor(o, k) {
+		return shownAs(o, k, nRGOPD(o, k));
+	}, nRGOPD);
 }

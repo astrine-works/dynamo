@@ -2,7 +2,7 @@ import { CookieJar, site } from '../shared/cookie.js';
 import { KEY } from './core.js';
 // Storage: every proxied site shares the proxy's real origin, so each
 // storage API gets a partition per emulated origin.
-import { accessor, method, domException } from './core.js';
+import { accessor, construct, method, domException } from './core.js';
 
 const SEP = '\u0001';
 
@@ -52,6 +52,10 @@ export function installStorage(env) {
 	const deny = (what) =>
 		domException(win, `Failed to read the '${what}' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.`, 'SecurityError');
 
+	// the real localStorage, for the cookie mirror below: taken before the
+	// getter is replaced by the partitioned one
+	const nLS = Object.getOwnPropertyDescriptor(win, 'localStorage')?.get;
+
 	// --- Web Storage -------------------------------------------------------------
 	const wrapStorage = (native) => {
 		const S = win.Storage.prototype;
@@ -81,8 +85,12 @@ export function installStorage(env) {
 		};
 		for (const [k, f] of Object.entries(api)) h.disguise(f, S[k]);
 		const target = Object.create(S);
+		// a key that is one of the rewriter's names (s[k] with k "top" reaches
+		// here as $dy$top) is the page's key
+		const own = (p) => (p === '$dy$loc$' ? 'location' : p === '$dy$top' ? 'top' : p === '$dy$eval' ? 'eval' : p);
 		return new Proxy(target, {
 			get(t, p) {
+				p = own(p);
 				if (p === 'length') return keys().length;
 				if (typeof p === 'symbol') return Reflect.get(S, p, native);
 				if (Object.hasOwn(api, p)) return api[p];
@@ -91,11 +99,13 @@ export function installStorage(env) {
 				return v === null ? undefined : v;
 			},
 			set(t, p, v) {
+				p = own(p);
 				if (typeof p === 'symbol') return false;
 				nSet.call(native, pfx() + p, String(v));
 				return true;
 			},
 			has(t, p) {
+				p = own(p);
 				if (typeof p === 'symbol' || p in S) return p in S;
 				return nGet.call(native, pfx() + p) !== null;
 			},
@@ -199,6 +209,7 @@ export function installStorage(env) {
 			return (await n.call(this)).filter((k) => k.startsWith(p)).map((k) => k.slice(p.length));
 		});
 		method(h, C, 'match', async function (n, req, o = {}) {
+			if (!(this instanceof win.CacheStorage)) return n.call(this, req, o);
 			if (o.cacheName !== undefined) return n.call(this, req, { ...o, cacheName: pfx() + o.cacheName });
 			for (const k of await this.keys()) {
 				const r = await (await this.open(k)).match(req, o);
@@ -211,16 +222,7 @@ export function installStorage(env) {
 	// --- BroadcastChannel and Web Locks ------------------------------------------
 	if (win.BroadcastChannel) {
 		const NB = win.BroadcastChannel;
-		const B = function BroadcastChannel(name) {
-			if (!new.target) throw new win.TypeError("Failed to construct 'BroadcastChannel': Please use the 'new' operator.");
-			if (arguments.length < 1) throw new win.TypeError("Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.");
-			return Reflect.construct(NB, [pfx() + name], new.target);
-		};
-		h.disguise(B, NB);
-		B.prototype = NB.prototype;
-		Object.setPrototypeOf(B, Object.getPrototypeOf(NB));
-		Object.defineProperty(NB.prototype, 'constructor', { value: B, writable: true, configurable: true });
-		Object.defineProperty(win, 'BroadcastChannel', { value: B, writable: true, configurable: true, enumerable: false });
+		construct(h, win, 'BroadcastChannel', ([name], nt) => Reflect.construct(NB, [pfx() + name], nt));
 		accessor(h, NB.prototype, 'name', function (g) {
 			const v = g.call(this);
 			return v.slice(v.indexOf(SEP) + 1);
@@ -242,7 +244,6 @@ export function installStorage(env) {
 	// --- cookies: a synchronous mirror of the service worker's jar -------------
 	// (in localStorage under a key no page partition can reach)
 	const MIRROR = '\u0002dy-cookies';
-	const nLS = Object.getOwnPropertyDescriptor(win, 'localStorage')?.get;
 	const S = win.Storage?.prototype;
 	let ls = null;
 	try {

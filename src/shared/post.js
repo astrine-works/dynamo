@@ -16,6 +16,7 @@ export function postForm(doc, action, formData, enctype) {
 	const f = doc.createElement('form');
 	f.method = 'post';
 	f.action = action;
+	f.style.display = 'none';
 	let files = false;
 	for (const [k, v] of formData) {
 		const i = doc.createElement('input');
@@ -32,10 +33,11 @@ export function postForm(doc, action, formData, enctype) {
 		}
 		f.appendChild(i);
 	}
-	if (files) f.enctype = 'multipart/form-data';
-	else if (enctype) f.enctype = enctype;
-	f.style.display = 'none';
+	// (a field named "enctype" shadows the property, not the attribute)
+	if (files) f.setAttribute('enctype', 'multipart/form-data');
+	else if (enctype) f.setAttribute('enctype', enctype);
 	doc.documentElement.appendChild(f);
-	f.submit();
-	f.remove();
+	// a field named "submit" or "remove" hides the form's method of that name
+	win.HTMLFormElement.prototype.submit.call(f);
+	win.Element.prototype.remove.call(f);
 }

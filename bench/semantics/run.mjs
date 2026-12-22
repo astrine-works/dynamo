@@ -7,7 +7,12 @@ const page = '<!doctype html><title>sem</title><body><script>window.R = {};</scr
 	Object.entries(cases).map(([k, body]) => `<script>try { R[${JSON.stringify(k)}] = JSON.stringify((function () { ${body} })()); } catch (e) { R[${JSON.stringify(k)}] = 'THROW ' + e.name + ': ' + e.message; }</script>`).join('\n') +
 	Object.entries(asyncCases).map(([k, body]) => `<script>R[${JSON.stringify(k)}] = Promise.race([(async function () { ${body} })(), new Promise((_, j) => setTimeout(() => j({ name: 'Timeout', message: 'never settled' }), 6000))]).then((v) => JSON.stringify(v), (e) => 'THROW ' + e.name + ': ' + e.message);</script>`).join('\n') +
 	'<script>window.addEventListener("load", async () => { for (const k in R) R[k] = await R[k]; document.title = "done"; });</script>';
-const up = createServer((q, s) => s.writeHead(200, { 'content-type': 'text/html' }).end(page));
+// (/echo: what the server was told about who is asking)
+const up = createServer((q, s) =>
+	q.url.startsWith('/echo')
+		? s.writeHead(200, { 'content-type': 'text/plain' }).end(JSON.stringify([q.headers['sec-fetch-site'], q.headers.referer?.replace(/:\d+/, ''), q.headers.origin?.replace(/:\d+/, ''), q.headers.cookie ?? null]))
+		: s.writeHead(200, { 'content-type': 'text/html' }).end(page),
+);
 await new Promise((r) => up.listen(0, '127.0.0.1', r));
 const U = `http://127.0.0.1:${up.address().port}/`;
 const browser = await chromium.launch({ executablePath: process.env.CHROME });

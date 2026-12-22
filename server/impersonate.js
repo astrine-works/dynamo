@@ -60,6 +60,31 @@ export function pickProfile(profiles, userAgent) {
 
 // headers curl, not the page, decides
 const SKIP = new Set(['host', 'content-length', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'expect']);
+// The order each browser writes its headers in, `*` standing for the ones not
+// named (a page's own). curl sorts what it is given by the profile's own list,
+// which is a navigation's: Cookie, Origin and Content-Type went after its last,
+// an order no browser has, on exactly the requests a bot defence reads.
+const ORDER = {
+	firefox: ['user-agent', 'accept', 'accept-language', 'accept-encoding', '*', 'content-type', 'content-length', 'origin', 'referer', 'cookie', 'upgrade-insecure-requests', 'sec-fetch-dest', 'sec-fetch-mode', 'sec-fetch-site', 'sec-fetch-storage-access', 'sec-fetch-user', 'priority', 'pragma', 'cache-control', 'te'],
+	chromeNavigation: ['content-length', 'pragma', 'cache-control', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform', 'origin', 'content-type', 'upgrade-insecure-requests', 'user-agent', 'accept', '*', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-user', 'sec-fetch-dest', 'referer', 'accept-encoding', 'accept-language', 'cookie', 'priority'],
+	chrome: ['content-length', 'pragma', 'cache-control', 'sec-ch-ua-platform', 'user-agent', 'sec-ch-ua', 'content-type', '*', 'sec-ch-ua-mobile', 'accept', 'origin', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'referer', 'accept-encoding', 'accept-language', 'cookie', 'priority'],
+};
+
+// The weight Firefox puts on a request's HTTP/2 stream, by what it is for: a
+// page 42, an image 12, anything else (a frame, a script, an XHR) 22. The
+// profile's one weight is a page's, which on a challenge's own XHR says curl
+const FIREFOX_WEIGHT = { document: 42, image: 12 };
+
+/** `headers` as [name, value][] in the order `family` sends them */
+function ordered(family, headers) {
+	const order = ORDER[family === 'chrome' && headers.some(([k, v]) => k === 'sec-fetch-mode' && v === 'navigate') ? 'chromeNavigation' : family];
+	const other = order.indexOf('*');
+	const rank = ([k]) => {
+		const i = order.indexOf(k);
+		return i === -1 ? other : i;
+	};
+	return headers.sort((a, b) => rank(a) - rank(b));
+}
 
 const STATUS = /^HTTP\/[\d.]+\s+(\d{3})\s*(.*)$/;
 
@@ -132,13 +157,28 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 			else if (method !== 'GET') args.push('-X', method);
 			const sends = method !== 'GET' && method !== 'HEAD';
 			if (sends) args.push('--data-binary', '@-');
-			let hasType = false;
-			for (const [k, v] of Object.entries(headers)) {
-				if (SKIP.has(k)) continue;
-				if (k === 'content-type') hasType = true;
+			const list = Object.entries(headers).filter(([k]) => !SKIP.has(k));
+			if (sends) {
+				list.push(['content-length', String(body.length)]);
+				if (!('content-type' in headers)) args.push('-H', 'Content-Type:');
+			}
+			// the profile's TLS and HTTP/2, not its headers: those are the
+			// request's, in the browser's order
+			const profile = /curl_(firefox|chrome)(\d+)$/.exec(bin);
+			if (profile) {
+				args.push('--impersonate', `${profile[1]}${profile[2]}:no`);
+				if (profile[1] === 'firefox') {
+					list.push(['te', 'trailers']);
+					const dest = headers['sec-fetch-dest'];
+					if (dest) args.push('--http2-stream-weight', String(FIREFOX_WEIGHT[dest] ?? 22));
+				}
+			}
+			const names = ['host'];
+			for (const [k, v] of ordered(profile?.[1] ?? 'firefox', list)) {
+				names.push(k);
 				args.push('-H', `${k}: ${String(v).replace(/[\r\n]+/g, ' ')}`);
 			}
-			if (sends && !hasType) args.push('-H', 'Content-Type:');
+			if (profile) args.push('--http-header-order', names.join(','));
 			args.push('-H', 'Expect:', url.href);
 
 			if (destroyed) return release();

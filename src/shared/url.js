@@ -16,6 +16,9 @@ function xor(str) {
 		out += String.fromCharCode(str.charCodeAt(i) ^ (i % 2 ? 0x2a : 0x15));
 	return out;
 }
+// all of an http(s) URL after its authority, as serialised: `pathname + search
+// + hash` would drop an empty query or fragment ("/a?" and "/a#" are not "/a")
+const tail = (u) => u.href.slice(u.href.indexOf('/', u.protocol.length + 2));
 const b64u = (s) =>
 	btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64u = (s) => atob(s.replace(/-/g, '+').replace(/_/g, '/'));
@@ -80,7 +83,7 @@ export function createCodec({ prefix, origin, codec = 'plain' }) {
 	/** the path a real http(s) URL is proxied at (no proxy origin) */
 	function path(real) {
 		const u = typeof real === 'string' ? new URL(real) : real;
-		return prefix + token(u.origin) + u.pathname + u.search + u.hash;
+		return prefix + token(u.origin) + tail(u);
 	}
 
 	return {
@@ -100,7 +103,7 @@ export function createCodec({ prefix, origin, codec = 'plain' }) {
 				return String(real);
 			}
 			if (!SAFE_PROTOCOLS.test(u.protocol)) return u.href;
-			if (u.protocol === flip && u.host === host && u.pathname.startsWith(prefix)) return origin + u.pathname + u.search + u.hash;
+			if (u.protocol === flip && u.host === host && u.pathname.startsWith(prefix)) return origin + tail(u);
 			return origin + path(u);
 		},
 		/**

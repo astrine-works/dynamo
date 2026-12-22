@@ -11,12 +11,13 @@
 // and only rewrites what has to be rewritten: HTML documents (streamed),
 // scripts and stylesheets. Everything else passes through as a stream.
 import { CookieJar, site } from '../shared/cookie.js';
-import { css, escapeAttr } from '../shared/html.js';
+import { css, escapeAttr, refresh } from '../shared/html.js';
 import { rewriteJs } from '../shared/js.js';
 import { createRewriter } from '../shared/rewrite.js';
 import { createCodec } from '../shared/url.js';
 import { createTransport } from './transport.js';
 import { createConduitTransport, withFallback } from '../conduit/index.js';
+import { conduitConfig } from '../conduit/page.js';
 
 const sw = self;
 const swUrl = new URL(sw.location.href);
@@ -31,23 +32,59 @@ const relayTransport = createTransport({
 	mux: `${origin.replace(/^http/, 'ws')}${base}m`,
 	mode: opts.transport || 'auto',
 });
-let transport = relayTransport;
+// ?conduit=1 (or the host's own settings as JSON): TLS in the browser, through
+// the conduit SharedWorker, a port to which some open page hands over
+const conduitCfg = opts.conduit ? conduitConfig(origin, base, opts.conduit === '1' ? null : JSON.parse(opts.conduit)) : null;
+let offered = null;
+// the page that gave the port in use
+let holder = null;
+async function conduitPort() {
+	const open = () => sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
+	const pages = await open();
+	if (!pages.length) return null;
+	return new Promise((resolve) => {
+		const answer = (port, from) => {
+			holder = from ?? null;
+			clearTimeout(t);
+			clearInterval(again);
+			offered = null;
+			resolve(port);
+		};
+		const ask = (list) => {
+			for (const c of list) c.postMessage({ dy: 'conduit?' });
+		};
+		const t = setTimeout(answer, 3000, null);
+		// (asked again: as one page takes over from another, the one to answer
+		// may not be listening yet)
+		const again = setInterval(() => open().then(ask), 200);
+		offered = answer;
+		ask(pages);
+	});
+}
+const holderLeft = async () => holder !== null && !(await sw.clients.get(holder));
+const transport = conduitCfg ? withFallback(createConduitTransport(conduitPort, { left: holderLeft }), relayTransport) : relayTransport;
 
 // ?rtc=<json>: the operator's TURN servers for WebRTC ({ iceServers })
 let rtc = null;
 try {
 	if (opts.rtc) rtc = JSON.parse(opts.rtc);
 } catch {}
-const config = (extra) => ({ p: prefix, b: base, s: clientUrl, x: opts.codec || 'plain', ...(opts.dws ? { d: opts.dws } : {}), ...(opts.conduit ? { conduit: '1' } : {}), ...(rtc ? { rt: rtc } : {}), ...extra });
-const conduitBridgeUrl = opts.conduit ? `${origin}${base}conduit-bridge.js` : null;
-const injectFor = (url, extra) => {
-	const tag = `<script src="${clientUrl}" data-dy="${escapeAttr(JSON.stringify(config({ u: url, ...extra })))}"></script>`;
-	return conduitBridgeUrl ? `<script src="${conduitBridgeUrl}"></script>${tag}` : tag;
-};
+const config = (extra) => ({ p: prefix, b: base, s: clientUrl, x: opts.codec || 'plain', ...(opts.dws ? { d: opts.dws } : {}), ...(conduitCfg ? { conduit: conduitCfg } : {}), ...(rtc ? { rt: rtc } : {}), ...extra });
+const injectFor = (url, extra) => `<script src="${clientUrl}" data-dy="${escapeAttr(JSON.stringify(config({ u: url, ...extra })))}"></script>`;
 // every URL of a document goes through the proxy, subresources too: the
 // browser then never names a real host (a content blocker, tracking
 // protection and the network panel all see the proxy's own)
-const rw = createRewriter(codec, { inject: injectFor, full: true });
+// URLs a child frame was pointed at (markup the worker rewrote, or the runtime
+// saying so): their navigations are a frame's, not the page's own, which the
+// request itself can not say, the page itself being a frame of the host's
+const childFrames = new Set();
+const frameKey = (u) => u.split('#', 1)[0];
+const childFrame = (u) => {
+	childFrames.add(frameKey(u));
+	if (childFrames.size > 512) childFrames.delete(childFrames.values().next().value);
+};
+const firefox = /\bFirefox\//.test(sw.navigator.userAgent);
+const rw = createRewriter(codec, { inject: injectFor, full: true, frame: childFrame });
 // ?debug=1 on the worker's URL: every refused request says why on the
 // "dynamo-debug" BroadcastChannel
 const debug = opts.debug ? new BroadcastChannel('dynamo-debug') : null;
@@ -119,7 +156,22 @@ const ready = (async () => {
 	} catch {}
 })();
 
-sw.addEventListener('install', () => sw.skipWaiting());
+// A newer worker takes over once this one is idle. A response that never ends
+// (an event stream, a long poll) would keep it waiting, and the host page's
+// `ready` with it: the newer one asks, what is in flight gets a few seconds to
+// finish, and what still is there then is aborted.
+let retired = new AbortController();
+const lifecycle = new BroadcastChannel(`dynamo-lifecycle:${prefix}`);
+lifecycle.onmessage = () => {
+	const old = retired;
+	retired = new AbortController();
+	setTimeout(() => old.abort(), 5000);
+};
+
+sw.addEventListener('install', () => {
+	lifecycle.postMessage('retire');
+	sw.skipWaiting();
+});
 sw.addEventListener('activate', (e) => e.waitUntil(sw.clients.claim()));
 
 sw.addEventListener('message', (e) => {
@@ -134,15 +186,20 @@ sw.addEventListener('message', (e) => {
 		return;
 	}
 	if (d.dy === 'hello' && e.source?.id) {
-		clientMeta.set(e.source.id, { url: d.url, origin: d.origin, top: !!d.top });
-		if (clientMeta.size > 512) clientMeta.delete(clientMeta.keys().next().value);
+		rememberClient(e.source.id, { url: d.url, origin: d.origin, top: !!d.top });
 		if (d.top) {
 			topUrls.set(d.url, true);
 			if (topUrls.size > 256) topUrls.delete(topUrls.keys().next().value);
 		}
 	}
+	if (d.dy === 'frame' && typeof d.u === 'string') childFrame(d.u);
+	if (d.dy === 'worker' && typeof d.blob === 'string') {
+		blobWorkers.set(d.blob, { url: d.url, origin: d.origin, top: false });
+		if (blobWorkers.size > 256) blobWorkers.delete(blobWorkers.keys().next().value);
+	}
 	if (d.dy === 'conduit' && d.port) {
-		transport = withFallback(createConduitTransport(d.port), relayTransport);
+		if (offered) offered(d.port, e.source?.id);
+		else d.port.close();
 	}
 });
 
@@ -191,12 +248,26 @@ async function route(e) {
 		if (cl && real.startsWith('http:') && cl.origin.startsWith('https:')) real = `https:${real.slice(5)}`;
 	}
 	if (cl === null && req.mode !== 'navigate') cl = await clientOf(e);
+	if ((req.destination === 'worker' || req.destination === 'sharedworker') && e.resultingClientId)
+		rememberClient(e.resultingClientId, { url: real, origin: new URL(real).origin, top: false });
 	try {
 		return await proxy(e, real, cl);
 	} catch (err) {
 		if (req.mode === 'navigate') return errorPage(real, err);
-		return fail(`exception: ${err?.stack ?? err}`, real);
+		// (Gecko's stack does not carry the message)
+		return fail(`exception: ${err} ${err?.stack ?? ''}`, real);
 	}
+}
+
+// workers started from a blob: URL, as their pages described them
+const blobWorkers = new Map();
+
+// Who a client is has to be known before it asks for anything: in Gecko
+// clients.get() is answered by the client's own thread, so asking about a
+// worker that is inside a synchronous request never comes back
+function rememberClient(id, meta) {
+	clientMeta.set(id, meta);
+	if (clientMeta.size > 512) clientMeta.delete(clientMeta.keys().next().value);
 }
 
 /** the proxied client a request comes from: { url, origin, top } */
@@ -215,8 +286,7 @@ async function clientOf(e) {
 			const r = codec.decode(c.url);
 			if (r) {
 				const m2 = { url: r, origin: new URL(r).origin, top: topUrls.get(r) ?? false };
-				clientMeta.set(id, m2);
-				if (clientMeta.size > 512) clientMeta.delete(clientMeta.keys().next().value);
+				rememberClient(id, m2);
 				return m2;
 			}
 		}
@@ -338,7 +408,8 @@ async function proxy(e, real, cl) {
 	const initiatorOrigin = cl ? cl.origin : null;
 	const refUrl = realReferrer(req, cl);
 	// a navigation started from the host page, or from the proxied top itself
-	const topNav = nav && (dest === 'document' || !refUrl || (cl?.top ?? topUrls.get(refUrl) ?? false));
+	const child = nav && dest !== 'document' && childFrames.has(frameKey(real));
+	const topNav = nav && !child && (dest === 'document' || !refUrl || (cl?.top ?? topUrls.get(refUrl) ?? false));
 
 	let initiator = initiatorOrigin;
 	if (nav) initiator = refUrl ? new URL(refUrl).origin : null;
@@ -387,14 +458,23 @@ async function proxy(e, real, cl) {
 		loose.push(['sec-fetch-site', fetchSite]);
 		loose.push(['sec-fetch-mode', nav ? 'navigate' : req.mode]);
 		loose.push(['sec-fetch-dest', dest === '' ? 'empty' : topNav && dest === 'iframe' ? 'document' : dest]);
-		if (nav && fetchSite === 'none') loose.push(['sec-fetch-user', '?1']);
+		// The user's own navigation, not a reload: that is usually a script's (a
+		// challenge asks for itself again), which has no user behind it. Chrome
+		// says which it is; Firefox gives a reload away by its cache mode
+		if (nav && fetchSite === 'none' && !req.isReloadNavigation && req.cache !== 'no-cache') loose.push(['sec-fetch-user', '?1']);
+		if (fetchSite === 'cross-site' && sendCookies && !topNav) loose.push(['sec-fetch-storage-access', 'none']);
 	}
-	if (nav) loose.push(['upgrade-insecure-requests', '1']);
+	if (nav) {
+		loose.push(['upgrade-insecure-requests', '1']);
+		// (the network stack's own, which a worker never sees)
+		loose.push(['priority', !topNav && firefox ? 'u=4' : 'u=0, i']);
+	}
 	// the low-entropy client hints this browser sends on every secure request;
 	// a service worker never sees them on navigations
 	if (isSecure(target) && clientHints && !req.headers.has('sec-ch-ua')) for (const h of clientHints) keyed.push(h);
 
 	const body = method === 'GET' || method === 'HEAD' ? undefined : await req.arrayBuffer();
+	const signal = AbortSignal.any ? AbortSignal.any([req.signal, retired.signal]) : req.signal;
 
 	// a preflight first, when the page's request needs one
 	if (cors && (!SIMPLE_METHODS.has(method) || customHeaders.length)) {
@@ -408,7 +488,7 @@ async function proxy(e, real, cl) {
 		loose,
 		body,
 		cache: req.cache === 'only-if-cached' ? 'default' : req.cache,
-		signal: req.signal,
+		signal,
 	});
 	const status = res.status;
 	const raw = res.headers;
@@ -439,6 +519,7 @@ async function proxy(e, real, cl) {
 			// navigations follow in proxy form; subresources that were requested
 			// by their real cross-origin URL follow the real one, which the
 			// browser hands straight back to this worker
+			if (child) childFrame(next.href);
 			const proxiedRequest = req.url.startsWith(origin);
 			const to = nav || proxiedRequest ? codec.encode(next) : next.href;
 			const rh = { location: to };
@@ -462,7 +543,7 @@ async function proxy(e, real, cl) {
 	const headers = new Headers();
 	let contentType = '';
 	let refreshHeader = null;
-	for (const [k, v] of raw) {
+	for (let [k, v] of raw) {
 		const l = k.toLowerCase();
 		if (DROP_RESPONSE.has(l)) continue;
 		if (l === 'content-type') contentType = v;
@@ -471,6 +552,15 @@ async function proxy(e, real, cl) {
 			continue;
 		}
 		if (cors && (l === 'access-control-allow-origin' || l === 'access-control-allow-credentials')) continue;
+		// the runtime needs synchronous XHR (child realms, blob workers,
+		// cookies): a document may not take it away (Turnstile's frame does)
+		if (l === 'permissions-policy' || l === 'feature-policy' || l === 'document-policy') {
+			v = v
+				.split(l === 'feature-policy' ? ';' : ',')
+				.filter((d) => !/^\s*sync-xhr\b/i.test(d))
+				.join(l === 'feature-policy' ? ';' : ',');
+			if (!v) continue;
+		}
 		try {
 			headers.append(k, v);
 		} catch {}
@@ -481,11 +571,7 @@ async function proxy(e, real, cl) {
 		headers.set('access-control-allow-origin', origin);
 		if (credentials === 'include') headers.set('access-control-allow-credentials', 'true');
 	}
-	if (refreshHeader !== null) {
-		const m = /^(\s*[\d.]+\s*[;,]?\s*(?:url\s*=\s*)?)(.*)$/i.exec(refreshHeader);
-		const r = m && m[2] ? rw.nav(m[2].replace(/^['"]|['"]$/g, ''), target.href) : null;
-		headers.set('refresh', r ? m[1] + r : refreshHeader);
-	}
+	if (refreshHeader !== null) headers.set('refresh', refresh(refreshHeader, (u) => rw.nav(u, target.href, 'refresh')));
 	const nullBody = status === 204 || status === 205 || status === 304 || method === 'HEAD';
 	const init = { status: status < 200 || status > 599 ? 200 : status, statusText, headers };
 	if (nullBody) return new Response(null, init);
@@ -508,8 +594,17 @@ async function proxy(e, real, cl) {
 			c: jar.header(target, { http: false, sameSite: 'strict' }),
 			v: jar.version,
 			t: topNav ? 1 : 0,
+			...(mime === 'application/xhtml+xml' ? { xml: true } : {}),
 		};
 		return new Response(htmlStream(resBody, target.href, contentType, extra), init);
+	}
+	// SVG opened as a page or in a frame: its links and references are
+	// rewritten; the runtime can not live in one (it wants an HTML document),
+	// so nothing in it runs
+	if (isDoc && nav && mime === 'image/svg+xml' && resBody) {
+		headers.delete('content-length');
+		headers.set('content-security-policy', "script-src 'none'");
+		return new Response(htmlStream(resBody, target.href, contentType, { inject: '', xml: true }), init);
 	}
 	if (dest === 'script' || dest === 'worker' || dest === 'sharedworker') {
 		if (status >= 200 && status < 300) {
@@ -523,15 +618,15 @@ async function proxy(e, real, cl) {
 	}
 	if ((mime === 'text/css' || dest === 'style') && status >= 200 && status < 300) {
 		// url() and @import: the same rewrite a <style> gets
+		// (another charset is edited byte for byte: url() and @import are ASCII)
 		const cs = charsetOf(contentType);
-		if (cs === null || isUtf8(cs)) {
-			const buf = await res.arrayBuffer();
-			const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf);
-			const out = css(text, (u) => rw.nav(u, target.href, 'sub'));
-			if (out === text) return new Response(buf, init);
-			headers.delete('content-length');
-			return new Response(out, init);
-		}
+		const utf8 = cs === null || isUtf8(cs);
+		const buf = await res.arrayBuffer();
+		const text = utf8 ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf) : bytesDecoder.decode(buf);
+		const out = css(text, (u) => rw.nav(u, target.href, 'sub'));
+		if (out === text) return new Response(buf, init);
+		headers.delete('content-length');
+		return new Response(utf8 ? out : encodeBytes(out), init);
 	}
 	return new Response(resBody, init);
 }
@@ -684,29 +779,34 @@ async function runtime() {
 
 function htmlStream(body, url, contentType, extra) {
 	let rewriter = null;
-	let mode = null; // 'utf8' | 'bytes'
-	let utf8Decoder = null;
+	let mode = null; // 'utf8' | 'utf-16le' | 'utf-16be' | 'bytes'
+	let decoder = null; // of the Unicode modes
 	let pending = null; // bytes before the charset is known
 	const enc = new TextEncoder();
 	const headerCs = charsetOf(contentType);
 	const out = (s, ctrl) => {
 		if (!s) return;
-		ctrl.enqueue(mode === 'utf8' ? enc.encode(s) : encodeBytes(s));
+		ctrl.enqueue(mode === 'utf8' ? enc.encode(s) : mode === 'bytes' ? encodeBytes(s) : encodeUtf16(s, mode === 'utf-16le'));
 	};
 	const decide = (bytes) => {
-		let cs = headerCs;
+		// a UTF-16 byte order mark beats whatever is declared: what goes back
+		// stays UTF-16, or the runtime's tag would be garbage inside it
+		const mark = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le' : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : null;
+		let cs = mark ?? headerCs;
 		if (cs === null) {
 			const head = bytesDecoder.decode(bytes.subarray(0, 1024));
 			const m = /<meta[^>]+charset\s*=\s*["']?\s*([a-z0-9_-]+)/i.exec(head);
 			if (m) cs = m[1].toLowerCase();
 			else if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) cs = 'utf-8';
 		}
-		mode = cs !== null && isUtf8(cs) ? 'utf8' : 'bytes';
-		if (mode === 'utf8') utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+		// (a <meta> naming UTF-16 is read as UTF-8: it was found byte for byte)
+		if (cs?.startsWith('utf-16') && !mark && headerCs === null) cs = 'utf-8';
+		mode = cs !== null && isUtf8(cs) ? 'utf8' : cs === 'utf-16be' ? cs : cs === 'utf-16le' || cs === 'utf-16' ? 'utf-16le' : 'bytes';
+		if (mode !== 'bytes') decoder = new TextDecoder(mode === 'utf8' ? 'utf-8' : mode, { ignoreBOM: true });
 		rewriter = rw.document(url, extra);
 	};
 	const feed = (bytes, ctrl, final) => {
-		const s = mode === 'utf8' ? utf8Decoder.decode(bytes, { stream: !final }) : bytesDecoder.decode(bytes);
+		const s = mode === 'bytes' ? bytesDecoder.decode(bytes) : decoder.decode(bytes, { stream: !final });
 		out(rewriter.write(s), ctrl);
 	};
 	return body.pipeThrough(
@@ -728,11 +828,16 @@ function htmlStream(body, url, contentType, extra) {
 					decide(pending ?? new Uint8Array(0));
 					if (pending) feed(pending, ctrl, false);
 				}
-				if (mode === 'utf8') out(rewriter.write(utf8Decoder.decode()), ctrl);
+				if (mode !== 'bytes') out(rewriter.write(decoder.decode()), ctrl);
 				out(rewriter.end(), ctrl);
 			},
 		}),
 	);
+}
+function encodeUtf16(s, little) {
+	const view = new DataView(new ArrayBuffer(s.length * 2));
+	for (let i = 0; i < s.length; i++) view.setUint16(i * 2, s.charCodeAt(i), little);
+	return new Uint8Array(view.buffer);
 }
 function concat(a, b) {
 	const c = new Uint8Array(a.length + b.length);
@@ -743,10 +848,17 @@ function concat(a, b) {
 
 // --- internal routes ---------------------------------------------------------
 async function internal(e) {
-	await ready;
 	const u = new URL(e.request.url);
 	const op = u.pathname.slice(prefix.length + 2);
 	const target = u.searchParams.get('u');
+	// a blob: worker saying which it is, before it can block on a request of
+	// its own (and before anything here waits: that request comes right after)
+	if (op === 'worker') {
+		const meta = blobWorkers.get(target);
+		if (meta && e.clientId) rememberClient(e.clientId, meta);
+		return new Response(null, { status: 204 });
+	}
+	await ready;
 	const text = (s) => new Response(s, { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
 	try {
 		switch (op) {

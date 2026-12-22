@@ -45,6 +45,40 @@ test('a cancelled request is not a failure of the origin', async () => {
 	assert.equal((await t.request('https://x.test/', { method: 'GET' })).who, 'primary');
 });
 
+test('a Cloudflare challenge is asked again through the fallback, and its origin stays there', async () => {
+	const challenge = async (url) => ({ status: 403, headers: url.startsWith('https://cf.test') ? [['CF-Mitigated', 'challenge']] : [], who: 'primary' });
+	const primary = make(challenge);
+	const fallback = make(ok('fallback'));
+	const t = withFallback(primary, fallback);
+	assert.equal((await t.request('https://cf.test/', { method: 'GET' })).who, 'fallback');
+	assert.equal((await t.request('https://cf.test/submit', { method: 'POST' })).who, 'fallback');
+	assert.equal((await t.request('https://challenges.cloudflare.com/turnstile/v0/api.js', { method: 'GET' })).who, 'fallback');
+	// read off the request, so a restarted worker (an empty memory) agrees
+	const fresh = withFallback(primary, fallback);
+	const flow = 'https://site.test/cdn-cgi/challenge-platform/h/g/fo/x';
+	assert.equal((await fresh.request(flow, { method: 'POST' })).who, 'fallback');
+	assert.equal((await fresh.request('https://site.test/', { method: 'POST', keyed: [['cookie', 'a=1; cf_clearance=x']] })).who, 'fallback');
+	// an ordinary 403 is the site's own answer
+	assert.equal((await t.request('https://other.test/', { method: 'GET' })).who, 'primary');
+	assert.equal(primary.calls.length, 2);
+});
+
+test('a page the primary is refused is asked of the fallback, and moves there only if served', async () => {
+	const primary = make(async () => ({ status: 403, who: 'primary', headers: [] }));
+	let status = 403;
+	const fallback = make(async () => ({ status, who: 'fallback', headers: [] }));
+	const t = withFallback(primary, fallback);
+	const page = { method: 'GET', loose: [['sec-fetch-mode', 'navigate']] };
+	assert.equal((await t.request('https://x.test/', page)).who, 'primary', 'refused by both: the first answer');
+	// an XHR's 403 is the application's own
+	assert.equal((await t.request('https://x.test/api', { method: 'GET', loose: [['sec-fetch-mode', 'cors']] })).who, 'primary');
+	assert.equal(fallback.calls.length, 1);
+	status = 200;
+	assert.equal((await t.request('https://x.test/', page)).who, 'fallback');
+	assert.equal((await t.request('https://x.test/img', { method: 'GET' })).who, 'fallback', 'the origin moved');
+	assert.equal(primary.calls.length, 3);
+});
+
 test('the fallback is only avoided for the time given', async () => {
 	let bad = true;
 	const primary = make(async () => (bad ? broken() : { status: 200, who: 'primary' }));

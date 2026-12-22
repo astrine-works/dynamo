@@ -97,7 +97,7 @@ const cases = [
 	['class A { eval = 1; static eval = 2 }', 'class A { eval = 1; static eval = 2 }'],
 	// delete removes the property as written
 	['delete o.location', 'delete o.location'],
-	['delete a.b[c].d(e).location, f.location', 'delete a.b[c].d(e).location, f.$dy$loc$'],
+	['delete a.b[c].d(e).location, f.location', 'delete a.b[$dy$k(c)/*$dy$k*/].d(e).location, f.$dy$loc$'],
 	['delete (o).eval; delete o?.x.top; delete w.postMessage', 'delete (o).eval; delete o?.x.top; delete w.postMessage'],
 	['o.delete.location', 'o.delete.$dy$loc$'],
 	['typeof o.location', 'typeof o.$dy$loc$'],
@@ -175,7 +175,7 @@ test('local bindings named location or top behave as written', () => {
 			vm.runInContext(`var ${name} = 7`, native);
 			const want = JSON.stringify(vm.runInContext(src, native));
 			const proxied = vm.createContext({});
-			vm.runInContext(`var ${name} = "real", $dy$${name === 'location' ? 'loc$' : 'top'} = 7`, proxied);
+			vm.runInContext(`var ${name} = "real", $dy$${name === 'location' ? 'loc$' : 'top'} = 7, $dy$k = (k) => k`, proxied);
 			let got;
 			try {
 				got = JSON.stringify(vm.runInContext(rewriteJs(src), proxied));
@@ -227,9 +227,9 @@ test('computed access on window-likes', () => {
 		['window[0]', 'window[0]'],
 		['window["foo"]', 'window["foo"]'],
 		['window["location"]', 'window[$dy$k("location")/*$dy$k*/]'],
-		['a.window[k]', 'a.window[k]'],
+		['a.window[k]', 'a.window[$dy$k(k)/*$dy$k*/]'],
 		['var document = 1', 'var document = 1'],
-		['self[a[b]]', 'self[$dy$k(a[b])/*$dy$k*/]'],
+		['self[a[b]]', 'self[$dy$k(a[$dy$k(b)/*$dy$k*/])/*$dy$k*/]'],
 	];
 	for (const [input, expected] of ck) {
 		assert.equal(rewriteJs(input), expected, input);
@@ -256,7 +256,7 @@ test('dynamic import specifiers', () => {
 });
 
 test('a line break after break/continue ends the statement: no label follows', () => {
-	assert.equal(rewriteJs('for (;;) { if (x) continue\n top[k] = 1 }'), 'for (;;) { if (x) continue\n $dy$top[k] = 1 }');
+	assert.equal(rewriteJs('for (;;) { if (x) continue\n top[0] = 1 }'), 'for (;;) { if (x) continue\n $dy$top[0] = 1 }');
 	assert.equal(rewriteJs('for (;;) { break\n location.href = "x" }'), 'for (;;) { break\n $dy$loc$.href = "x" }');
 	assert.equal(rewriteJs('for (;;) { continue /* a\nb */ top() }'), 'for (;;) { continue /* a\nb */ $dy$top() }');
 	// a label on the same line is still a label
@@ -271,14 +271,278 @@ test('a line comment ends at any line terminator (CRLF files, bare \\r)', () => 
 	assert.equal(rewriteJs('top = 1; // end'), '$dy$top = 1; // end');
 });
 
-test('window-style .top', () => {
-	const rw = [
-		['if (b !== b.top) for (; b && b !== b.top; b = b.parent) {}', 'if (b !== b.$dy$top) for (; b && b !== b.$dy$top; b = b.parent) {}'],
-		['x.top.location.href', 'x.$dy$top.$dy$loc$.href'],
-		['a.top == b.top', 'a.$dy$top == b.$dy$top'],
-		['e.source.top.document', 'e.source.$dy$top.document'],
-	];
-	const keep = ['rect.top < 5', 'style.top = "5px"', 'p.top != null', 'a.top === 0', 'r.top - s.top', 'o.top'];
-	for (const [src, want] of rw) assert.equal(rewriteJs(src), want, src);
-	for (const src of keep) assert.equal(rewriteJs(src), src, src);
+// a window held in any variable: a .top left as written hands out the real one,
+// and a loop climbing .parent up to it never ends
+test('every .top that could be a window is rewritten', () => {
+	const T = '$dy$top';
+	rewrites(
+		[
+			'return a().top;',
+			'return a.top;',
+			'x = a.top;',
+			'f(a().top, b?.top)',
+			'return this.currentWindow().top;',
+			't == this.windowTop(!0).top',
+			'if (b !== b.top) for (; b && b !== b.top; b = b.parent) {}',
+			'x.top.document.title',
+			'-a.top.length',
+			'a.top === 0 || !a.top || typeof a.top',
+			'x => a.top',
+			'x || a.top && (a.top ?? c)',
+			'x = a ? a.top : b.top[0]',
+			'x = `${a.top}`',
+			'x -= a.top ? 1 : 0; y += a.top || 0; z = !a.top | 2; w = typeof a.top < "u"; v = u | a.top === c',
+			'class A { static x = a.top; [a.top]() {} }',
+			'({ [a.top]: a.top })',
+			'x = a.top\n++y',
+			'return (a).top',
+		].map((src) => [src, src.replace(/(\??\.)top\b/g, `$1${T}`)]),
+	);
+});
+
+test('a .top that is a number, a target or a method stays as written', () => {
+	rewrites(
+		[
+			'x = a.top + 1; y = 1 - a.top; z = -a.b().top; w = +a.top',
+			'a.top * 2, a.top / 2, a.top % 2, a.top ** 2, a.top | 0',
+			'a.top < b || a.top >= c || d > a.top || e <= f.g[0].top',
+			'a.top = 1; a.top += 2; a.top ||= 3; a.top ??= 4; a.top++; --a.top',
+			'x += a.top; x -= b.c.top',
+			'el.style.top, rect.top, this.contentRect.top, rects[0].top',
+			'x = el.getBoundingClientRect().top; y = $(el).offset().top; z = e.position().top',
+			'a.top.toFixed(2)',
+			'heap.top(); new a.top(); a.top`x`; a.top?.(); delete a.top',
+		].map((src) => [src, src]),
+	);
+});
+
+// every `location` left in these is one the page could read the proxy URL from:
+// the lexer lost its place before reaching it, or never saw the name
+const rewrites = (pairs) => {
+	for (const [src, want] of pairs) {
+		assert.equal(rewriteJs(src), want, src);
+		assert.equal(unrewriteJs(rewriteJs(src)), src, `${src} round-trips`);
+		if (!/^(?:import|export)\b/.test(src)) new vm.Script(`async function f() { ${rewriteJs(src)}\n}`);
+	}
+};
+
+test('regex or division: the quotes after it stay in step', () => {
+	rewrites([
+		['x = 1./2, y = "a/b"; location', 'x = 1./2, y = "a/b"; $dy$loc$'],
+		['x = {a: 1}/2; "/"; location', 'x = {a: 1}/2; "/"; $dy$loc$'],
+		['switch (a) { default: /\'/.test(a) } location', 'switch (a) { default: /\'/.test(a) } $dy$loc$'],
+		['export default /["\']/g; location', 'export default /["\']/g; $dy$loc$'],
+		['class A { #in; m() { return this.#in / 2 + "/" + location } }', 'class A { #in; m() { return this.#in / 2 + "/" + $dy$loc$ } }'],
+		['x = o.if(a) / 2; "/"; location', 'x = o.if(a) / 2; "/"; $dy$loc$'],
+		['for await (const a of b) /\'/.test(a); location', 'for await (const a of b) /\'/.test(a); $dy$loc$'],
+		['x = [.../\'/g[Symbol.split](s), location]', 'x = [.../\'/g[Symbol.split](s), $dy$loc$]'],
+	]);
+});
+
+test('CRLF line continuations and HTML comments', () => {
+	rewrites([
+		['x = "a\\\r\nb"; location; "c"', 'x = "a\\\r\nb"; $dy$loc$; "c"'],
+		["<!-- it's\nlocation.href\n//'", "<!-- it's\n$dy$loc$.href\n//'"],
+		["a()\n --> don't\nlocation.href", "a()\n --> don't\n$dy$loc$.href"],
+		['while (i --> 0) location', 'while (i --> 0) $dy$loc$'],
+	]);
+});
+
+test('identifiers spelled with \\u escapes', () => {
+	const marked = (name, written) => `${name}/*$dy$=${written}*/`;
+	rewrites([
+		['loc\\u0061tion.href', `${marked('$dy$loc$', 'loc\\u0061tion')}.href`],
+		['o.loc\\u{61}tion', `o.${marked('$dy$loc$', 'loc\\u{61}tion')}`],
+		['t\\u006fp.location', `${marked('$dy$top', 't\\u006fp')}.$dy$loc$`],
+		['w.post\\u004dessage(1)', `w${marked('[$dy$pm]', '.post\\u004dessage')}(1)`],
+		['\\u0065val(x)', '\\u0065val($dy$e(x)/*$dy$*/)'],
+		['wind\\u006fw[k]', 'wind\\u006fw[$dy$k(k)/*$dy$k*/]'],
+		['x = `${loc\\u0061tion}`', `x = \`\${${marked('$dy$loc$', 'loc\\u0061tion')}}\``],
+		// not one of the names: left alone
+		['\\u{61}location + loc\\u0061tions', '\\u{61}location + loc\\u0061tions'],
+	]);
+});
+
+test('optional and chained computed access on window-likes', () => {
+	rewrites([
+		['window?.[k]', 'window?.[$dy$k(k)/*$dy$k*/]'],
+		['self ?. [k]', 'self ?. [$dy$k(k)/*$dy$k*/]'],
+		['window.self[k]', 'window.self[$dy$k(k)/*$dy$k*/]'],
+		['top.document[k]', '$dy$top.document[$dy$k(k)/*$dy$k*/]'],
+		['e.source?.window[k]', 'e.source?.window[$dy$k(k)/*$dy$k*/]'],
+		['this.window[k]', 'this.window[$dy$k(k)/*$dy$k*/]'],
+	]);
+});
+
+// minified and obfuscated code holds windows in variables and builds names at
+// run time: every subscript that can be a string is mapped
+test('computed access on any object', () => {
+	const K = (x) => `$dy$k(${x})/*$dy$k*/`;
+	rewrites([
+		['w[k]', `w[${K('k')}]`],
+		['w[d(1)][d(2)]', `w[${K('d(1)')}][${K('d(2)')}]`],
+		['x = {a: 1}[k], y = "s"[k], z = f()[k]', `x = {a: 1}[${K('k')}], y = "s"[${K('k')}], z = f()[${K('k')}]`],
+		['w["loca" + t]', `w[${K('"loca" + t')}]`],
+		['o?.[k](1)', `o?.[${K('k')}](1)`],
+		['a[b[c]] = d', `a[${K(`b[${K('c')}]`)}] = d`],
+		['delete o[k].x', `delete o[${K('k')}].x`],
+	]);
+});
+
+test('brackets that are not a subscript, or only ever a number, stay as written', () => {
+	rewrites(
+		[
+			'a[0] + a[12] + a[i++] + a[--i] + a[i - 1] + a[x | 0] + a["x"] + a[Symbol.iterator]',
+			'let [a] = b; const [c] = d; var [e] = f; for (const [g] of h) {}',
+			'[a, b] = [b, a]; x = [y]; f([z]); x = [...y]; return [q]',
+			'if (x) [a] = b\nwhile (x) {}\n[c] = d',
+			'const { [k]: v } = o; x = { [k]: 1 }; class A { [k]() {} }',
+			'delete o[k]; delete a.b[c]',
+			'x = y[a, b]',
+		].map((src) => [src, src]),
+	);
+});
+
+test('brackets are matched past regexes, templates and objects inside them', () => {
+	rewrites([
+		['eval(function (s) { return /[)"]/.test(s) }(x))', 'eval($dy$e(function (s) { return /[)"]/.test(s) }(x))/*$dy$*/)'],
+		['eval(function () { if (a) /\\)/.test(b) })', 'eval($dy$e(function () { if (a) /\\)/.test(b) })/*$dy$*/)'],
+		['eval(`${ f({}, `}`) }`)', 'eval($dy$e(`${ f({}, `}`) }`)/*$dy$*/)'],
+		['eval(a++ / 2 + ")")', 'eval($dy$e(a++ / 2 + ")")/*$dy$*/)'],
+		['window[a.map(y => { return /]/ })[0]]', 'window[$dy$k(a.map(y => { return /]/ })[0])/*$dy$k*/]'],
+		['import(f(x, /,/), y)', 'import($dy$i(f(x, /,/))/*$dy$i*/, y)'],
+	]);
+});
+
+test('class fields and methods after any heritage, with or without semicolons', () => {
+	rewrites([
+		['class A extends b.C { location = 1; top }', 'class A extends b.C { location = 1; top }'],
+		['x = class extends mixin(B)(c) { top = 2 }', 'x = class extends mixin(B)(c) { top = 2 }'],
+		['class A { x = 1\n eval(a) {} }', 'class A { x = 1\n eval(a) {} }'],
+		['class A { x = y\n location() {} }', 'class A { x = y\n location() {} }'],
+		['class A { x = 1\n postMessage(m) {} }', 'class A { x = 1\n postMessage(m) {} }'],
+		['class A { postMessage = (m) => m }', 'class A { postMessage = (m) => m }'],
+		// a function's body is no class's
+		['function f(a) { location = a }', 'function f(a) { $dy$loc$ = a }'],
+	]);
+});
+
+test('super.x is the parent class member', () => {
+	// (renamed, the lookup would start over at this object and recurse)
+	const src = `class A extends B {
+		postMessage(m) { return super.postMessage(m) }
+		get location() { return super.location }
+		f() { return super.eval + super.top }
+	}`;
+	assert.equal(rewriteJs(src), src);
+});
+
+test('labels named top or location keep their name', () => {
+	for (const src of [
+		'x = 1\ntop: for (;;) break top',
+		'x = "s"\ntop: for (;;) break top',
+		'outer: top: for (;;) break top',
+		'do top: break top; while (0)',
+		'if (a) b(); else top: break top',
+		'return\ntop: for (;;) continue top',
+	])
+		assert.equal(rewriteJs(src), src, src);
+	// a ternary's branch is not a label, on its own line or nested
+	assert.equal(rewriteJs('x = a ?\n top : b'), 'x = a ?\n $dy$top : b');
+	assert.equal(rewriteJs('x = a ? b ? c : top : d'), 'x = a ? b ? c : $dy$top : d');
+});
+
+test('keys of parameter and assignment patterns are read through the new name', () => {
+	rewrites([
+		['({location: l} = window)', '({$dy$loc$: l} = window)'],
+		['({location} = window)', '({$dy$loc$} = window)'],
+		['function f({location: l}) {}', 'function f({$dy$loc$: l}) {}'],
+		['function f({top})\n{}', 'function f({$dy$top})\n{}'],
+		['x = ({location}, b) => location', 'x = ({$dy$loc$}, b) => $dy$loc$'],
+		['x = ({a: {top: t = 1}}) => t', 'x = ({a: {$dy$top: t = 1}}) => t'],
+		['try {} catch ({location: l}) {}', 'try {} catch ({$dy$loc$: l}) {}'],
+		['[{location: l}] = x', '[{$dy$loc$: l}] = x'],
+		['const [{top: t}] = x', 'const [{$dy$top: t}] = x'],
+		['var a = 1, {location: l} = window', 'var a = 1, {$dy$loc$: l} = window'],
+		['const {postMessage: send} = window', 'const {[$dy$pm]/*$dy$p*/: send} = window'],
+		['const {postMessage} = port', 'const {[$dy$pm]/*$dy$s*/:$dy$post} = port'],
+		// literals, calls and blocks are not patterns
+		['f({location: 1}); if (a) ({top: 1})', 'f({location: 1}); if (a) ({top: 1})'],
+		['x = [{top: 1}, {location: 2}].map(g)', 'x = [{top: 1}, {location: 2}].map(g)'],
+		['if (f({top: 1})) { g() }', 'if (f({top: 1})) { g() }'],
+		['f({location})\n{ }', 'f({location/*$dy$*/:$dy$loc$})\n{ }'],
+	]);
+});
+
+test('absolute specifiers of imports and re-exports go to their proxy form', () => {
+	const spec = (u) => `/p/${u.slice(8)}`;
+	for (const [src, want] of [
+		['import "https://a.test/x.js"', 'import "/p/a.test/x.js"'],
+		["import x, { y } from 'https://a.test/x.js'", "import x, { y } from '/p/a.test/x.js'"],
+		['export * from "https://a.test/x.js"', 'export * from "/p/a.test/x.js"'],
+		['export { a as b } from/* c */"https://a.test/x.js"', 'export { a as b } from/* c */"/p/a.test/x.js"'],
+		['x = Array.from("https://a.test/")', 'x = Array.from("https://a.test/")'],
+		['const from = "https://a.test/"', 'const from = "https://a.test/"'],
+	])
+		assert.equal(rewriteJs(src, spec), want, src);
+});
+
+test('long arrays and objects with these keys stay linear', () => {
+	const n = 20000;
+	const src = `x = [${'{id: 1, top: 2},'.repeat(n)}{}]; y = {${'a: {top},'.repeat(n)}}`;
+	const t = performance.now();
+	rewriteJs(src);
+	// (quadratic took over 10 s here)
+	assert.ok(performance.now() - t < 2000);
+});
+
+test('a variable named of (a minifier\'s) is no keyword', () => {
+	rewrites([
+		['var of = 8; x = of / 2; y = "/"; location', 'var of = 8; x = of / 2; y = "/"; $dy$loc$'],
+		['x = of[k]', 'x = of[$dy$k(k)/*$dy$k*/]'],
+		['for (const a of /\'/.source) location', 'for (const a of /\'/.source) $dy$loc$'],
+		['for (const [a] of [b]) ;', 'for (const [a] of [b]) ;'],
+	]);
+});
+
+test('computed method names stay as written', () => {
+	const src = 'x = {get [k](){ return 1 }, set [k](v){}, async [k](){}}; class A { static get [k](){} async [Symbol.asyncIterator](){} }';
+	rewrites([[src, src]]);
+});
+
+test('a rest element does not take a key the pattern named', () => {
+	rewrites([
+		['const {location, ...r} = p', 'const {location/*$dy$*/:$dy$loc$, ...r} = p'],
+		['f = ({top = 0, ...o}) => top', 'f = ({top/*$dy$*/:$dy$top = 0, ...o}) => $dy$top'],
+		['const {location: l, ...r} = p', 'const {location: l, ...r} = p'],
+		['var {postMessage, ...r} = port', 'var {postMessage/*$dy$*/:$dy$post, ...r} = port'],
+	]);
+});
+
+test('a subscript ending in a number can still be a name', () => {
+	const K = (x) => `a[$dy$k(${x})/*$dy$k*/]`;
+	rewrites(['k || 0', 'k ?? -1', 'c ? k : n - 1', '++i && k'].map((x) => [`a[${x}]`, K(x)]));
+});
+
+test('labels, deletes and keywords used as names', () => {
+	rewrites([
+		['switch (a) { case 1: top: for (;;) break top }', 'switch (a) { case 1: top: for (;;) break top }'],
+		['switch (a) { case "x": postMessage: { break postMessage } }', 'switch (a) { case "x": postMessage: { break postMessage } }'],
+		['delete w.location.x', 'delete w.$dy$loc$.x'],
+		['x = o.get\nlocation.href = x', 'x = o.get\n$dy$loc$.href = x'],
+		['x = set\nlocation()', 'x = set\n$dy$loc$()'],
+		['x = c ? async * top : 0', 'x = c ? async * $dy$top : 0'],
+	]);
+});
+
+test('spacing inside import.meta and .postMessage survives the round trip', () => {
+	for (const src of ['x = import . meta.url', 'a.\n\tpostMessage(1)', 'a?. postMessage(1)']) assert.equal(unrewriteJs(rewriteJs(src)), src);
+});
+
+test('top-level lines with no semicolons stay linear', () => {
+	const src = 'a()\npostMessage(1)\n'.repeat(20000);
+	const t = performance.now();
+	rewriteJs(src);
+	// (quadratic took 10 s here)
+	assert.ok(performance.now() - t < 2000);
 });

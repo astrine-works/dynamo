@@ -1,6 +1,6 @@
 // Messaging, history, code from strings, and what stacks, timings and styles
 // say about URLs.
-import { CSS_URL_PROPS, KEY, accessor, method, hidden, domException } from './core.js';
+import { CSS_URL_PROPS, KEY, accessor, construct, method, hidden, domException, replace } from './core.js';
 import { postForm } from '../shared/post.js';
 
 export function installMisc(env) {
@@ -16,6 +16,7 @@ export function installMisc(env) {
 			construct: (t, args, nt) => Reflect.construct(t, rewriteArgs(args.map(String)), nt === P ? t : nt),
 		});
 		h.disguised.set(P, h.fnToString.call(C));
+		h.proxied.add(P);
 		try {
 			Object.defineProperty(C.prototype, 'constructor', { value: P, writable: true, configurable: true });
 		} catch {}
@@ -31,13 +32,17 @@ export function installMisc(env) {
 	for (const name of ['setTimeout', 'setInterval']) {
 		const n = win[name];
 		if (typeof n !== 'function') continue;
-		win[name] = h.disguise(
-			{
-				[name](fn, ...rest) {
-					return n.call(this, typeof fn === 'string' ? rw.js(fn) : fn, ...rest);
-				},
-			}[name],
-			n,
+		replace(
+			win,
+			name,
+			h.disguise(
+				{
+					[name](fn, ...rest) {
+						return n.call(this, typeof fn === 'string' ? rw.js(fn) : fn, ...rest);
+					},
+				}[name],
+				n,
+			),
 		);
 	}
 
@@ -55,8 +60,9 @@ export function installMisc(env) {
 		if (t === '/') return env.origin();
 		try {
 			return new URL(t).origin;
-		} catch {
-			throw domException(win, `Failed to execute 'postMessage' on 'Window': Invalid target origin '${t}' in a call to 'postMessage'.`, 'SyntaxError');
+		} catch (e) {
+			nPost.call(win, null, t); // an invalid origin: the engine refuses it in its own words
+			throw e;
 		}
 	};
 	const isWin = (o) => {
@@ -111,7 +117,8 @@ export function installMisc(env) {
 		return f;
 	};
 	if (env.isWindow) {
-		hidden(win, '$dy$post', { value: h.disguise((...a) => env.postTo(win, ...a), nPost, 'postMessage') });
+		// (redeclarable: a script may have its own `const { postMessage } = window`)
+		hidden(win, '$dy$post', { value: h.disguise((...a) => env.postTo(win, ...a), nPost, 'postMessage'), writable: true, configurable: true });
 		// every realm in this tab learns every other realm's symbol
 		const reg = registry(env);
 		const getterFor = (owner) =>
@@ -186,7 +193,7 @@ export function installMisc(env) {
 			return null;
 		};
 	} else {
-		hidden(win, '$dy$post', { value: nPost ? h.disguise((...a) => nPost.apply(win, a), nPost, 'postMessage') : undefined });
+		hidden(win, '$dy$post', { value: nPost ? h.disguise((...a) => nPost.apply(win, a), nPost, 'postMessage') : undefined, writable: true, configurable: true });
 		const d = {
 			get() {
 				return this.postMessage;
@@ -257,12 +264,13 @@ export function installMisc(env) {
 			let u;
 			try {
 				u = e.resolve(String(url));
-			} catch {
-				throw domException(win, `Failed to execute '${m}' on 'History': A history state object with URL '${url}' cannot be created in a document with origin '${e.origin()}' and URL '${e.href()}'.`, 'SecurityError');
-			}
+			} catch {}
 			const cur = new URL(e.href());
-			if (u.origin !== cur.origin || (u.protocol !== 'http:' && u.protocol !== 'https:'))
-				throw domException(win, `Failed to execute '${m}' on 'History': A history state object with URL '${u.href}' cannot be created in a document with origin '${e.origin()}' and URL '${e.href()}'.`, 'SecurityError');
+			if (!u || u.origin !== cur.origin || (u.protocol !== 'http:' && u.protocol !== 'https:')) {
+				// Gecko's refusal names no URL: have it refuse one of its own
+				if (env.gecko) n.call(this, null, '', 'https://cross.invalid/');
+				throw domException(win, `Failed to execute '${m}' on 'History': A history state object with URL '${u?.href ?? url}' cannot be created in a document with origin '${e.origin()}' and URL '${e.href()}'.`, 'SecurityError');
+			}
 			return n.call(this, state, title, e.codec.encode(u));
 		});
 	}
@@ -301,7 +309,7 @@ export function installMisc(env) {
 				if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
 				if (u.origin === env.nativeOrigin) {
 					if (u.pathname.startsWith(env.base)) return; // ours
-					real = env.origin() + u.pathname + u.search + u.hash; // an escaped root-relative URL
+					real = env.origin() + u.href.slice(u.origin.length); // an escaped root-relative URL
 				} else real = u.href;
 			} catch {
 				return;
@@ -346,11 +354,114 @@ export function installMisc(env) {
 
 	installErrors(env);
 
+	// --- media session artwork: images the browser fetches by itself -------------
+	const MM = win.MediaMetadata;
+	if (MM && env.sub) {
+		const map = (list, fn) => (list === undefined || list === null ? list : Array.from(list, (a) => (a?.src === undefined ? a : { src: fn(a.src), sizes: a.sizes, type: a.type })));
+		construct(h, win, 'MediaMetadata', ([init], nt) => {
+			const args = init === undefined || init === null ? [] : [{ title: init.title, artist: init.artist, album: init.album, artwork: map(init.artwork, env.sub) ?? [] }];
+			return Reflect.construct(MM, args, nt);
+		});
+		accessor(
+			h,
+			MM.prototype,
+			'artwork',
+			function (g) {
+				return win.Object.freeze(map(g.call(this), env.unwrap));
+			},
+			function (s, v) {
+				s.call(this, map(v, env.sub));
+			},
+		);
+	}
+
 	// --- what timings and computed styles say about URLs ------------------------------
 	const PE = win.PerformanceEntry?.prototype;
-	if (PE) accessor(h, PE, 'name', function (g) {
-		return env.unwrap(g.call(this));
-	});
+	if (PE) {
+		// dynamo's own requests (the runtime, its synchronous questions) are not
+		// the page's: no listing shows them
+		const nName = Object.getOwnPropertyDescriptor(PE, 'name').get;
+		const own = `${env.nativeOrigin}${env.base}`;
+		const proxiedUrls = codec.full;
+		const asked = `${codec.full}!/`;
+		const ours = (e) => {
+			const n = nName.call(e);
+			return n.startsWith(own) && (!n.startsWith(proxiedUrls) || n.startsWith(asked));
+		};
+		const theirs = (list) => list.filter((e) => !ours(e));
+		for (const P of [win.Performance?.prototype, win.PerformanceObserverEntryList?.prototype]) {
+			if (!P) continue;
+			const nAll = P.getEntries;
+			const nByType = P.getEntriesByType;
+			method(h, P, 'getEntries', function (n) {
+				return theirs(n.call(this));
+			});
+			method(h, P, 'getEntriesByType', function (n, type) {
+				return theirs(n.call(this, type));
+			});
+			// by the name the page knows
+			method(h, P, 'getEntriesByName', function (n, name, type) {
+				if (name === undefined) return n.call(this);
+				const all = type === undefined ? nAll.call(this) : nByType.call(this, type);
+				return theirs(all).filter((e) => env.unwrap(nName.call(e)) === String(name));
+			});
+		}
+		accessor(h, PE, 'name', function (g) {
+			return env.unwrap(g.call(this));
+		});
+
+		// Everything is same-origin to the browser, so it tells all about every
+		// resource, and a worker's start besides. A page without a proxy learns
+		// next to nothing about another origin's (without Timing-Allow-Origin),
+		// and Turnstile sends what it learns about its own script home.
+		const HIDDEN = {
+			redirectStart: 0, redirectEnd: 0, domainLookupStart: 0, domainLookupEnd: 0, connectStart: 0, connectEnd: 0,
+			secureConnectionStart: 0, requestStart: 0, responseStart: 0, firstInterimResponseStart: 0, finalResponseHeadersStart: 0,
+			transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, nextHopProtocol: '', contentType: '', contentEncoding: '', deliveryType: '',
+		};
+		const foreign = (e) => {
+			try {
+				return new URL(env.unwrap(nName.call(e))).origin !== env.origin();
+			} catch {
+				return false;
+			}
+		};
+		const protocol = (e) => (env.unwrap(nName.call(e)).startsWith('https:') ? 'h2' : 'http/1.1');
+		const RT = win.PerformanceResourceTiming?.prototype;
+		if (RT) {
+			for (const [prop, value] of Object.entries(HIDDEN))
+				accessor(h, RT, prop, function (g) {
+					return foreign(this) ? value : g.call(this);
+				});
+			accessor(h, RT, 'fetchStart', function (g) {
+				return foreign(this) ? this.startTime : g.call(this);
+			});
+			accessor(h, RT, 'workerStart', function (g) {
+				g.call(this);
+				return 0;
+			});
+			// the engine names no protocol for what a service worker answered
+			accessor(h, RT, 'nextHopProtocol', function (g) {
+				return g.call(this) || (foreign(this) ? '' : protocol(this));
+			});
+		}
+		// toJSON reads past the getters
+		for (const iface of ['PerformanceEntry', 'PerformanceResourceTiming', 'PerformanceNavigationTiming']) {
+			const P = win[iface]?.prototype;
+			if (P && Object.hasOwn(P, 'toJSON'))
+				method(h, P, 'toJSON', function (n) {
+					const json = n.call(this);
+					if ('workerStart' in json) json.workerStart = 0;
+					if (json.entryType === 'resource' && foreign(this)) {
+						for (const k in HIDDEN) if (k in json) json[k] = HIDDEN[k];
+						json.fetchStart = json.startTime;
+						if (json.serverTiming) json.serverTiming = new win.Array();
+					} else if (json.nextHopProtocol === '') json.nextHopProtocol = protocol(this);
+					json.name = env.unwrap(json.name);
+					return json;
+				});
+		}
+	}
 	// computed styles answer named properties through an interceptor, with
 	// no accessor to hook: their URLs are fixed on the way out instead
 	const nGCS = win.getComputedStyle;
@@ -440,7 +551,8 @@ function installErrors(env) {
 	if (v8) {
 		// V8: format stacks as V8 does, with real URLs
 		let user;
-		const fmt = (err, frames) => {
+		const fmt = (err, all) => {
+			const frames = all.filter((f) => !h.ours(String(f)));
 			if (user) return user(err, frames);
 			let head;
 			try {
@@ -476,7 +588,50 @@ function installErrors(env) {
 	} else if (Object.getOwnPropertyDescriptor(E.prototype, 'stack')?.get) {
 		// Firefox, Safari: stack is an accessor on the prototype
 		accessor(h, E.prototype, 'stack', function (g) {
-			return env.unwrapAll(g.call(this));
+			return env.unwrapAll(h.clean(g.call(this)));
 		});
+	}
+	// a DOMException has its own, and error events name their script
+	const DP = win.DOMException?.prototype;
+	accessor(h, DP, 'stack', function (g) {
+		return env.unwrapAll(h.clean(g.call(this)));
+	});
+	// one a native threw into the runtime says it happened there: say where the
+	// page called from
+	const named = DP && Object.getOwnPropertyDescriptor(DP, 'filename')?.get;
+	for (const [prop, i] of [
+		['filename', 1],
+		['lineNumber', 2],
+		['columnNumber', 3],
+	])
+		accessor(h, DP, prop, function (g) {
+			const v = g.call(this);
+			if (!h.ours(named.call(this))) return prop === 'filename' ? env.unwrapAll(v) : v;
+			const at = h.top(this.stack)?.[i];
+			return prop === 'filename' ? (at ?? '') : Number(at ?? 0);
+		});
+	accessor(h, win.ErrorEvent?.prototype, 'filename', function (g) {
+		return env.unwrapAll(g.call(this));
+	});
+	// window.onerror gets the script's name as an argument
+	if (env.isWindow) {
+		const asSet = new WeakMap();
+		accessor(
+			h,
+			win,
+			'onerror',
+			function (g) {
+				const f = g.call(this);
+				return asSet.get(f) ?? f;
+			},
+			function (s, f) {
+				if (typeof f !== 'function') return s.call(this, f);
+				const wrapped = function (message, source, ...rest) {
+					return f.call(this, message, typeof source === 'string' ? env.unwrap(source) : source, ...rest);
+				};
+				asSet.set(wrapped, f);
+				s.call(this, wrapped);
+			},
+		);
 	}
 }

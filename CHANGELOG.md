@@ -3,6 +3,94 @@
 All notable changes to `dynamo-proxy`. Format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [semver](https://semver.org/) (0.x: minor releases may change behaviour).
 
+## [Unreleased]
+
+## [0.4.0] - 2026-12-22
+
+### Added
+
+- A documentation set in `docs/`: setup, page and server options, transports, deployment,
+  troubleshooting and architecture.
+
+### Removed
+
+- The `dynamo-proxy/path` export, which pointed at no file.
+
+### Changed
+
+- **Every computed member access is rewritten** (`x[k]`, not only `window[k]`). Obfuscated code reaches
+  `location` through variables and names it builds at run time, and read the proxy's address there.
+  This is what stopped Cloudflare's challenge page at "Unable to connect to the website". The rewriter is
+  about 9% slower on the benchmark corpus.
+- Under conduit, Cloudflare challenge traffic goes through the relay (see Limits in the README), and so
+  does an origin that refuses conduit a page but serves the relay one (eBay).
+- The service worker asks an open page for a conduit port when it needs one and checks that it is still
+  alive. `dist/conduit-bridge.js` is gone; its work is in `client.js`.
+
+### Fixed
+
+- A navigation could hang for ever once the page holding the conduit SharedWorker had gone, and a new
+  service worker could stay `waiting` for minutes, with `dy.ready` never resolving. A restarted service
+  worker silently fell back to the relay.
+- Under conduit, moving from one page to another could leave the next page's requests on the old
+  page's SharedWorker for 10 to 15 seconds, sent twice if it woke again.
+- Under conduit, the first request after an HTTP/1.1 server had dropped an idle connection hung for a
+  minute and failed: Epoxy keeps such a connection in its pool.
+- Turnstile reported "Browser not supported": the challenge frame forbids synchronous XHR, which the
+  runtime needs.
+- Behind curl-impersonate, `fetch()` and XHR carried a navigation's headers (`Sec-Fetch-User`,
+  `Upgrade-Insecure-Requests`, `Priority`), and `Cookie`, `Origin`, `Content-Type` and a page's own
+  headers went out after the last of the profile's: an order no browser sends.
+- Child frames of the page were sent as top-level documents (`Sec-Fetch-Dest: document`, `Lax` cookies
+  into cross-site frames).
+- A reload, a script's included, claimed a user's click (`Sec-Fetch-User: ?1`).
+- A page reading `.top` (`return a.top`) could get the real top window, the proxy's host page; BBC
+  News looped on it until the tab ran out of memory. `Reflect.get(window, 'top' | 'location')` and
+  their property descriptors gave the same away.
+- `<object>` and `<embed>` with a document inside reloaded for ever.
+- Any synchronous request from a worker (`XMLHttpRequest`, `importScripts`) hung in Firefox.
+- URLs that went to the real host: SVG `href.baseVal`, a style's text node `data`, Web Animations
+  keyframes and `FontFace` sources. `blob:` URLs broke in `@import`, `importScripts` and SVG images, and
+  `currentSrc` showed the proxy's. Module scripts from `blob:` URLs did not load, nor did their static
+  imports of other blobs.
+- Objects made from `Promise.prototype` threw inside hooked functions (Twitch loaded blank).
+- Strings given to a `<script>` or `<style>` through `append()`, `prepend()`, `after()`,
+  `insertAdjacentText()`, `nodeValue` and the like were not rewritten.
+- A page that wraps `XMLHttpRequest` could redirect or read the runtime's own requests (TikTok), and a
+  `<meta>` policy set through the `httpEquiv` property took effect.
+- SVG opened as a page or frame was not rewritten (its scripts no longer run); UTF-16 pages were
+  garbled; an empty `?` was dropped on the way upstream.
+- What a `blob:` worker fetched was sent as if typed into the address bar (`Sec-Fetch-Site: none`),
+  with no `Referer` or `Origin`: Turnstile's workers make such requests.
+- Behind curl-impersonate, every request of a Firefox carried a page load's HTTP/2 stream weight.
+- The `document.cookie` mirror never loaded or saved (it used the partitioned `localStorage`).
+- `performance` entries listed dynamo's own requests and proxy URLs, and told everything about
+  cross-origin resources.
+- Conduit WebSockets were not `instanceof WebSocket`; conduit requests had no `Accept-Language`.
+- Hooked functions such as `fetch` had a `.prototype`, and one realm's `Function.prototype.toString`
+  showed the source of another's hooks.
+- A page could tell it was proxied by reflection: hooked functions listed `name` before `length`,
+  replaced constructors listed `prototype` first and lost their statics (`EventSource.OPEN`) and their
+  `constructor` identity, `location`'s members had the wrong names, sources and order, a worker's hooks
+  were its own properties, and a frame's runtime globals showed to its parent's key listings.
+- `Function` and the other constructors dynamo stands in for accepted a prototype cycle
+  (`Object.setPrototypeOf(Function, Object.create(Function))`), which the engine refuses; walking the
+  chain it closed never ended.
+- `DOMException` stacks and error events named the proxied URL.
+- An error a native threw through one of dynamo's hooks listed the runtime's frames in its stack and
+  named `client.js` as its script, which is how anti-proxy checks (Turnstile's among them) find hooks.
+  Some hooks also skipped the native's brand check.
+- In Firefox, refusals the runtime makes itself (history, `postMessage`, `WebSocket`, `Location`,
+  `document.domain`) were worded as Chrome's, and another origin's frame answered `in`, key listings,
+  property descriptors and errors unlike a real one.
+- Markup and CSS: URLs that reached the browser unrewritten (SVG and MathML references, `image`, table
+  `background`, `image-set()`, escaped `url()`) and several parsing differences from browsers.
+- JavaScript: lexing errors that let a later `location` through, escaped names (`loc\u0061tion`),
+  destructuring from `window`, class fields and methods broken by renaming.
+- The two requests 0.3.0 could not account for: `<script src="data:…">` ran unrewritten (Reddit's
+  imported its error reporter from the real host, and read the proxy's `location`), and
+  `navigator.mediaSession` artwork named the real host (YouTube's thumbnails).
+
 ## [0.3.1] - 2026-12-21
 
 ### Added

@@ -1,6 +1,6 @@
 // Networking: what fetch/XHR responses say about their URL, WebSockets (the
 // one request kind a service worker never sees), workers, popups, WebRTC.
-import { KEY, accessor, method, domException } from './core.js';
+import { KEY, accessor, construct, method, domException, replace } from './core.js';
 
 export function installNet(env) {
 	const { win, h, codec, rw } = env;
@@ -57,7 +57,7 @@ export function installNet(env) {
 			if (m === 'GET' || m === 'HEAD' || req.body === null) return new win.Request(to, init);
 			return req.arrayBuffer().then((body) => new win.Request(to, { ...init, body }));
 		};
-		win.fetch = h.disguise(
+		replace(win, 'fetch', h.disguise(
 			function fetch(input, init) {
 				if (win.Request && input instanceof win.Request) {
 					const was = nReqUrl.call(input);
@@ -69,21 +69,14 @@ export function installNet(env) {
 				return nFetch.call(this, typeof input === 'string' || input instanceof win.URL ? env.sub(input) : input, init);
 			},
 			nFetch,
-		);
+		));
 		if (win.XMLHttpRequest)
 			method(h, win.XMLHttpRequest.prototype, 'open', function (n, m, url, ...rest) {
 				return n.call(this, m, env.sub(url), ...rest);
 			});
 		if (win.EventSource) {
 			const NE = win.EventSource;
-			const ES = function EventSource(url, o) {
-				if (!new.target) throw new win.TypeError("Failed to construct 'EventSource': Please use the 'new' operator.");
-				return Reflect.construct(NE, [env.sub(url), o], new.target);
-			};
-			h.disguise(ES, NE);
-			ES.prototype = NE.prototype;
-			Object.setPrototypeOf(ES, NE);
-			Object.defineProperty(win, 'EventSource', { value: ES, writable: true, configurable: true, enumerable: false });
+			construct(h, win, 'EventSource', ([url, o], nt) => Reflect.construct(NE, [env.sub(url), o], nt));
 		}
 	}
 
@@ -105,7 +98,7 @@ export function installNet(env) {
 				return false;
 			}
 		};
-		win.fetch = h.disguise(
+		replace(win, 'fetch', h.disguise(
 			function fetch(input, init) {
 				let mode = init?.mode;
 				let url = input;
@@ -130,7 +123,7 @@ export function installNet(env) {
 				});
 			},
 			nFetch2,
-		);
+		));
 		accessor(h, win.Response.prototype, 'type', function (g) {
 			if (opaqueSet.has(this)) return 'opaque';
 			if (corsSet.has(this)) return 'cors';
@@ -141,10 +134,8 @@ export function installNet(env) {
 	// a synchronous question to the service worker
 	const ask = (op, params) => {
 		try {
-			const x = new win.XMLHttpRequest();
-			x.open('GET', `${codec.full}!/${op}?${new URLSearchParams(params)}`, false);
-			x.send();
-			return x.status === 200 ? x.responseText : '';
+			const r = env.get(`${codec.full}!/${op}?${new URLSearchParams(params)}`);
+			return r.ok ? r.text : '';
 		} catch {
 			return '';
 		}
@@ -162,24 +153,21 @@ export function installNet(env) {
 			host = host.toLowerCase();
 			return directList.some((d) => (d.startsWith('*.') ? host.endsWith(d.slice(1)) : host === d));
 		};
-		const WS = function WebSocket(url, protocols) {
-			if (!new.target) throw new win.TypeError("Failed to construct 'WebSocket': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+		construct(h, win, 'WebSocket', ([url, protocols], nt) => {
 			let u;
+			// what a WebSocket does not take, the native one refuses in its own words
 			try {
 				u = new URL(String(url), env.baseHref());
 			} catch {
-				throw domException(win, `Failed to construct 'WebSocket': The URL '${url}' is invalid.`, 'SyntaxError');
+				return Reflect.construct(NWS, [String(url)], nt);
 			}
 			if (u.protocol === 'http:') u.protocol = 'ws:';
 			else if (u.protocol === 'https:') u.protocol = 'wss:';
-			if (u.protocol !== 'ws:' && u.protocol !== 'wss:')
-				throw domException(win, `Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol}' is not allowed.`, 'SyntaxError');
-			if (u.hash)
-				throw domException(win, `Failed to construct 'WebSocket': The URL contains a fragment identifier ('${u.hash}'). Fragment identifiers are not allowed in WebSocket URLs.`, 'SyntaxError');
+			if ((u.protocol !== 'ws:' && u.protocol !== 'wss:') || u.hash) return Reflect.construct(NWS, [u.href], nt);
 			// a host set up for direct WebSockets: the browser connects itself
 			// (its own TLS, the proxy's origin as Origin, no relay in between)
 			if (direct(u.hostname)) {
-				const ws = protocols === undefined ? Reflect.construct(NWS, [u.href], new.target) : Reflect.construct(NWS, [u.href, protocols], new.target);
+				const ws = protocols === undefined ? Reflect.construct(NWS, [u.href], nt) : Reflect.construct(NWS, [u.href, protocols], nt);
 				urls.set(ws, u.href);
 				return ws;
 			}
@@ -192,95 +180,190 @@ export function installNet(env) {
 					return env.cookieHeader(hu);
 				} catch { return ''; }
 			};
-			// conduit: Epoxy does TLS in WASM with a browser-like fingerprint
-			if (env.cfg?.conduit && self.__dynamoConduit) {
-				const co = env.origin();
-				const cookie = cookieFor(u);
-				const ws = self.__dynamoConduit.createWebSocket(u.href, protocols, {
-					'User-Agent': win.navigator.userAgent,
-					'Origin': co,
-					...(cookie ? { 'Cookie': cookie } : {}),
-				});
-				urls.set(ws, u.href);
-				return ws;
-			}
+			if (env.conduit) return conduitSocket(nt.prototype, u, protocols, cookieFor(u));
 			const o = env.origin();
 			const cookie = cookieFor(u);
 			const q = new URLSearchParams({ u: u.href, o });
 			if (cookie) q.set('c', cookie);
-			const ws = protocols === undefined ? Reflect.construct(NWS, [wsBase + q], new.target) : Reflect.construct(NWS, [wsBase + q, protocols], new.target);
+			const ws = protocols === undefined ? Reflect.construct(NWS, [wsBase + q], nt) : Reflect.construct(NWS, [wsBase + q, protocols], nt);
 			urls.set(ws, u.href);
 			return ws;
-		};
-		h.disguise(WS, NWS);
-		WS.prototype = NWS.prototype;
-		for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) Object.defineProperty(WS, k, { value: NWS[k], enumerable: true });
-		Object.setPrototypeOf(WS, Object.getPrototypeOf(NWS));
-		Object.defineProperty(NWS.prototype, 'constructor', { value: WS, writable: true, configurable: true });
-		Object.defineProperty(win, 'WebSocket', { value: WS, writable: true, configurable: true, enumerable: false });
+		});
 		accessor(h, NWS.prototype, 'url', function (g) {
 			return urls.get(this) ?? g.call(this);
 		});
 		env.wsUrl = (ws) => urls.get(ws);
+
+		// A conduit socket is an EventTarget wearing WebSocket.prototype, whose
+		// members answer for it: instanceof, the prototype chain and the absence
+		// of own properties are a WebSocket's.
+		const sockets = new WeakMap(); // socket -> state
+		const conduitSocket = (prototype, u, protocols, cookie) => {
+			const list = protocols === undefined ? [] : (Array.isArray(protocols) ? protocols : [protocols]).map(String);
+			// (throws: an invalid or repeated subprotocol)
+			if (list.some((p, i) => !/^[!#$%&'*+\-.^_`|~\dA-Za-z]+$/.test(p) || list.indexOf(p) !== i)) new NWS('wss://cross.invalid/', list);
+			const ws = new win.EventTarget();
+			Object.setPrototypeOf(ws, prototype);
+			const s = { url: u.href, state: 0, binaryType: 'blob', protocol: '', handlers: {}, tail: null, wire: null };
+			sockets.set(ws, s);
+			urls.set(ws, u.href);
+			const headers = { 'User-Agent': win.navigator.userAgent, Origin: env.origin() };
+			if (cookie) headers.Cookie = cookie;
+			s.wire = env.conduit.open(u.href, list, headers, ({ event, data, code, reason }) => {
+				if (event === 'open') {
+					if (s.state !== 0) return;
+					s.state = 1;
+					// Epoxy does not report the server's pick; it takes the first
+					s.protocol = list[0] ?? '';
+					ws.dispatchEvent(new win.Event('open'));
+				} else if (event === 'message') {
+					if (s.state !== 1) return;
+					if (typeof data !== 'string' && s.binaryType === 'blob') data = new win.Blob([data]);
+					ws.dispatchEvent(new win.MessageEvent('message', { data, origin: u.origin }));
+				} else if (event === 'error') {
+					ws.dispatchEvent(new win.Event('error'));
+				} else if (event === 'close') {
+					s.state = 3;
+					ws.dispatchEvent(new win.CloseEvent('close', { code, reason, wasClean: code !== 1006 }));
+				}
+			});
+			return ws;
+		};
+		for (const [prop, read] of [
+			['readyState', (s) => s.state],
+			['protocol', (s) => s.protocol],
+			['extensions', () => ''],
+			['bufferedAmount', () => 0],
+		])
+			accessor(h, NWS.prototype, prop, function (g) {
+				const s = sockets.get(this);
+				return s ? read(s) : g.call(this);
+			});
+		accessor(
+			h,
+			NWS.prototype,
+			'binaryType',
+			function (g) {
+				const s = sockets.get(this);
+				return s ? s.binaryType : g.call(this);
+			},
+			function (set, v) {
+				const s = sockets.get(this);
+				if (!s) set.call(this, v);
+				else if (v === 'blob' || v === 'arraybuffer') s.binaryType = v;
+			},
+		);
+		for (const type of ['open', 'error', 'close', 'message'])
+			accessor(
+				h,
+				NWS.prototype,
+				`on${type}`,
+				function (g) {
+					const s = sockets.get(this);
+					return s ? (s.handlers[type]?.fn ?? null) : g.call(this);
+				},
+				function (set, v) {
+					const s = sockets.get(this);
+					if (!s) return set.call(this, v);
+					let slot = s.handlers[type];
+					if (!slot) {
+						slot = s.handlers[type] = { fn: null };
+						this.addEventListener(type, (e) => slot.fn?.call(this, e));
+					}
+					slot.fn = typeof v === 'function' ? v : null;
+				},
+			);
+		method(h, NWS.prototype, 'send', function (native, data) {
+			const s = sockets.get(this);
+			if (!s) return native.call(this, data);
+			if (s.state === 0) throw domException(win, "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
+			if (s.state !== 1) return;
+			// what Epoxy takes: a string or an ArrayBuffer of its own
+			let wire = data;
+			if (data instanceof win.Blob) wire = data.arrayBuffer();
+			else if (ArrayBuffer.isView(data)) wire = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+			else if (data instanceof win.ArrayBuffer) wire = data.slice(0);
+			else wire = String(data);
+			// once a Blob is being read, later frames wait behind it
+			if (!s.tail && !(wire instanceof win.Promise)) return s.wire.send(wire);
+			const sent = (s.tail = (s.tail ?? win.Promise.resolve())
+				.then(() => wire)
+				.then((w) => {
+					s.wire.send(w);
+					if (s.tail === sent) s.tail = null;
+				}));
+		});
+		method(h, NWS.prototype, 'close', function (native, ...args) {
+			const s = sockets.get(this);
+			if (!s) return native.call(this, ...args);
+			const [code, reason] = args;
+			if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999))
+				throw domException(win, `Failed to execute 'close' on 'WebSocket': The code must be either 1000, or between 3000 and 4999. ${code} is neither.`, 'InvalidAccessError');
+			if (s.state >= 2) return;
+			s.state = 2;
+			const end = () => s.wire.close(code, reason);
+			if (s.tail) s.tail.then(end);
+			else end();
+		});
 	}
 
 	// --- workers ------------------------------------------------------------------
-	const syncText = (url) => {
-		const x = new win.XMLHttpRequest();
-		x.open('GET', url, false);
-		x.send();
-		return x.responseText;
-	};
+	// (a blob with no type is taken for XML, and the failure logged)
+	const syncText = (url) => env.get(url, 'text/plain;charset=utf-8').text;
 	const workerUrl = (url, kind) => {
 		const s = env.blobIn(String(url));
 		let u;
 		try {
 			u = new URL(s, env.baseHref());
 		} catch {
-			throw domException(win, `Failed to construct '${kind}': The URL '${s}' is invalid.`, 'SyntaxError');
+			return s; // the native constructor refuses it
 		}
 		if (u.protocol === 'blob:' || u.protocol === 'data:') {
 			// code the service worker never sees: wrap it here
 			const code = syncText(u.href);
 			const cfg = { ...env.cfg, u: env.blobOut(u.href), w: 1, c: '', ck: env.cookies?.jar.dump() ?? [], o: u.protocol === 'data:' ? 'null' : env.origin(), base: env.baseHref() };
 			const runtime = syncText(env.cfg.s ?? `${env.nativeOrigin}${env.base}client.js`);
+			// rl: the lines the runtime takes, to tell its frames from the code's
+			cfg.rl = runtime.split('\n').length;
 			const blob = new win.Blob([`self.$dy$cfg=${JSON.stringify(cfg)};${runtime}\n${rw.js(code)}`], { type: 'text/javascript' });
-			return env.blobIn(win.URL.createObjectURL(blob));
+			const made = env.blobIn(win.URL.createObjectURL(blob));
+			// all the service worker sees of what this worker fetches is that
+			// URL: whose it is (a page's worker starting one can not say). Its
+			// referrer is the origin in Gecko, nothing in Chrome
+			env.swc?.postMessage({ dy: 'worker', blob: made, url: env.gecko && cfg.o !== 'null' ? `${cfg.o}/` : '', origin: cfg.o });
+			return made;
 		}
 		if (u.protocol !== 'http:' && u.protocol !== 'https:') return s;
-		if (u.origin !== env.origin())
+		if (u.origin !== env.origin()) {
+			// Gecko throws nothing here: the worker fails to load, with an error event
+			if (env.gecko) return codec.encode(new URL('https://cross.invalid/'));
 			throw domException(win, `Failed to construct '${kind}': Script at '${u.href}' cannot be accessed from origin '${env.origin()}'.`, 'SecurityError');
+		}
 		return codec.encode(u);
 	};
 	for (const kind of ['Worker', 'SharedWorker']) {
 		const NW = win[kind];
 		if (!NW) continue;
-		const W = {
-			[kind]: function (url, opts) {
-				if (!new.target) throw new win.TypeError(`Failed to construct '${kind}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.`);
-				const args = [workerUrl(url, kind)];
-				if (opts !== undefined) args.push(opts);
-				return Reflect.construct(NW, args, new.target);
-			},
-		}[kind];
-		h.disguise(W, NW);
-		W.prototype = NW.prototype;
-		Object.setPrototypeOf(W, Object.getPrototypeOf(NW));
-		Object.defineProperty(NW.prototype, 'constructor', { value: W, writable: true, configurable: true });
-		Object.defineProperty(win, kind, { value: W, writable: true, configurable: true, enumerable: false });
+		construct(h, win, kind, ([url, opts], nt) => {
+			const args = [workerUrl(url, kind)];
+			if (opts !== undefined) args.push(opts);
+			return Reflect.construct(NW, args, nt);
+		});
 	}
 	if (!env.isWindow && win.importScripts) {
 		const nImport = win.importScripts;
-		win.importScripts = h.disguise(function importScripts(...urls) {
+		replace(win, 'importScripts', h.disguise(function importScripts(...urls) {
 			return nImport.apply(this, urls.map((u) => {
 				try {
-					const r = new URL(String(u), env.href());
+					// (a blob: one loads unseen by the worker: a rewritten copy)
+					const r = new URL(env.blobIn(String(u)), env.href());
+					if (r.protocol === 'blob:') return env.blobScript(r.href);
 					return r.protocol === 'http:' || r.protocol === 'https:' ? codec.encode(r) : u;
 				} catch {
 					return u;
 				}
 			}));
-		}, nImport);
+		}, nImport));
 	}
 
 	// --- service workers: never the real one --------------------------------------
@@ -359,8 +442,11 @@ export function installNet(env) {
 				addEventListener: { value: () => {} },
 				removeEventListener: { value: () => {} },
 			});
+			const nSW = Object.getOwnPropertyDescriptor(NavP, 'serviceWorker').get;
 			Object.defineProperty(NavP, 'serviceWorker', {
-				get: h.disguise(() => container, Object.getOwnPropertyDescriptor(NavP, 'serviceWorker').get),
+				get: h.disguise(function () {
+					return this instanceof win.Navigator ? container : nSW.call(this);
+				}, nSW),
 				enumerable: true,
 				configurable: true,
 			});
@@ -401,11 +487,9 @@ export function installNet(env) {
 		let servers = [];
 		let ttl = 60e3;
 		try {
-			const x = new win.XMLHttpRequest();
-			x.open('GET', `${env.nativeOrigin}${env.cfg.b}rtc`, false);
-			x.send();
-			if (x.status === 200) {
-				servers = JSON.parse(x.responseText).iceServers ?? [];
+			const r = env.get(`${env.nativeOrigin}${env.cfg.b}rtc`);
+			if (r.ok) {
+				servers = JSON.parse(r.text).iceServers ?? [];
 				if (servers.length) ttl = 6 * 3600e3;
 			}
 		} catch {}
@@ -445,22 +529,17 @@ export function installNet(env) {
 	for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) {
 		const N = win[name];
 		if (!N) continue;
-		let R = rtcBuilt.get(N);
-		if (!R) {
-			R = {
-				[N.name]: function (...a) {
-					if (!new.target) throw new win.TypeError(`Failed to construct '${N.name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.`);
-					const [cfg, ...rest] = a;
-					const pc = Reflect.construct(N, [fenced(cfg), ...rest], new.target);
+		const R = rtcBuilt.get(N);
+		if (R) Object.defineProperty(win, name, { value: R, writable: true, configurable: true, enumerable: false });
+		else {
+			rtcBuilt.set(
+				N,
+				construct(h, win, name, ([cfg, ...rest], nt) => {
+					const pc = Reflect.construct(N, [fenced(cfg), ...rest], nt);
 					asked.set(pc, askedOf(cfg));
 					return pc;
-				},
-			}[N.name];
-			h.disguise(R, N);
-			Object.defineProperty(R, 'prototype', { value: N.prototype, writable: false });
-			try {
-				Object.defineProperty(N.prototype, 'constructor', { value: R, writable: true, configurable: true });
-			} catch {}
+				}),
+			);
 			method(h, N.prototype, 'setConfiguration', function (n, ...a) {
 				if (a.length === 0) return n.call(this);
 				const r = n.call(this, fenced(a[0]));
@@ -476,26 +555,12 @@ export function installNet(env) {
 				}
 				return c;
 			});
-			if (typeof N.generateCertificate === 'function') {
-				const gen = N.generateCertificate;
-				Object.defineProperty(R, 'generateCertificate', { value: h.disguise(function generateCertificate(...a) { return Reflect.apply(gen, N, a); }, gen), writable: true, configurable: true, enumerable: true });
-			}
-			rtcBuilt.set(N, R);
 		}
-		Object.defineProperty(win, name, { value: R, writable: true, configurable: true, enumerable: false });
 	}
-	if (win.WebTransport) {
-		const N = win.WebTransport;
-		const T = function WebTransport() {
+	if (win.WebTransport)
+		construct(h, win, 'WebTransport', () => {
 			throw domException(win, 'WebTransport is not available through this proxy.', 'NotSupportedError');
-		};
-		h.disguise(T, N);
-		Object.defineProperty(T, 'prototype', { value: N.prototype, writable: false });
-		try {
-			Object.defineProperty(N.prototype, 'constructor', { value: T, writable: true, configurable: true });
-		} catch {}
-		Object.defineProperty(win, 'WebTransport', { value: T, writable: true, configurable: true, enumerable: false });
-	}
+		});
 
 	if (!env.isWindow) return;
 

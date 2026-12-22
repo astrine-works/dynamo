@@ -1,6 +1,6 @@
 {
 	"name": "dynamo-proxy",
-	"version": "0.3.1",
+	"version": "0.4.0",
 	"description": "A tiny, fast, high-fidelity service-worker web proxy engine.",
 	"type": "module",
 	"license": "MIT",
@@ -9,13 +9,13 @@
 		".": "./server/index.js",
 		"./server": "./server/index.js",
 		"./rewriter": "./src/shared/js.js",
-		"./html": "./src/shared/html.js",
-		"./path": "./server/path.js"
+		"./html": "./src/shared/html.js"
 	},
 	"files": [
 		"dist",
 		"server",
-		"src"
+		"src",
+		"docs/*.md"
 	],
 	"scripts": {
 		"build": "node build.js",

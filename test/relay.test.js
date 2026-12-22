@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, get as httpGet } from 'node:http';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { dynamo } from '../server/index.js';
@@ -66,4 +66,41 @@ test('private addresses are refused by default', async () => {
 	assert.equal(r.status, 403);
 	dy.close();
 	proxy.close();
+});
+
+// <object> and <embed> never reach a service worker: answering them with the
+// page that registers one and reloads looped for ever
+test('a document for object or embed is served inert, not the register-and-reload page', async (t) => {
+	const upstream = createServer((req, res) => {
+		res.writeHead(200, { 'content-type': 'text/html' });
+		res.end('<!doctype html><a href="http://other.example/x">x</a><img src="/i.png"><p>inside</p>');
+	});
+	const up = await listen(upstream);
+	const dy = dynamo({ allowPrivate: true });
+	const proxy = createServer((req, res) => dy.handle(req, res) || res.writeHead(404).end());
+	const port = await listen(proxy);
+	t.after(() => {
+		dy.close();
+		for (const s of [proxy, upstream]) {
+			s.closeAllConnections();
+			s.close();
+		}
+	});
+	// (fetch() writes Sec-Fetch-Mode itself)
+	const get = (dest) =>
+		new Promise((resolve, reject) => {
+			httpGet(`http://127.0.0.1:${port}/dynamo/~/http:127.0.0.1:${up}/`, { headers: { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': dest } }, (res) => {
+				let text = '';
+				res.setEncoding('utf8').on('data', (d) => (text += d)).on('end', () => resolve({ headers: res.headers, text }));
+			}).on('error', reject);
+		});
+	assert.match((await get('document')).text, /serviceWorker\.register/);
+	for (const dest of ['object', 'embed']) {
+		const r = await get(dest);
+		const html = r.text;
+		assert.match(html, /<p>inside<\/p>/, dest);
+		assert.doesNotMatch(html, /serviceWorker|href="http:\/\/other|dynamo\.invalid/, dest);
+		assert.match(html, /href="\/dynamo\/~\/http:other\.example\/x"/, dest);
+		assert.match(r.headers['content-security-policy'], /script-src 'none'/, dest);
+	}
 });

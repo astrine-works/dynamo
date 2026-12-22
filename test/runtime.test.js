@@ -13,7 +13,7 @@ import { rewriteJs } from '../src/shared/js.js';
 const bundle = (
 	await build({
 		stdin: {
-			contents: "export { installGlobals } from './src/client/location.js'; export { KEY, realm } from './src/client/core.js';",
+			contents: "export { installGlobals } from './src/client/location.js'; export { KEY, construct, realm } from './src/client/core.js';",
 			resolveDir: new URL('..', import.meta.url).pathname,
 		},
 		bundle: true,
@@ -36,7 +36,7 @@ function native() {
 function proxied() {
 	const ctx = vm.createContext({});
 	const win = vm.runInContext(`var window = globalThis, self = globalThis, top = "${LEAK}", location = "${LEAK}"; globalThis`, ctx);
-	const { installGlobals, KEY, realm } = vm.runInContext(`${bundle}; var r = __dy; delete globalThis.__dy; r`, ctx);
+	const { installGlobals, KEY, construct, realm } = vm.runInContext(`${bundle}; var r = __dy; delete globalThis.__dy; r`, ctx);
 	vm.runInContext('delete globalThis.r', ctx);
 	const nativeEval = win.eval;
 	const env = {
@@ -58,6 +58,10 @@ function proxied() {
 	const run = (body) => vm.runInContext(rewriteJs(`(function () { ${body} })()`), ctx);
 	run.env = env;
 	run.ctx = ctx;
+	run.construct = (name) => {
+		const N = win[name];
+		construct(env.h, win, name, (args, nt) => Reflect.construct(N, args, nt));
+	};
 	return run;
 }
 
@@ -184,6 +188,35 @@ test('known limits are still limits', () => {
 		}
 		assert.notEqual(got, want, name);
 	}
+});
+
+// Turnstile's lie detector tries both of these; either one, got wrong, froze
+// its frame for ever
+test('a hooked function hands back a prototype cycle closed through a Proxy', () => {
+	const p = proxied();
+	const body = '(function () { const t = function () {}; const x = new Proxy(t, {}); return Object.setPrototypeOf(x, Object.create(x)) === x })()';
+	assert.equal(vm.runInContext(rewriteJs(body), p.ctx, { timeout: 2000 }), true);
+});
+
+// Twitch went blank: its transpiled Promise subclass makes and reads such objects
+test('a hooked function hands back objects that only look like promises', () => {
+	const got = proxied()(`const o = Object.create(Promise.prototype);
+		class Sub extends Promise {}
+		const proto = Object.getPrototypeOf(new Sub(() => {}));
+		const real = Promise.resolve(1);
+		return [Object.getPrototypeOf(o) === Promise.prototype, proto === Sub.prototype, Object.setPrototypeOf(real, Promise.prototype) === real, Object.setPrototypeOf(o, Promise.prototype) === o]`);
+	assert.equal(JSON.stringify(got), '[true,true,true,true]');
+});
+
+test('a constructor a Proxy stands in for still refuses a prototype cycle', () => {
+	const p = proxied();
+	p.construct('Map');
+	const got = p(`const r = [];
+		for (const f of [() => Object.setPrototypeOf(Map, Object.create(Map)), () => { Map.__proto__ = Object.create(Map) }])
+			try { f(); r.push('accepted') } catch (e) { r.push(e.name) }
+		r.push(Reflect.setPrototypeOf(Map, Object.create(Map)), Object.getPrototypeOf(Map) === Function.prototype);
+		return JSON.stringify(r)`);
+	assert.equal(got, '["TypeError","TypeError",false,true]');
 });
 
 test('a hidden prototype is null to every realm that has met it', () => {

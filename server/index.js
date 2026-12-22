@@ -26,8 +26,9 @@ import { createHash } from 'node:crypto';
 import { join, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCodec } from '../src/shared/url.js';
+import { createRewriter } from '../src/shared/rewrite.js';
 import { acceptWebSocket, serveMux } from './mux.js';
-import { createUpstream } from './upstream.js';
+import { createUpstream, requestPath } from './upstream.js';
 import { createImpersonating } from './impersonate.js';
 import { serveWisp } from './wisp.js';
 import { startTurn } from './turn.js';
@@ -223,7 +224,34 @@ export function dynamo(opts = {}) {
 		res.end(message);
 	}
 
-	function relay(req, res, target, direct = false) {
+	// A markup document for <object> or <embed>: no service worker sees these
+	// requests, so no runtime can stand guard in them. Its URLs are rewritten
+	// here, and nothing in it may run or load from anywhere but the proxy.
+	const INERT_CSP = "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline' data:; script-src 'none'";
+	function inertDocument(r, res, url, type, headers) {
+		let decoder;
+		try {
+			decoder = new TextDecoder(/;\s*charset=["']?([^;"'\s]+)/i.exec(type)?.[1] ?? 'utf-8');
+		} catch {
+			decoder = new TextDecoder();
+		}
+		const rw = createRewriter(codecFor('plain'), { full: true });
+		const doc = rw.document(url.href, { inject: '', full: true, xml: /xml/i.test(type) });
+		// (URLs come out on the codec's stand-in origin: path form is the proxy's)
+		const put = (s) => s && res.write(s.replace(/(?:http:)?\/\/dynamo\.invalid(?=\/)/g, ''));
+		delete headers['content-length'];
+		headers['content-type'] = `${type.split(';', 1)[0]}; charset=utf-8`;
+		headers['content-security-policy'] = INERT_CSP;
+		res.writeHead(r.statusCode, headers);
+		r.on('data', (chunk) => put(doc.write(decoder.decode(chunk, { stream: true }))));
+		r.on('end', () => {
+			put(doc.write(decoder.decode()) + doc.end());
+			res.end();
+		});
+		r.on('error', () => res.destroy());
+	}
+
+	function relay(req, res, target, direct = false, inert = false) {
 		let url;
 		try {
 			url = new URL(target);
@@ -255,7 +283,8 @@ export function dynamo(opts = {}) {
 		if (!headers['user-agent'] && req.headers['user-agent']) headers['user-agent'] = req.headers['user-agent'];
 		if (!headers['accept-language'] && req.headers['accept-language'])
 			headers['accept-language'] = req.headers['accept-language'];
-		headers['accept-encoding'] = req.headers['accept-encoding'] || 'gzip, deflate, br';
+		// (what is rewritten here has to arrive as text)
+		headers['accept-encoding'] = inert ? 'identity' : req.headers['accept-encoding'] || 'gzip, deflate, br';
 		// the browser revalidating its cached copy of this relay response
 		const browserConditional = !!(req.headers['if-none-match'] || req.headers['if-modified-since']);
 		if (req.headers['if-none-match']) headers['if-none-match'] = req.headers['if-none-match'];
@@ -307,6 +336,8 @@ export function dynamo(opts = {}) {
 				delete out['x-dy-h'];
 				delete out['x-dy-st'];
 			}
+			const type = r.headers['content-type'] ?? '';
+			if (inert && code === 200 && req.method === 'GET' && /(?:html|xml)/i.test(type)) return inertDocument(r, res, url, type, out);
 			// a HEAD's or a 204/304's body is empty; keep content-length honest
 			try {
 				res.writeHead(code, out);
@@ -397,7 +428,7 @@ export function dynamo(opts = {}) {
 		const up = (secure ? httpsRequest : httpRequest)({
 			host: url.hostname.replace(/^\[|\]$/g, ''),
 			port: url.port || (secure ? 443 : 80),
-			path: url.pathname + url.search,
+			path: requestPath(url),
 			headers,
 			lookup,
 			servername: isIP(url.hostname) ? undefined : url.hostname,
@@ -463,7 +494,10 @@ export function dynamo(opts = {}) {
 			// a proxied URL the service worker did not answer: a document
 			// opened before the worker was installed, or a request from a
 			// context it does not control (about:blank, srcdoc, blob:)
-			if (req.headers['sec-fetch-mode'] === 'navigate') {
+			// (<object> and <embed> never reach a service worker: a page that
+			// registers one and reloads would reload for ever)
+			const embedded = req.headers['sec-fetch-dest'] === 'object' || req.headers['sec-fetch-dest'] === 'embed';
+			if (req.headers['sec-fetch-mode'] === 'navigate' && !embedded) {
 				res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
 				res.end(
 					`<!doctype html><meta charset="utf-8"><title>Loading…</title><script>navigator.serviceWorker.register(${JSON.stringify(`${base}sw.js`)},{scope:${JSON.stringify(prefix)}}).then(()=>navigator.serviceWorker.ready).then(()=>location.reload())</script>`,
@@ -476,7 +510,7 @@ export function dynamo(opts = {}) {
 				res.writeHead(404).end();
 				return true;
 			}
-			relay(req, res, real, true);
+			relay(req, res, real, true, embedded);
 			return true;
 		}
 		if (req.method === 'GET' || req.method === 'HEAD') return serveFile(req, res, name, q !== -1 && u.includes('v=', q));

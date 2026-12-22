@@ -5,28 +5,87 @@
 // All pages and the SW share one EpoxyClient instance through this worker.
 
 let client = null;
+let connect = null;
 let epoxyModule = null;
-let ready = false;
-let initPromise = null;
-const pending = [];
+// resolves once Epoxy is loaded; a failed start is tried again by the next init
+let starting = null;
+
+// Epoxy 2 keeps an HTTP/1.1 connection pooled after the far end has closed it,
+// and sends nothing for the next request it gives that connection, which then
+// waits a minute and fails. The wisp socket says which host lost a connection:
+// that host's next request gets a client of its own, with an empty pool.
+const stale = new Set(); // host:port
+const own = new Map(); // host:port -> client
+
+function watchStreams() {
+	const [CONNECT, CLOSE] = [1, 4];
+	const view = (d) => (ArrayBuffer.isView(d) ? new DataView(d.buffer, d.byteOffset, d.byteLength) : new DataView(d));
+	const utf8 = new TextDecoder();
+	self.WebSocket = class extends self.WebSocket {
+		#hosts = new Map(); // stream id -> host:port
+
+		constructor(...args) {
+			super(...args);
+			this.addEventListener('message', ({ data }) => {
+				if (!(data instanceof ArrayBuffer) || data.byteLength < 5 || view(data).getUint8(0) !== CLOSE) return;
+				const id = view(data).getUint32(1, true);
+				const host = this.#hosts.get(id);
+				if (this.#hosts.delete(id)) stale.add(host);
+			});
+		}
+
+		send(data) {
+			if (typeof data !== 'string') {
+				const v = view(data);
+				const type = v.getUint8(0);
+				// CONNECT: type, stream id, stream type, port, hostname
+				if (type === CONNECT) this.#hosts.set(v.getUint32(1, true), `${utf8.decode(new Uint8Array(v.buffer, v.byteOffset + 8, v.byteLength - 8))}:${v.getUint16(6, true)}`);
+				else if (type === CLOSE) this.#hosts.delete(v.getUint32(1, true));
+			}
+			super.send(data);
+		}
+	};
+}
+
+function clientFor(url) {
+	const u = new URL(url);
+	const host = `${u.hostname.replace(/^\[|\]$/g, '')}:${u.port || (u.protocol === 'http:' || u.protocol === 'ws:' ? 80 : 443)}`;
+	if (stale.delete(host)) {
+		// (the one it had is collected once nothing is running on it)
+		own.delete(host);
+		own.set(host, connect());
+		// each holds a socket: the oldest goes, and its host starts over
+		if (own.size > 32) {
+			const [oldest] = own.keys();
+			own.delete(oldest);
+			stale.add(oldest);
+		}
+	}
+	return own.get(host) ?? client;
+}
 
 async function init(config) {
 	const epoxy = await import(config.module || '@mercuryworkshop/epoxy-tls/epoxy-bundled');
 	await epoxy.default();
+	if (!epoxyModule) watchStreams();
 	epoxyModule = epoxy;
-	const opts = new epoxy.EpoxyClientOptions();
-	opts.wisp_v2 = true;
-	if (typeof navigator !== 'undefined') opts.user_agent = navigator.userAgent;
-	client = new epoxy.EpoxyClient(config.wisp, opts);
-	ready = true;
-	for (const fn of pending) fn();
-	pending.length = 0;
+	connect = () => {
+		const opts = new epoxy.EpoxyClientOptions();
+		opts.wisp_v2 = true;
+		if (typeof navigator !== 'undefined') opts.user_agent = navigator.userAgent;
+		return new epoxy.EpoxyClient(config.wisp, opts);
+	};
+	client = connect();
 }
 
-function whenReady(fn) {
-	if (ready) fn();
-	else pending.push(fn);
-}
+// what a browser's network stack adds to every request, and a service worker
+// therefore never sees: a request without it is nobody's browser
+const acceptLanguage = (() => {
+	const list = typeof navigator !== 'undefined' ? (navigator.languages ?? []) : [];
+	const firefox = typeof navigator !== 'undefined' && /\bFirefox\//.test(navigator.userAgent);
+	const step = firefox ? 1 / list.length : 0.1;
+	return list.map((l, i) => (i === 0 ? l : `${l};q=${Math.max(0.1, 1 - i * step).toFixed(1)}`)).join(',');
+})();
 
 // response bodies being streamed to a port, by request id: cancel() them
 const portFetches = new WeakMap();
@@ -45,13 +104,18 @@ function getSockets(port) {
 
 function handleMessage(port, msg) {
 	if (msg.type === 'init') {
-		if (!initPromise) {
-			initPromise = init(msg.config).catch((e) => {
-				initPromise = null;
+		if (!starting) {
+			starting = init(msg.config);
+			starting.catch((e) => {
+				starting = null;
 				port.postMessage({ type: 'error', error: String(e) });
 			});
 		}
-		whenReady(() => port.postMessage({ type: 'ready' }));
+		return;
+	}
+
+	if (msg.type === 'ping') {
+		port.postMessage({ type: 'pong' });
 		return;
 	}
 
@@ -63,14 +127,16 @@ function handleMessage(port, msg) {
 	}
 
 	if (msg.type === 'fetch') {
-		whenReady(async () => {
+		(async () => {
 			const id = msg.id;
 			const fetches = getFetches(port);
 			let sent = false;
 			try {
+				await starting;
 				const headers = {};
 				if (msg.headers) for (const [k, v] of msg.headers) headers[k] = v;
-				const res = await client.fetch(msg.url, {
+				if (acceptLanguage) headers['accept-language'] ??= acceptLanguage;
+				const res = await clientFor(msg.url).fetch(msg.url, {
 					method: msg.method || 'GET',
 					headers,
 					body: msg.body ?? undefined,
@@ -106,7 +172,7 @@ function handleMessage(port, msg) {
 				// a cancelled stream is not an error anyone is waiting on
 				if (fetches.delete(id) || !sent) port.postMessage({ type: sent ? 'fetch-error' : 'fetch-res', id, error: String(e) });
 			}
-		});
+		})();
 		return;
 	}
 
@@ -118,9 +184,10 @@ function handleMessage(port, msg) {
 	}
 
 	if (msg.type === 'ws-open') {
-		whenReady(async () => {
+		(async () => {
 			const id = msg.id;
 			try {
+				await starting;
 				const handlers = new epoxyModule.EpoxyHandlers(
 					() => port.postMessage({ type: 'ws-event', id, event: 'open' }),
 					(code, reason) => {
@@ -141,13 +208,13 @@ function handleMessage(port, msg) {
 				);
 				const headers = {};
 				if (msg.headers) for (const [k, v] of Object.entries(msg.headers)) headers[k] = v;
-				const ws = await client.connect_websocket(handlers, msg.url, msg.protocols || [], headers);
+				const ws = await clientFor(msg.url).connect_websocket(handlers, msg.url, msg.protocols || [], headers);
 				getSockets(port).set(id, ws);
 			} catch (e) {
 				port.postMessage({ type: 'ws-event', id, event: 'error', error: String(e) });
 				port.postMessage({ type: 'ws-event', id, event: 'close', code: 1006, reason: String(e) });
 			}
-		});
+		})();
 		return;
 	}
 

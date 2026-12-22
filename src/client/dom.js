@@ -1,11 +1,11 @@
 // The DOM: URL reflection, navigation attributes, markup sinks, script text,
 // documents and frames.
-import { refresh, SANDBOX_MARK, srcset, css } from '../shared/html.js';
-import { CSS_URL_PROPS, KEY, accessor, method, domException } from './core.js';
+import { refresh, SANDBOX_MARK, srcset, css, dataScript } from '../shared/html.js';
+import { CSS_URL_PROPS, KEY, accessor, construct, method, domException } from './core.js';
 
 // navigation attributes (written in proxy form, read back as written)
 const NAV = {
-	a: ['href'],
+	a: ['href', 'xlink:href'],
 	area: ['href'],
 	base: ['href'],
 	form: ['action'],
@@ -27,10 +27,21 @@ const SUB = {
 	track: ['src'],
 	input: ['src'],
 	link: ['href', 'imagesrcset'],
-	image: ['href'],
-	use: ['href'],
+	image: ['href', 'xlink:href'],
+	use: ['href', 'xlink:href'],
+	feImage: ['href', 'xlink:href'],
 	body: ['background'],
+	table: ['background'],
+	thead: ['background'],
+	tbody: ['background'],
+	tfoot: ['background'],
+	tr: ['background'],
+	td: ['background'],
+	th: ['background'],
 };
+// SVG presentation attributes that may name a url()
+const PAINT = new Set(['fill', 'stroke', 'filter', 'clip-path', 'mask', 'marker', 'marker-start', 'marker-mid', 'marker-end', 'cursor']);
+const SVG_NS = 'http://www.w3.org/2000/svg';
 
 export function installDom(env) {
 	const { win, h, rw, codec } = env;
@@ -84,13 +95,10 @@ export function installDom(env) {
 		const known = blobs.get(url);
 		if (known) return known;
 		try {
-			const x = new win.XMLHttpRequest();
-			x.open('GET', url, false);
-			x.send();
-			const type = x.getResponseHeader('content-type') ?? '';
+			const { type, text } = env.get(env.blobIn(url));
 			if (!/html|xml/i.test(type)) return url;
 			const r = rw.document(url, { inject: injectTag({ u: 'about:blank', base: env.baseHref(), r: env.href() }), full: true });
-			const html = r.write(x.responseText) + r.end();
+			const html = r.write(text) + r.end();
 			const out = env.blobIn(win.URL.createObjectURL(new win.Blob([html], { type })));
 			blobs.set(url, out);
 			return out;
@@ -132,8 +140,9 @@ export function installDom(env) {
 	// document's base is not ours and every URL is made absolute.
 	const subUrl = (u) => (env.controlled ? (rw.nav(u, env.baseHref(), 'sub') ?? String(u)) : env.sub(u));
 	const unSub = (u) => rw.unnav(u, origin());
-	const subCss = (v) => (typeof v === 'string' ? css(v, subUrl) : v);
-	const unCss = (v) => (typeof v === 'string' && v.indexOf(codec.prefix) !== -1 ? css(v, unSub) : v);
+	// (blob: URLs too, whose real origin the page never sees: blob.js)
+	const subCss = (v) => (typeof v === 'string' ? css(env.blobInAll(v), subUrl) : v);
+	const unCss = (v) => (typeof v === 'string' ? env.blobOutAll(v.indexOf(codec.prefix) !== -1 ? css(v, unSub) : v) : v);
 	env.subCss = subCss;
 
 	/** an attribute's value on the way in */
@@ -156,8 +165,9 @@ export function installDom(env) {
 			return refresh(String(value), (u) => rw.nav(u, env.baseHref()));
 		if (tag === 'meta' && n === 'http-equiv' && /content-security-policy/i.test(String(value))) return 'x-dy-csp';
 		if (tag === 'script' && n === 'integrity') return '';
+		if (tag === 'script' && n === 'src') return dataScript(String(value), rw.js) ?? subUrl(value);
 		if (SUB[tag]?.includes(n)) return n === 'srcset' || n === 'imagesrcset' ? srcset(String(value), subUrl) : subUrl(value);
-		if (n === 'style') return css(String(value), subUrl);
+		if (n === 'style' || (PAINT.has(n) && el.namespaceURI === SVG_NS)) return css(String(value), subUrl);
 		if (tag === 'link' && n === 'integrity') return '';
 		return value;
 	};
@@ -175,8 +185,9 @@ export function installDom(env) {
 		}
 		if (n === 'sandbox' || n === 'srcdoc' || n === 'ping') return unHtml(value);
 		if (tag === 'meta' && n === 'content') return refresh(value, (u) => rw.unnav(u, origin()));
+		if (tag === 'script' && n === 'src') return dataScript(value, rw.unjs) ?? unSub(value);
 		if (SUB[tag]?.includes(n)) return n === 'srcset' || n === 'imagesrcset' ? srcset(value, unSub) : unSub(value);
-		if (n === 'style') return unCss(value);
+		if (n === 'style' || (PAINT.has(n) && el.namespaceURI === SVG_NS)) return unCss(value);
 		return value;
 	};
 	env.attrIn = attrIn;
@@ -200,8 +211,8 @@ export function installDom(env) {
 		};
 		const store = (el, list) => nSetAttr.call(el, 'sandbox', attrIn(el, 'sandbox', list.join(' ')));
 		const check = (t) => {
-			if (t === '') throw domException(win, "Failed to execute 'add' on 'DOMTokenList': The token provided must not be empty.", 'SyntaxError');
-			if (/[ \t\n\f\r]/.test(t)) throw domException(win, `Failed to execute 'add' on 'DOMTokenList': The token provided ('${t}') contains HTML space characters, which are not valid in tokens.`, 'InvalidCharacterError');
+			// what no token list takes: one of the engine's own refuses it
+			if (t === '' || /[ \t\n\f\r]/.test(t)) win.document.createElement('div').classList.add(t);
 			return t;
 		};
 		accessor(
@@ -306,6 +317,16 @@ export function installDom(env) {
 		const el = nOwner.call(attr);
 		return el ? attrIn(el, attr.localName, v) : v;
 	};
+	// (a policy of the page's would govern the proxy's own URLs: `upgrade-insecure-requests` turns an http deployment's into https)
+	accessor(
+		h,
+		win.HTMLMetaElement.prototype,
+		'httpEquiv',
+		null,
+		function (s, v) {
+			s.call(this, attrIn(this, 'http-equiv', String(v)));
+		},
+	);
 	accessor(
 		h,
 		A,
@@ -349,24 +370,42 @@ export function installDom(env) {
 		if (!P) continue;
 		for (const p of props)
 			accessor(h, P, p, function (g) {
-				return unwrap(g.call(this));
+				return env.blobOut(unwrap(g.call(this)));
 			});
 	}
 	// String(anchor) is its href
 	for (const iface of ['HTMLAnchorElement', 'HTMLAreaElement']) {
 		const P = win[iface]?.prototype;
 		if (P && Object.getOwnPropertyDescriptor(P, 'toString'))
-			method(h, P, 'toString', function () {
+			method(h, P, 'toString', function (n) {
+				n.call(this); // (throws for what is not a link, as natively)
 				return this.href;
 			});
 	}
 	// <svg:a href>, <svg:image href>: the URL behind an SVGAnimatedString
 	const SAS = win.SVGAnimatedString?.prototype;
-	if (SAS)
-		for (const p of ['baseVal', 'animVal'])
-			accessor(h, SAS, p, function (g) {
-				return unwrap(g.call(this));
-			});
+	if (SAS) {
+		// whose href each string is: setting it loads that element's URL
+		const hrefOf = new WeakMap();
+		for (const iface of ['SVGAElement', 'SVGImageElement', 'SVGUseElement', 'SVGFEImageElement', 'SVGScriptElement', 'SVGGradientElement', 'SVGPatternElement', 'SVGTextPathElement', 'SVGMPathElement', 'SVGFilterElement']) {
+			const P = win[iface]?.prototype;
+			if (P)
+				accessor(h, P, 'href', function (g) {
+					const v = g.call(this);
+					hrefOf.set(v, this);
+					return v;
+				});
+		}
+		// (as written: the rewriter's path form too, not only a full proxy URL)
+		const read = function (g) {
+			return env.blobOut(unSub(g.call(this)));
+		};
+		accessor(h, SAS, 'animVal', read);
+		accessor(h, SAS, 'baseVal', read, function (s, v) {
+			const el = hrefOf.get(this);
+			s.call(this, el ? attrIn(el, 'href', String(v)) : v);
+		});
+	}
 	const navProps = [
 		['HTMLAnchorElement', 'href'],
 		['HTMLAreaElement', 'href'],
@@ -474,6 +513,26 @@ export function installDom(env) {
 					return n.call(this, sel, subCss(String(style)), ...rest);
 				});
 		}
+		// Web Animations: keyframes are style values too
+		const values = (v) => (typeof v === 'string' ? (v.indexOf('url(') === -1 ? v : subCss(v)) : Array.isArray(v) ? v.map(values) : v);
+		const namesUrl = (f) => f !== null && typeof f === 'object' && Object.values(f).some((v) => (Array.isArray(v) ? v.join() : String(v)).indexOf('url(') !== -1);
+		const frame = (f) => (namesUrl(f) ? Object.fromEntries(Object.entries(f).map(([k, v]) => [k, values(v)])) : f);
+		const keyframes = (k) => {
+			if (k === null || typeof k !== 'object') return k;
+			// a list of frames (any iterable), or one object of value lists
+			if (typeof k[Symbol.iterator] !== 'function') return frame(k);
+			return Array.from(k, frame);
+		};
+		method(h, E, 'animate', function (n, frames, ...rest) {
+			return n.call(this, keyframes(frames), ...rest);
+		});
+		if (win.KeyframeEffect) {
+			method(h, win.KeyframeEffect.prototype, 'setKeyframes', function (n, frames) {
+				return n.call(this, keyframes(frames));
+			});
+			const NKE = win.KeyframeEffect;
+			construct(h, win, 'KeyframeEffect', (args, nt) => Reflect.construct(NKE, args.length > 1 ? [args[0], keyframes(args[1]), ...args.slice(2)] : args, nt));
+		}
 		// Typed OM: el.attributeStyleMap.set('background-image', 'url(...)')
 		const SPM = win.StylePropertyMap?.prototype;
 		if (SPM)
@@ -572,8 +631,10 @@ export function installDom(env) {
 			if (this !== win.document) return s.call(this, v);
 			const host = new URL(env.href()).hostname;
 			const d = String(v).toLowerCase();
-			if (d !== host && !host.endsWith(`.${d}`))
+			if (d !== host && !host.endsWith(`.${d}`)) {
+				if (env.gecko) s.call(this, 'cross.invalid'); // (Gecko's refusal names neither host)
 				throw new win.DOMException(`Failed to set the 'domain' property on 'Document': '${v}' is not a suffix of '${host}'.`, 'SecurityError');
+			}
 			domain = d;
 		},
 	);
@@ -768,22 +829,48 @@ export function installDom(env) {
 			return typeof v === 'string' && v.indexOf('$dy$') !== -1 && isScript(this.parentNode) ? rw.unjs(v) : v;
 		},
 		function (s, v) {
-			s.call(this, this.nodeType === 2 ? attrWrite(this, v) : v);
+			s.call(this, this.nodeType === 2 ? attrWrite(this, v) : v === null ? v : textFor(this.parentNode, v));
 		},
 	);
-	accessor(h, win.CharacterData.prototype, 'data', function (g) {
-		const v = g.call(this);
-		if (isStyle(this.parentNode)) return unCss(v);
-		return v.indexOf('$dy$') !== -1 && isScript(this.parentNode) ? rw.unjs(v) : v;
-	});
+	accessor(
+		h,
+		win.CharacterData.prototype,
+		'data',
+		function (g) {
+			const v = g.call(this);
+			if (isStyle(this.parentNode)) return unCss(v);
+			return v.indexOf('$dy$') !== -1 && isScript(this.parentNode) ? rw.unjs(v) : v;
+		},
+		function (s, v) {
+			s.call(this, v === null ? v : textFor(this.parentNode, v));
+		},
+	);
+	// (a script's or style's text edited in place: the page's offsets are into what it reads)
+	for (const [name, edit] of [
+		['appendData', (s, [data]) => s + data],
+		['insertData', (s, [at, data]) => (at >>> 0 > s.length ? null : s.slice(0, at >>> 0) + data + s.slice(at >>> 0))],
+		['replaceData', (s, [at, count, data]) => (at >>> 0 > s.length ? null : s.slice(0, at >>> 0) + data + s.slice((at >>> 0) + (count >>> 0)))],
+		['deleteData', (s, [at, count]) => (at >>> 0 > s.length ? null : s.slice(0, at >>> 0) + s.slice((at >>> 0) + (count >>> 0)))],
+	])
+		method(h, win.CharacterData.prototype, name, function (n, ...args) {
+			// (too few arguments, or an offset past the end: the native's own error)
+			const p = this.parentNode;
+			if ((!isStyle(p) && !isScript(p)) || args.length < n.length) return n.apply(this, args);
+			const raw = nDataGet.call(this);
+			const next = edit(isStyle(p) ? unCss(raw) : rw.unjs(raw), args);
+			if (next === null) return n.apply(this, args);
+			nDataSet.call(this, textFor(p, next));
+		});
 
 	// --- insertion: text into scripts, frames into the tree ---------------------------
 	const nDataSet = Object.getOwnPropertyDescriptor(win.CharacterData.prototype, 'data').set;
 	const nDataGet = Object.getOwnPropertyDescriptor(win.CharacterData.prototype, 'data').get;
+	/** `v` as the text of a child of `parent`: rewritten inside a script or a style */
+	const textFor = (parent, v) => (isScript(parent) ? rw.js(String(v)) : isStyle(parent) ? subCss(String(v)) : v);
 	const scriptText = (parent, node) => {
 		if (node && node.nodeType === 3 && (isScript(parent) || isStyle(parent))) {
 			const v = nDataGet.call(node);
-			const r = isScript(parent) ? rw.js(v) : subCss(v);
+			const r = textFor(parent, v);
 			if (r !== v) nDataSet.call(node, r);
 		}
 	};
@@ -804,9 +891,17 @@ export function installDom(env) {
 		for (let i = 0; i < list.length; i++) adoptFrame(list[i]);
 	};
 	env.adoptFrames = adoptFrames;
-	const ins = (P, name, which) =>
-		method(h, P, name, function (n, ...args) {
-			if (isScript(this) || isStyle(this)) for (const a of args) scriptText(this, a);
+	const ins = (P, name, which) => {
+		// (these put their arguments beside the node, not into it)
+		const beside = name === 'after' || name === 'before' || name === 'replaceWith';
+		return method(h, P, name, function (n, ...args) {
+			const parent = beside ? this.parentNode : this;
+			if (isScript(parent) || isStyle(parent))
+				for (let i = 0; i < args.length; i++) {
+					// (append() and the like take strings too)
+					if (typeof args[i]?.nodeType === 'number') scriptText(parent, args[i]);
+					else args[i] = textFor(parent, args[i]);
+				}
 			const r = n.apply(this, args);
 			for (const i of which) {
 				const a = args[i];
@@ -814,6 +909,7 @@ export function installDom(env) {
 			}
 			return r;
 		});
+	};
 	ins(N, 'appendChild', [0]);
 	ins(N, 'insertBefore', [0]);
 	ins(N, 'replaceChild', [0]);
@@ -823,6 +919,16 @@ export function installDom(env) {
 		}
 	}
 	ins(E, 'insertAdjacentElement', [1]);
+	method(h, E, 'insertAdjacentText', function (n, where, text) {
+		if (arguments.length < 3) return n.apply(this, [...arguments].slice(1));
+		return n.call(this, where, textFor(/^(?:afterbegin|beforeend)$/i.test(where) ? this : this.parentNode, text));
+	});
+	if (win.Range)
+		method(h, win.Range.prototype, 'insertNode', function (n, node) {
+			const at = this.startContainer;
+			scriptText(at.nodeType === 3 ? at.parentNode : at, node);
+			return n.call(this, node);
+		});
 
 	// contentWindow / contentDocument: reach a child through the membrane
 	for (const iface of ['HTMLIFrameElement', 'HTMLFrameElement', 'HTMLObjectElement']) {

@@ -51,6 +51,33 @@ const fetchVia = (imp, url, method, headers = {}, body) =>
 		up.end(body);
 	});
 
+// the order Firefox 161 writes them in, measured; curl appending what its
+// profile does not name put Cookie, Origin and Content-Type after everything
+test('headers leave in the browser’s order, and none it did not send', { skip: real.firefox.length ? false : 'no Firefox profile' }, async () => {
+	let names;
+	await withServer(
+		(req, res) => {
+			names = req.rawHeaders.filter((_, i) => i % 2 === 0).map((n) => n.toLowerCase());
+			res.end();
+		},
+		async (url, imp) => {
+			// as a fetch() POST reaches the relay: in no particular order
+			const headers = { 'sec-fetch-site': 'same-origin', cookie: 'k=v', 'content-type': 'text/plain', origin: 'https://a.test', 'cf-chl': 'x', accept: '*/*', 'sec-fetch-mode': 'cors', referer: 'https://a.test/', 'sec-fetch-dest': 'empty', 'accept-encoding': 'gzip', 'user-agent': FF(161), 'accept-language': 'en' };
+			const up = imp.request(real.firefox.at(-1)[1], url, 'POST', headers);
+			await new Promise((resolve, reject) => {
+				up.on('error', reject);
+				up.on('response', (r) => r.resume().on('end', resolve));
+				up.end(Buffer.from('abc'));
+			});
+		},
+	);
+	// (over plain http curl adds its own upgrade headers; https has none)
+	assert.deepEqual(
+		names.filter((n) => !['host', 'connection', 'upgrade', 'http2-settings'].includes(n)),
+		['user-agent', 'accept', 'accept-language', 'accept-encoding', 'cf-chl', 'content-type', 'content-length', 'origin', 'referer', 'cookie', 'sec-fetch-dest', 'sec-fetch-mode', 'sec-fetch-site', 'te'],
+	);
+});
+
 test('headers and a binary body arrive as sent; the status and headers come back', { skip }, async () => {
 	let seen;
 	await withServer(

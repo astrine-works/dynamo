@@ -3,6 +3,7 @@ import { createServer as createNetServer } from 'node:net';
 import { createServer, request as httpRequest } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { dynamo } from '../server/index.js';
 import { buildPacket, buildInfo, parsePacket } from '../server/wisp.js';
 
@@ -159,6 +160,9 @@ test('end-to-end: Wisp v2 through dynamo server relays TCP', async () => {
 	await new Promise((r) => echo.close(r));
 });
 
+// a request reaches its port once the port is linked
+const tick = () => new Promise((r) => setImmediate(r));
+
 test('conduit SW transport: createConduitTransport wraps port messages', async () => {
 	const { createConduitTransport } = await import('../src/conduit/index.js');
 
@@ -171,7 +175,7 @@ test('conduit SW transport: createConduitTransport wraps port messages', async (
 		},
 	};
 
-	const t = createConduitTransport(port);
+	const t = createConduitTransport(async () => port);
 
 	// fire a request
 	const p = t.request('https://example.com', {
@@ -181,6 +185,7 @@ test('conduit SW transport: createConduitTransport wraps port messages', async (
 		body: undefined,
 		cache: 'default',
 	});
+	await tick();
 
 	assert.equal(port.posted.length, 1);
 	const sent = port.posted[0].msg;
@@ -213,11 +218,56 @@ test('conduit SW transport: createConduitTransport wraps port messages', async (
 	t.close();
 });
 
+test('conduit SW transport: once the page holding the port has left, new requests take another and running ones finish', async () => {
+	const { createConduitTransport } = await import('../src/conduit/index.js');
+	const fake = () => ({
+		onmessage: null,
+		posted: [],
+		closed: false,
+		postMessage(msg) {
+			this.posted.push(msg);
+		},
+		close() {
+			this.closed = true;
+		},
+		say(data) {
+			this.onmessage({ data });
+		},
+	});
+	const ports = [fake(), fake()];
+	let linked = 0;
+	let gone = false;
+	const t = createConduitTransport(async () => ports[linked++], { left: async () => gone });
+	const get = () => t.request('https://example.com', { method: 'GET', keyed: [], loose: [], body: undefined, cache: 'default' });
+	const head = (port) => port.say({ type: 'fetch-res', id: port.posted.at(-1).id, status: 200, statusText: '', headers: [] });
+
+	const first = get();
+	await tick();
+	head(ports[0]);
+	const running = await first;
+	gone = true;
+
+	const second = get();
+	await tick();
+	assert.equal(linked, 2);
+	assert.equal(ports[0].closed, false, 'still streaming');
+	head(ports[1]);
+	await second;
+
+	const id = ports[0].posted.at(-1).id;
+	ports[0].say({ type: 'fetch-chunk', id, chunk: new TextEncoder().encode('ok').buffer });
+	ports[0].say({ type: 'fetch-end', id });
+	assert.equal(new TextDecoder().decode(await running.arrayBuffer()), 'ok');
+	assert.equal(ports[0].closed, true);
+	t.close();
+});
+
 test('conduit SW transport: arrayBuffer() collects the streamed body', async () => {
 	const { createConduitTransport } = await import('../src/conduit/index.js');
 	const port = { onmessage: null, posted: [], postMessage(msg) { this.posted.push(msg); } };
-	const t = createConduitTransport(port);
+	const t = createConduitTransport(async () => port);
 	const p = t.request('https://example.com', { method: 'GET', keyed: [], loose: [], body: undefined, cache: 'default' });
+	await tick();
 	const id = port.posted[0].id;
 	const enc = (s) => new TextEncoder().encode(s).buffer;
 	port.onmessage({ data: { type: 'fetch-res', id, status: 200, statusText: '', headers: [] } });
@@ -232,8 +282,9 @@ test('conduit SW transport: arrayBuffer() collects the streamed body', async () 
 test('conduit SW transport: a failure mid-body errors the stream', async () => {
 	const { createConduitTransport } = await import('../src/conduit/index.js');
 	const port = { onmessage: null, posted: [], postMessage(msg) { this.posted.push(msg); } };
-	const t = createConduitTransport(port);
+	const t = createConduitTransport(async () => port);
 	const p = t.request('https://example.com', { method: 'GET', keyed: [], loose: [], body: undefined, cache: 'default' });
+	await tick();
 	const id = port.posted[0].id;
 	port.onmessage({ data: { type: 'fetch-res', id, status: 200, statusText: '', headers: [] } });
 	const res = await p;
@@ -249,8 +300,9 @@ test('conduit SW transport: a failure mid-body errors the stream', async () => {
 test('conduit SW transport: cancelling the body tells the worker to stop', async () => {
 	const { createConduitTransport } = await import('../src/conduit/index.js');
 	const port = { onmessage: null, posted: [], postMessage(msg) { this.posted.push(msg); } };
-	const t = createConduitTransport(port);
+	const t = createConduitTransport(async () => port);
 	const p = t.request('https://example.com', { method: 'GET', keyed: [], loose: [], body: undefined, cache: 'default' });
+	await tick();
 	const id = port.posted[0].id;
 	port.onmessage({ data: { type: 'fetch-res', id, status: 200, statusText: '', headers: [] } });
 	const res = await p;
@@ -264,9 +316,10 @@ test('conduit SW transport: cancelling the body tells the worker to stop', async
 test('conduit SW transport: abort after the head errors the body and cancels', async () => {
 	const { createConduitTransport } = await import('../src/conduit/index.js');
 	const port = { onmessage: null, posted: [], postMessage(msg) { this.posted.push(msg); } };
-	const t = createConduitTransport(port);
+	const t = createConduitTransport(async () => port);
 	const ac = new AbortController();
 	const p = t.request('https://example.com', { method: 'GET', keyed: [], loose: [], body: undefined, cache: 'default', signal: ac.signal });
+	await tick();
 	const id = port.posted[0].id;
 	port.onmessage({ data: { type: 'fetch-res', id, status: 200, statusText: '', headers: [] } });
 	const res = await p;
@@ -284,7 +337,7 @@ test('conduit SW transport: error response rejects', async () => {
 		posted: [],
 		postMessage(msg) { this.posted.push(msg); },
 	};
-	const t = createConduitTransport(port);
+	const t = createConduitTransport(async () => port);
 
 	const p = t.request('https://fail.test', {
 		method: 'GET',
@@ -293,6 +346,7 @@ test('conduit SW transport: error response rejects', async () => {
 		body: undefined,
 		cache: 'default',
 	});
+	await tick();
 
 	const id = port.posted[0].id;
 	port.onmessage({ data: { type: 'fetch-res', id, error: 'network failure' } });
@@ -304,7 +358,7 @@ test('conduit SW transport: error response rejects', async () => {
 test('conduit SW transport: pre-aborted signal rejects immediately', async () => {
 	const { createConduitTransport } = await import('../src/conduit/index.js');
 	const port = { onmessage: null, postMessage() {} };
-	const t = createConduitTransport(port);
+	const t = createConduitTransport(async () => port);
 	const ac = new AbortController();
 	ac.abort();
 	const p = t.request('https://example.com', {
@@ -318,7 +372,7 @@ test('conduit SW transport: pre-aborted signal rejects immediately', async () =>
 test('conduit SW transport: abort signal rejects', async () => {
 	const { createConduitTransport } = await import('../src/conduit/index.js');
 	const port = { onmessage: null, postMessage() {} };
-	const t = createConduitTransport(port);
+	const t = createConduitTransport(async () => port);
 
 	const ac = new AbortController();
 	const p = t.request('https://example.com', {
@@ -329,8 +383,61 @@ test('conduit SW transport: abort signal rejects', async () => {
 		cache: 'default',
 		signal: ac.signal,
 	});
+	await tick();
 
 	ac.abort();
 	await assert.rejects(p, { name: 'AbortError' });
 	t.close();
+});
+
+// Epoxy is optional; its HTTP/1.1 pool keeps connections the server has closed
+let epoxyModule;
+try {
+	epoxyModule = import.meta.resolve('@mercuryworkshop/epoxy-tls/epoxy-bundled');
+} catch {}
+
+test('a request after the server has dropped an idle connection is answered', { skip: !epoxyModule, timeout: 10000 }, async (t) => {
+	const dy = dynamo({ allowPrivate: true });
+	const upgraded = [];
+	const proxy = createServer((q, s) => dy.handle(q, s)).on('upgrade', (q, s, h) => {
+		upgraded.push(s);
+		if (!dy.upgrade(q, s, h)) s.destroy();
+	});
+	const upstream = createServer((q, s) => s.end(q.url));
+	upstream.keepAliveTimeout = 100;
+	const dropped = new Promise((r) => upstream.once('connection', (s) => s.once('close', r)));
+	const [proxyPort, port] = [await listen(proxy), await listen(upstream)];
+
+	// the SharedWorker on a thread of its own: Epoxy never lets go of the loop
+	const thread = new Worker(
+		`const { parentPort, workerData } = require('node:worker_threads');
+		globalThis.self = globalThis;
+		import(workerData).then(() => self.onconnect({ ports: [{ postMessage: (m, t) => parentPort.postMessage(m, t), set onmessage(f) { parentPort.on('message', (data) => f({ data })); }, start() {} }] }));`,
+		{ eval: true, workerData: new URL('../src/conduit/worker.js', import.meta.url).href },
+	);
+	await new Promise((r) => thread.once('online', r));
+	t.after(async () => {
+		await thread.terminate();
+		for (const s of [proxy, upstream]) {
+			s.closeAllConnections();
+			s.close();
+		}
+		for (const s of upgraded) s.destroy();
+	});
+	thread.postMessage({ type: 'init', config: { module: epoxyModule, wisp: `ws://127.0.0.1:${proxyPort}/dynamo/c` } });
+	const get = (id, path) =>
+		new Promise((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error(`${path} got no answer`)), 3000);
+			thread.removeAllListeners('message').on('message', (data) => {
+				if (data.id !== id || (data.type === 'fetch-res' && !data.error)) return;
+				clearTimeout(timer);
+				data.error ? reject(new Error(data.error)) : resolve();
+			});
+			thread.postMessage({ type: 'fetch', id, url: `http://127.0.0.1:${port}${path}` });
+		});
+
+	await get(1, '/first');
+	await dropped;
+	await new Promise((r) => setTimeout(r, 50));
+	await get(2, '/second');
 });

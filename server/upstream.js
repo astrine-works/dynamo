@@ -11,6 +11,9 @@ import { isIP } from 'node:net';
 
 const H2_FORBIDDEN = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'host', 'te', 'http2-settings']);
 
+/** a URL's request-target; an empty query is still one (`search` drops its `?`) */
+export const requestPath = (url) => url.pathname + (url.search || (url.href.split('#', 1)[0].endsWith('?') ? '?' : ''));
+
 export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 = true }) {
 	const sessions = new Map(); // origin -> ClientHttp2Session
 	const h1only = new Map(); // origin -> until (ms)
@@ -45,7 +48,7 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 =
 			method,
 			host: url.hostname.replace(/^\[|\]$/g, ''),
 			port: url.port || (secure ? 443 : 80),
-			path: url.pathname + url.search,
+			path: requestPath(url),
 			headers,
 			agent: secure ? httpsAgent : httpAgent,
 			servername: isIP(url.hostname) ? undefined : url.hostname,
@@ -96,7 +99,7 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout, http2 =
 				h1();
 				return;
 			}
-			const h2h = { [H2.HTTP2_HEADER_METHOD]: method, [H2.HTTP2_HEADER_PATH]: url.pathname + url.search, [H2.HTTP2_HEADER_SCHEME]: 'https', [H2.HTTP2_HEADER_AUTHORITY]: url.host };
+			const h2h = { [H2.HTTP2_HEADER_METHOD]: method, [H2.HTTP2_HEADER_PATH]: requestPath(url), [H2.HTTP2_HEADER_SCHEME]: 'https', [H2.HTTP2_HEADER_AUTHORITY]: url.host };
 			for (const [k, v] of Object.entries(headers)) if (!H2_FORBIDDEN.has(k)) h2h[k] = v;
 			let st;
 			try {
