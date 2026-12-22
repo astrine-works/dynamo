@@ -8,11 +8,13 @@
 	"exports": {
 		".": "./server/index.js",
 		"./server": "./server/index.js",
+		"./host": "./dist/host.mjs",
 		"./rewriter": "./src/shared/js.js",
 		"./html": "./src/shared/html.js",
 		"./path": "./server/path.js"
 	},
 	"files": [
+		"bin",
 		"dist",
 		"server",
 		"src"
@@ -20,7 +22,8 @@
 	"scripts": {
 		"build": "node build.js",
 		"test": "node --test test/*.test.js",
-		"demo": "node demo/server.js"
+		"demo": "node demo/server.js",
+		"prepack": "node build.js"
 	},
 	"engines": {
 		"node": ">=18"
@@ -35,5 +38,8 @@
 	},
 	"optionalDependencies": {
 		"@mercuryworkshop/epoxy-tls": "^2.1.20-1"
+	},
+	"bin": {
+		"dynamo-proxy": "./bin/cli.js"
 	}
 }

@@ -119,9 +119,10 @@ view.onnavigate((realUrl) => { input.value = realUrl; });                // also
 
 No Node server is needed if the transport is conduit and you have a Wisp v2 server elsewhere.
 
-1. Copy these into your site's `<base>` directory (default `/dynamo/`): `host.js`, `sw.js`, `client.js`,
-   `conduit-worker.js`, `conduit-bridge.js` (all from `dist/`, built with `node build.js`) and `epoxy.js`.
-   `build.js` does not produce `epoxy.js`: copy it from
+1. Put these in your site's `<base>` directory (default `/dynamo/`): `host.js`, `sw.js`, `client.js`,
+   `conduit-worker.js`, `conduit-bridge.js` and `epoxy.js`. The easy way is the copy command (see
+   "Frameworks and bundlers" below): `npx dynamo-proxy assets static/dynamo`. By hand, the first five are
+   in the package's `dist/`, and `epoxy.js` is
    `node_modules/@mercuryworkshop/epoxy-tls/epoxy-bundled.js` (AGPL-3.0-only, so you are distributing it).
 2. Point the page at your Wisp server:
    ```html
@@ -146,6 +147,44 @@ Limits of this setup:
 - Not available: `transport: 'auto'`, curl-impersonate, `directWebSockets`, and the built-in TURN server
   (use `webrtc: { direct: true }` or your own `iceServers`).
 - Serve over HTTPS and keep `sw.js` uncached (`Cache-Control: no-cache`).
+
+### Frameworks and bundlers (Svelte, React, Vue, Vite, …)
+
+Only the `Dynamo` class is imported by your code, so only it goes into your bundle. `sw.js`, `client.js`,
+`conduit-bridge.js`, `conduit-worker.js` and `epoxy.js` are loaded by URL (by the browser, the worker, or
+the proxied pages themselves) and must stay separate files under `<base>`.
+
+```sh
+pnpm add dynamo-proxy @mercuryworkshop/epoxy-tls   # Epoxy as a direct dependency: pnpm hides transitive ones
+```
+
+```jsonc
+// package.json
+"scripts": {
+  "predev":   "dynamo-proxy assets static/dynamo",   // public/dynamo for plain Vite
+  "prebuild": "dynamo-proxy assets static/dynamo"
+}
+```
+
+`dynamo-proxy assets <dir>` copies `host.js` (for plain script tags), `sw.js` and the three client/worker files from the package and, if
+`@mercuryworkshop/epoxy-tls` is installed, `epoxy.js`. Import the page API from `dynamo-proxy/host`
+(it touches `window`, so keep it out of server-side rendering):
+
+```svelte
+<script>
+  import { onMount } from 'svelte';
+  let iframe;
+  onMount(async () => {
+    const { Dynamo } = await import('dynamo-proxy/host');
+    const dy = new Dynamo({ conduit: { wisp: 'wss://wisp.example.com/' } });
+    await dy.ready;
+    dy.frame(iframe).go('https://example.com');
+  });
+</script>
+<iframe bind:this={iframe} title="proxy" />
+```
+
+Do not load `host.js` with a script tag as well; use one or the other.
 
 ## 5. Securing it
 
