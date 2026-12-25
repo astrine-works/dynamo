@@ -16,7 +16,7 @@
 // header it had, Set-Cookie included, listed in `x-dy-h` for the worker.
 // Redirects are answered with 200 and `x-dy-status`, so the worker decides
 // what a redirect means for the page.
-import { readFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { request as httpRequest, Agent as HttpAgent } from 'node:http';
 import { request as httpsRequest, Agent as HttpsAgent } from 'node:https';
 import dns from 'node:dns';
@@ -167,7 +167,18 @@ export function dynamo(opts = {}) {
 		let f = files.get(name);
 		if (f !== undefined && !opts.watch) return f;
 		const path = Object.hasOwn(CLIENTS, name) ? clientPath(name) : join(dist, name);
-		if (!name || name.includes('..') || !path || !existsSync(path) || !statSync(path).isFile()) return null;
+		if (!name || name.includes('..') || !path) return null;
+		let st;
+		try {
+			st = statSync(path);
+		} catch {
+			return null;
+		}
+		if (!st.isFile()) return null;
+		// Watch mode re-stats every request so a rebuild is picked up at
+		// once, but an unchanged file keeps its compressed forms: without
+		// this, every request re-pays the brotli pass (~200ms on client.js).
+		if (f !== undefined && f.mtimeMs === st.mtimeMs && f.size === st.size) return f;
 		const body = readFileSync(path);
 		f = {
 			body,
@@ -176,6 +187,8 @@ export function dynamo(opts = {}) {
 			gz: body.length > 512 ? gzipSync(body, { level: 9 }) : null,
 			type: MIME[extname(name)] ?? 'application/octet-stream',
 			etag: `"${createHash('sha1').update(body).digest('base64url').slice(0, 16)}"`,
+			mtimeMs: st.mtimeMs,
+			size: st.size,
 		};
 		files.set(name, f);
 		return f;
