@@ -135,10 +135,25 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 		let responded = false;
 		let release = () => {};
 
+		// The curl_firefoxNN / curl_chromeNN commands are shell wrappers
+		// that run curl-impersonate as a child, so killing the process we
+		// spawned leaves the real curl holding the upstream socket open.
+		// Requests spawn detached and are killed by process group.
+		const killProc = () => {
+			if (!proc) return;
+			if (proc.pid !== undefined) {
+				try {
+					process.kill(-proc.pid, 'SIGKILL');
+					return;
+				} catch {}
+			}
+			try { proc.kill('SIGKILL'); } catch {}
+		};
+
 		const fail = (e) => {
 			if (destroyed) return;
 			destroyed = true;
-			proc?.kill('SIGKILL');
+			killProc();
 			release();
 			out.emit('error', e);
 		};
@@ -182,7 +197,7 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 			args.push('-H', 'Expect:', url.href);
 
 			if (destroyed) return release();
-			proc = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+			proc = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], detached: true });
 			const timer = setTimeout(() => fail(new Error('upstream timeout')), timeout);
 			let err = '';
 			proc.stderr.on('data', (d) => (err += d));
@@ -272,7 +287,7 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 		};
 		out.destroy = (e) => {
 			destroyed = true;
-			proc?.kill('SIGKILL');
+			killProc();
 			if (!started) return;
 			if (e && !responded) out.emit('error', e);
 		};
