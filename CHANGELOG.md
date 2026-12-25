@@ -5,6 +5,12 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ## [Unreleased]
 
+### Fixed
+
+- Destroying an impersonated request now stops the curl process behind the
+  `curl_firefoxNN` / `curl_chromeNN` wrapper scripts instead of leaving it
+  holding the upstream connection open.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added
