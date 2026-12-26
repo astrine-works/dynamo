@@ -5,6 +5,11 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ## [Unreleased]
 
+### Fixed
+
+- The first request for each client file no longer freezes the server while it is compressed: the
+  built files are compressed in the background at startup.
+
 ## [0.6.0] - 2026-12-26
 
 Rebuild (`npm run build`) and restart the server together: relayed WebSockets use a new route.
