@@ -18,6 +18,15 @@ const H2_FORBIDDEN = new Set(['connection', 'keep-alive', 'proxy-connection', 't
 /** response headers accepted over HTTP/1.1; Node's 16 KB default is too small for sites like Gemini (~30 KB) */
 export const MAX_HEADER_SIZE = 256 * 1024;
 
+// HTTP/2 flow control: at most one window arrives per round trip, and Node's
+// 64 KB default is about 640 KB/s from a server 100 ms away.
+// The stream window is also what a response nobody is reading can hold in memory.
+const STREAM_WINDOW = 2 * 1024 * 1024;
+const SESSION_WINDOW = 16 * 1024 * 1024;
+// (in MB. Node counts what waits unread against it, and at its default of 10 a
+// few slow downloads would stall every other request to the origin)
+const SESSION_MEMORY = 128;
+
 /** a URL's request-target; an empty query is still one (`search` drops its `?`) */
 export const requestPath = (url) => url.pathname + (url.search || (url.href.split('#', 1)[0].endsWith('?') ? '?' : ''));
 
@@ -32,9 +41,12 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout }) {
 			lookup,
 			servername: isIP(url.hostname) ? undefined : url.hostname,
 			ALPNProtocols: ['h2'],
-			settings: { enablePush: false, maxHeaderListSize: MAX_HEADER_SIZE },
+			maxSessionMemory: SESSION_MEMORY,
+			settings: { enablePush: false, maxHeaderListSize: MAX_HEADER_SIZE, initialWindowSize: STREAM_WINDOW },
 		});
 		s.setMaxListeners?.(0);
+		// (the connection's own window has no setting)
+		s.once('connect', () => s.setLocalWindowSize(SESSION_WINDOW));
 		const drop = () => {
 			if (sessions.get(key) === s) sessions.delete(key);
 		};

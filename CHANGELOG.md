@@ -5,6 +5,12 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ## [Unreleased]
 
+### Changed
+
+- Downloads from HTTP/2 sites far from the server are much faster: the relay no longer takes them
+  64 KB per round trip. In exchange, a download the browser has stopped reading can hold up to 2 MB
+  on the server.
+
 ## [0.6.0] - 2026-12-26
 
 Rebuild (`npm run build`) and restart the server together: relayed WebSockets use a new route.
