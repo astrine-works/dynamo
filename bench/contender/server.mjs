@@ -3,9 +3,10 @@
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const [port, repo] = process.argv.slice(2);
-const { dynamo } = await import(join(repo, 'server/index.js'));
+const { dynamo } = await import(pathToFileURL(join(repo, 'server/index.js')));
 const dy = dynamo({ allowPrivate: true });
 const host = new URL('./host/', import.meta.url);
 const files = { '/': 'index.html', '/index.html': 'index.html', '/bench.js': 'bench.js' };

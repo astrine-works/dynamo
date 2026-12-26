@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { build } from 'esbuild';
+import { fileURLToPath } from 'node:url';
 import { rewriteJs } from '../src/shared/js.js';
 
 // the runtime's own code belongs to the realm it is installed in
@@ -11,7 +12,7 @@ const bundle = (
 	await build({
 		stdin: {
 			contents: ['storage', 'net', 'blob', 'misc', 'core'].map((m) => `export * from './src/client/${m}.js';`).join('\n'),
-			resolveDir: new URL('..', import.meta.url).pathname,
+			resolveDir: fileURLToPath(new URL('..', import.meta.url)),
 		},
 		bundle: true,
 		write: false,

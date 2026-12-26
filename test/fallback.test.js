@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { fileURLToPath } from 'node:url';
 import { withFallback } from '../src/conduit/index.js';
 
 // the SharedWorker, bundled with `client` in place of the TLS client, and a
 // port to it that records what it posts back
 const workerCode = (
 	await build({
-		entryPoints: [new URL('../src/conduit/worker.js', import.meta.url).pathname],
+		entryPoints: [fileURLToPath(new URL('../src/conduit/worker.js', import.meta.url))],
 		bundle: true,
 		write: false,
 		format: 'iife',
