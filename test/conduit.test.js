@@ -418,6 +418,8 @@ async function conduitWorker(t, client, module, upstream) {
 		`const { parentPort, workerData } = require('node:worker_threads');
 		globalThis.self = globalThis;
 		${client === 'libcurl' ? BROWSER_WORKER : ''}
+		// epoxy wraps every chunk it writes in a Request with a relative URL
+		globalThis[Symbol.for('undici.globalOrigin.1')] = new URL('http://localhost/');
 		import(workerData).then(() => self.onconnect({ ports: [{ postMessage: (m, t) => parentPort.postMessage(m, t), set onmessage(f) { parentPort.on('message', (data) => f({ data })); }, start() {} }] }));`,
 		{ eval: true, workerData: new URL('../src/conduit/worker.js', import.meta.url).href },
 	);
@@ -432,8 +434,8 @@ async function conduitWorker(t, client, module, upstream) {
 	});
 	thread.postMessage({ type: 'init', config: { client, module, wisp: `ws://127.0.0.1:${proxyPort}/dynamo/c` } });
 	let id = 0;
-	/** one request: its status, headers and whole body */
-	return (path, init) =>
+	/** one request: its status, headers and whole body (`.thread` for the rest) */
+	const get = (path, init) =>
 		new Promise((resolve, reject) => {
 			const mine = ++id;
 			let head;
@@ -452,7 +454,163 @@ async function conduitWorker(t, client, module, upstream) {
 			});
 			thread.postMessage({ type: 'fetch', id: mine, url: `http://127.0.0.1:${port}${path}`, ...init });
 		});
+	return Object.assign(get, { thread, port });
 }
+
+/** a server frame */
+const serverFrame = (opcode, payload, fin = true) => {
+	const b = Buffer.from(payload);
+	const head = b.length < 126 ? [0, b.length] : [0, 127, ...Buffer.alloc(8)];
+	head[0] = (fin ? 0x80 : 0) | opcode;
+	const out = Buffer.from(head);
+	if (b.length >= 126) out.writeBigUInt64BE(BigInt(b.length), 2);
+	return Buffer.concat([out, b]);
+};
+
+test('epoxy: a body that ends with its connection arrives whole', { skip: !epoxyModule, timeout: 15000 }, async (t) => {
+	const size = 3_000_000;
+	const upstream = createNetServer((socket) => socket.once('data', () => socket.end(Buffer.concat([Buffer.from('HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n'), Buffer.alloc(size, 'a')]))));
+	upstream.closeAllConnections = () => {};
+	const get = await conduitWorker(t, 'epoxy', epoxyModule, upstream);
+	// (lost the last 40-100 KB every time)
+	for (let i = 0; i < 3; i++) assert.equal((await get('/')).body.length, size);
+});
+
+test('epoxy: a WebSocket handshake a strict server accepts, and its frames', { skip: !epoxyModule, timeout: 15000 }, async (t) => {
+	let request = '';
+	const fromClient = [];
+	let pong;
+	const ponged = new Promise((r) => (pong = r));
+	const upstream = createNetServer((socket) => {
+		let buf = Buffer.alloc(0);
+		let shaken = false;
+		socket.on('data', (chunk) => {
+			buf = Buffer.concat([buf, chunk]);
+			if (!shaken) {
+				const end = buf.indexOf('\r\n\r\n');
+				if (end === -1) return;
+				request = buf.subarray(0, end).toString();
+				buf = buf.subarray(end + 4);
+				shaken = true;
+				if (request.startsWith('GET /refused')) return void socket.end('HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n');
+				// the head and the first frames in one write, as a dealer does
+				socket.write(
+					Buffer.concat([
+						Buffer.from('HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-protocol: second\r\n\r\n'),
+						serverFrame(1, 'hel', false),
+						serverFrame(9, 'beat'),
+						serverFrame(0, 'lo'),
+						serverFrame(2, Buffer.alloc(70000, 7)),
+					]),
+				);
+			}
+			// client frames: masked, short or with a 16/64-bit length
+			while (buf.length >= 6) {
+				const short = buf[1] & 0x7f;
+				const at = short === 126 ? 4 : short === 127 ? 10 : 2;
+				const length = short === 126 ? buf.readUInt16BE(2) : short === 127 ? Number(buf.readBigUInt64BE(2)) : short;
+				if (buf.length < at + 4 + length) return;
+				const mask = buf.subarray(at, at + 4);
+				const payload = Buffer.from(buf.subarray(at + 4, at + 4 + length).map((b, i) => b ^ mask[i & 3]));
+				const opcode = buf[0] & 0x0f;
+				buf = buf.subarray(at + 4 + length);
+				if (opcode === 10) pong(payload.toString());
+				else fromClient.push([opcode, payload]);
+				if (opcode === 2) socket.end(serverFrame(8, Buffer.concat([Buffer.from([0x0f, 0xa4]), Buffer.from('bye')])));
+			}
+		});
+	});
+	upstream.closeAllConnections = () => {};
+	const { thread, port } = await conduitWorker(t, 'epoxy', epoxyModule, upstream);
+
+	/** open a socket; resolves with its events once it has closed */
+	const open = (id, path, onEvent) =>
+		new Promise((resolve) => {
+			const events = [];
+			thread.on('message', (m) => {
+				if (m.id !== id || m.type !== 'ws-event') return;
+				events.push(m);
+				onEvent?.(events);
+				if (m.event === 'close') resolve(events);
+			});
+			thread.postMessage({ type: 'ws-open', id, url: `ws://127.0.0.1:${port}${path}`, protocols: ['first', 'second'], headers: { 'User-Agent': 'agent/1', Origin: 'https://site.test' } });
+		});
+
+	const events = await open(1, '/a/b?access_token=x', (seen) => {
+		if (seen.length !== 3) return;
+		thread.postMessage({ type: 'ws-send', id: 1, data: 'text' });
+		thread.postMessage({ type: 'ws-send', id: 1, data: new Uint8Array(70000).fill(3).buffer });
+	});
+
+	const lines = request.split('\r\n');
+	assert.equal(lines[0], 'GET /a/b?access_token=x HTTP/1.1');
+	assert.ok(lines.includes(`Host: 127.0.0.1:${port}`), request);
+	assert.deepEqual(lines.filter((l) => /^user-agent:/i.test(l)), ['User-Agent: agent/1']);
+	assert.ok(lines.includes('Sec-WebSocket-Protocol: first, second'), request);
+
+	assert.deepEqual([events[0].event, events[0].protocol], ['open', 'second']);
+	assert.equal(events[1].data, 'hello');
+	assert.deepEqual(Buffer.from(events[2].data), Buffer.alloc(70000, 7));
+	assert.equal(await ponged, 'beat');
+	assert.deepEqual(fromClient.slice(0, 2), [[1, Buffer.from('text')], [2, Buffer.alloc(70000, 3)]]);
+	const closed = events.at(-1);
+	assert.deepEqual([events.length, closed.code, closed.reason], [4, 4004, 'bye']);
+
+	const refused = await open(2, '/refused');
+	assert.deepEqual(refused.map((m) => m.event), ['error', 'close']);
+	assert.match(refused[1].reason, /401 != 101/);
+	assert.equal(refused[1].code, 1006);
+});
+
+test('epoxy: a socket’s cookie comes under its ticket, for that URL’s handshake only', { skip: !epoxyModule, timeout: 15000 }, async (t) => {
+	const seen = [];
+	const upstream = createServer().on('upgrade', (req, socket) => {
+		seen.push([req.url, req.headers.cookie, req.headers.origin]);
+		socket.end('HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n');
+	});
+	const { thread, port } = await conduitWorker(t, 'epoxy', epoxyModule, upstream);
+	const url = (path) => `ws://127.0.0.1:${port}${path}`;
+	let id = 0;
+	const open = (path, ticket) => {
+		const mine = ++id;
+		const closed = new Promise((resolve) => thread.on('message', (m) => m.id === mine && m.event === 'close' && resolve()));
+		thread.postMessage({ type: 'ws-open', id: mine, url: url(path), protocols: [], headers: { Origin: 'https://page.test' }, ticket });
+		return closed;
+	};
+	const grant = (ticket) => thread.postMessage({ type: 'ws-grant', ticket, ws: { url: url('/named'), cookie: 'sid=1', origin: 'https://real.test' } });
+	grant('first');
+	await open('/named', 'first');
+	// the page's ws-open may get there first
+	const early = open('/named', 'second');
+	await new Promise((r) => setTimeout(r, 100));
+	grant('second');
+	await early;
+	grant('third');
+	await open('/other', 'third');
+	assert.deepEqual(seen, [
+		['/named', 'sid=1', 'https://real.test'],
+		['/named', 'sid=1', 'https://real.test'],
+		['/other', undefined, 'https://page.test'],
+	]);
+});
+
+test('epoxy: a WebSocket the page closes reports its code', { skip: !epoxyModule, timeout: 15000 }, async (t) => {
+	const upstream = createServer().on('upgrade', (req, socket) => {
+		const accept = 'HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n';
+		socket.write(accept);
+		// echo the close frame's code, unmasked
+		socket.once('data', (b) => socket.end(Buffer.from([0x88, 2, b[6] ^ b[2], b[7] ^ b[3]])));
+	});
+	const { thread, port } = await conduitWorker(t, 'epoxy', epoxyModule, upstream);
+	const closed = new Promise((resolve) => {
+		thread.on('message', (m) => {
+			if (m.event === 'open') thread.postMessage({ type: 'ws-close', id: 1, code: 4001, reason: 'done' });
+			if (m.event === 'close') resolve(m);
+		});
+	});
+	thread.postMessage({ type: 'ws-open', id: 1, url: `ws://127.0.0.1:${port}/`, protocols: [], headers: {} });
+	assert.equal((await closed).code, 4001);
+});
 
 for (const [client, module] of [['epoxy', epoxyModule], ['libcurl', libcurlModule]])
 	test(`${client}: a request after the server has dropped an idle connection is answered`, { skip: !module, timeout: 10000 }, async (t) => {

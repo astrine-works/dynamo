@@ -51,8 +51,9 @@ then; Turnstile widgets generally work.
 **Scripts.** dynamo renames `location`, `top` and `eval` in page scripts and answers the new names
 itself. Code that looks very closely can notice:
 
-- `.location` on an object the engine creates without a prototype (a `{ __proto__: null }` literal, a
-  regex match's `groups`).
+- `.location` on a regex match's `groups`, which the engine creates without a prototype.
+- `{ ...window }`, which copies the proxy's own `location` (`Object.assign`, `Object.entries` and
+  `Object.values` answer correctly).
 - The `name` of a `class location {}`, of `var top = function () {}`, or of a function expression
   directly after an operator (`a || function top() {}`).
 - `Symbol.unscopables in Object.prototype`.
@@ -60,8 +61,11 @@ itself. Code that looks very closely can notice:
 
 **Platform features.**
 
-- Service workers registered by proxied sites report as registered but never activate, so offline
-  mode and push notifications do not work.
+- Service workers registered by proxied sites report as registered but never run, so offline mode
+  and push notifications do not work.
+- All proxied sites share one real origin. The runtime keeps cookies and storage apart, but a page
+  written to attack the proxy itself, not merely a buggy one, can reach other sites' data. Do not
+  sign in to anything sensitive through a proxy that also loads untrusted pages.
 - Scripts do not run in SVG opened as a page or in a frame, or in documents loaded by `<object>` or
   `<embed>`.
 - WebRTC is relay-only through TURN unless you opt into [direct mode](transports.md#webrtc).

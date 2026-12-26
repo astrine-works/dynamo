@@ -58,7 +58,7 @@ const cases = [
 	['a(); async function top() {}', 'a(); $dy$n=$dy$top;async function $dy$top() {}'],
 	['a = b\nfunction top() {}', 'a = b\n$dy$n=$dy$top;function $dy$top() {}'],
 	['export default function top() {}', '$dy$n=$dy$top;export default function $dy$top() {}'],
-	['export function location() {}', '$dy$n=$dy$loc$;export function $dy$loc$() {}'],
+	['export function location() {}', '$dy$n=$dy$loc$;export function $dy$loc$() {}/*$dy$+*/\n;export{$dy$loc$ as location};/*$dy$-*/'],
 	['var f = function top() {}', 'var f = $dy$n=function $dy$top() {}'],
 	['g(function location() {}, async function top() {})', 'g($dy$n=function $dy$loc$() {}, $dy$n=async function $dy$top() {})'],
 	['x = { a: function top() {} }', 'x = { a: $dy$n=function $dy$top() {} }'],
@@ -389,6 +389,16 @@ test('computed access on any object', () => {
 	]);
 });
 
+test('a pattern\'s computed key reads, like a subscript', () => {
+	const K = (k) => `$dy$k(${k})/*$dy$k*/`;
+	rewrites([
+		['const { [k]: v } = o', `const { [${K('k')}]: v } = o`],
+		['({ a: b, [k]: x.y } = o)', `({ a: b, [${K('k')}]: x.y } = o)`],
+		['function f({ [k]: v }) {}', `function f({ [${K('k')}]: v }) {}`],
+		['const { [k]: v, ...r } = o', 'const { [k]: v, ...r } = o'],
+	]);
+});
+
 test('brackets that are not a subscript, or only ever a number, stay as written', () => {
 	rewrites(
 		[
@@ -396,7 +406,7 @@ test('brackets that are not a subscript, or only ever a number, stay as written'
 			'let [a] = b; const [c] = d; var [e] = f; for (const [g] of h) {}',
 			'[a, b] = [b, a]; x = [y]; f([z]); x = [...y]; return [q]',
 			'if (x) [a] = b\nwhile (x) {}\n[c] = d',
-			'const { [k]: v } = o; x = { [k]: 1 }; class A { [k]() {} }',
+			'x = { [k]: 1 }; class A { [k]() {} }',
 			'delete o[k]; delete a.b[c]',
 			'x = y[a, b]',
 		].map((src) => [src, src]),
@@ -545,4 +555,56 @@ test('top-level lines with no semicolons stay linear', () => {
 	rewriteJs(src);
 	// (quadratic took 10 s here)
 	assert.ok(performance.now() - t < 2000);
+});
+
+// a module's export names are its interface: ns.top() calls the export as
+// written, ns.$dy$loc$ (from a rewritten ns.location) finds it too
+test('renamed bindings are exported under their own names as well', async () => {
+	globalThis.$dy$n = undefined;
+	const load = (code) => `data:text/javascript,${encodeURIComponent(rewriteJs(code))}`;
+	const sources = [
+		'export function top() { return "fn" }\nexport const location = "loc"',
+		'const top = 1, location = 2; export { top, location as place, location as postMessage }',
+		'const x = 3; export { x as top, x as location }',
+		'export const { location, top: other } = { location: 4, top: 5 }',
+		'export class top { static v = 6 }',
+		'export default function location() { return 7 } // end',
+	];
+	for (const src of sources) assert.equal(unrewriteJs(rewriteJs(src)), src, src);
+	const names = async (code) => Object.keys(await import(load(code))).filter((k) => !k.startsWith('$dy$')).sort();
+	assert.deepEqual(await names(sources[0]), ['location', 'top']);
+	assert.deepEqual(await names(sources[1]), ['place', 'postMessage', 'top']);
+	assert.deepEqual(await names(sources[2]), ['location', 'top']);
+	assert.deepEqual(await names(sources[3]), ['location', 'other']);
+	assert.deepEqual(await names(sources[4]), ['top']);
+	assert.deepEqual(await names(sources[5]), ['default']);
+
+	const dep = load(sources[0]);
+	const main = `import { top, location } from "${dep}";
+import { top as t } from "${dep}";
+import * as ns from "${dep}";
+export { top, location as here } from "${dep}";
+export * as eval_ from "${dep}";
+export const got = [top(), location, t(), ns.top()];`;
+	// (the data: URLs hold trigger words: they are strings, and stay)
+	const out = await import(load(main));
+	assert.deepEqual(out.got, ['fn', 'loc', 'fn', 'fn']);
+	assert.equal(out.top(), 'fn');
+	assert.equal(out.here, 'loc');
+	assert.equal(unrewriteJs(rewriteJs(main)), main);
+	for (const src of ['export * as top from "./a.js"', 'import def, { top, location as l } from "./a.js"', 'export { top as x, location } from "./a.js"'])
+		assert.equal(unrewriteJs(rewriteJs(src)), src, src);
+});
+
+test('root-relative module specifiers go to the module\'s own origin', () => {
+	const spec = (u) => `/p${u}`;
+	for (const [src, want] of [
+		['import "/x.js"', 'import "/p/x.js"'],
+		["export * from '/x.js'", "export * from '/p/x.js'"],
+		['import("/x.js")', 'import("/p/x.js")'],
+		['import("/a/" + b)', 'import($dy$i("/a/" + b)/*$dy$i*/)'],
+		['fetch("/api/x"); const from = "/y"', 'fetch("/api/x"); const from = "/y"'],
+		['import x from "./rel.js"; import y from "bare"', 'import x from "./rel.js"; import y from "bare"'],
+	])
+		assert.equal(rewriteJs(src, spec), want, src);
 });

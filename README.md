@@ -10,12 +10,13 @@ The best rewriter engine on the internet! Dynamo is a service-worker web proxy e
 - **169 / 169** web-platform fidelity checks and **0 / 80** escape vectors on
   [powerMouse's benchmark battery](https://github.com/Fracital/powerMouse/tree/master/bench)
   (the best published proxy, STomp, is at 159 / 169; Scramjet 120; Ultraviolet 90)
-- **~63 KB** brotli shipped to the browser, all of it (Scramjet: 861 KB, STomp: 2.7 MB)
+- **~140 KB** brotli shipped to the browser, all of it, the public suffix list included (Scramjet:
+  861 KB, STomp: 2.7 MB)
 - **~350 MB/s** JavaScript rewriting on the bench's 15 MB script corpus
   (Scramjet 3.0: 65 MB/s, Ultraviolet: 12 MB/s), with every output still parsing
 - no WebAssembly, no TLS in JavaScript, no AST, no dependencies at run time
 
-> TL;DR: Dynamo has perfect fidelity benchmarks, 0 leaks, and it's also tiny and fast (63 kb, 350mb/s rewriting speed)
+> TL;DR: Dynamo has perfect fidelity benchmarks, 0 leaks, and it's also tiny and fast (140 kb, 350mb/s rewriting speed)
 
 ```js
 // server
@@ -47,8 +48,9 @@ already sees every request a controlled page makes**, cross-origin ones included
 - **URLs stay as the page wrote them.** Proxied pages live at
   `/dynamo/~/https:example.com/real/path?real=query#frag`: only the origin is encoded (optionally
   xor-obfuscated with `codec: 'xor'`), so relative URLs, `..`, GET forms and fragments resolve
-  correctly in the browser itself. Subresource URLs, CSS, `srcset`, import specifiers and import maps
-  are never rewritten; getters return real values because they were never changed.
+  correctly in the browser itself. In documents the worker serves, the URLs of elements, stylesheets
+  and import maps are pointed at the proxy too, so the browser never names a real host; getters and
+  attribute selectors (`a[href="/login"]`) still answer as the page wrote them.
 - **The JavaScript rewriter only touches what can't be done any other way**: `location`, `top`, direct
   `eval`, `import.meta`, `postMessage` (so the browser attributes messages to the right realm), and
   computed member access (`x[k]` on anything: minified and obfuscated code holds windows in variables
@@ -85,7 +87,7 @@ adapter is in `bench/contender/`.
 | fidelity checks equal to native (of 169) | **169** | 159 | 120 | 90 | 36 |
 | escape vectors leaked (of 80) | **0** | 0 | 2 | 10 | 37 |
 | rewriter alone, MB/s (same machine) | **~345–445** | 62* | 65 | 12 | 258† |
-| shipped to the browser, brotli | **63 KB** | 2,712 KB | 861 KB | 702 KB | 1 KB‡ |
+| shipped to the browser, brotli | **140 KB** | 2,712 KB | 861 KB | 702 KB | 1 KB‡ |
 
 \* STomp's numbers are from powerMouse's published RESULTS.md (a different machine); the others ran here.
 † powerMouseV1's "rewriter" is a single string replace that parses nothing.

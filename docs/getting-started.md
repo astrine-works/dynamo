@@ -27,7 +27,8 @@ npm run demo      # http://localhost:8080/
 ```
 
 The demo is a small browser UI around the whole engine. `demo/server.js` takes a port as its first
-argument (or `PORT`), and two environment variables:
+argument (or `PORT`). Open it with `?client=libcurl` to use [libcurl.js](transports.md#libcurljs)
+instead of Epoxy. It also reads two environment variables:
 
 | Variable | Effect |
 |---|---|

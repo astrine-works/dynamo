@@ -8,7 +8,7 @@
 import { createCodec } from '../shared/url.js';
 import { createRewriter } from '../shared/rewrite.js';
 import { SANDBOX_MARK } from '../shared/html.js';
-import { KEY, realm, accessor, method, hidden, domException } from './core.js';
+import { KEY, useKey, realm, accessor, method, hidden, domException, trustedScript } from './core.js';
 import { createLocation, createWorkerLocation, installGlobals } from './location.js';
 import { installDom } from './dom.js';
 import { installNet } from './net.js';
@@ -45,6 +45,7 @@ function start(g) {
 		try {
 			delete g.$dy$adopt;
 		} catch {}
+		useKey(adopt.cfg.k);
 		if (!g[KEY]) install(g, adopt.cfg, adopt.parent);
 		return;
 	}
@@ -56,6 +57,7 @@ function start(g) {
 			return;
 		}
 		s.remove();
+		useKey(cfg.k);
 		if (g[KEY]) {
 			// an iframe's initial about:blank Window is kept when the frame
 			// navigates to a same-origin document (every proxied URL is): the
@@ -64,12 +66,13 @@ function start(g) {
 			return;
 		}
 	} else {
-		if (g[KEY]) return;
 		cfg = g.$dy$cfg;
 		try {
 			delete g.$dy$cfg;
 		} catch {}
 		if (!cfg) return;
+		useKey(cfg.k);
+		if (g[KEY]) return;
 	}
 	install(g, cfg, null);
 }
@@ -109,10 +112,35 @@ function syncGet(win) {
 }
 
 /**
+ * what this realm's runtime shows another realm's, as win[KEY]: where it is,
+ * its part of the frame tree, and what the realms of a tab share. Nothing of the
+ * cookie jar, the natives or the service worker is on it, beyond carrying the
+ * messages of a realm of its origin that has no way to the worker (send)
+ */
+function peerOf(env) {
+	const { win, h } = env;
+	const peer = {
+		win,
+		h: Object.freeze({ disguise: h.disguise, disguised: h.disguised, decorated: h.decorated, proxied: h.proxied, areas: h.areas }),
+		codec: env.codec,
+		rw: env.rw,
+		conduit: env.conduit,
+		send: (m) =>
+			['cookie', 'cookies?', 'ws', 'nav'].includes(m?.dy) && env.send({ dy: m.dy, line: m.line, url: m.url, o: m.o, x: m.x, t: m.t, c: m.c, to: m.to, origin: m.origin, top: m.top }),
+	};
+	// (set on env as its pieces are installed: read when asked for)
+	for (const name of ['location', 'secure', 'evalFn', 'pmSym', 'np', 'nps', 'histories', 'registry', 'sandboxOwners', 'locOwner', 'tried'])
+		Object.defineProperty(peer, name, { get: () => env[name], enumerable: true });
+	for (const name of ['origin', 'href', 'baseHref', 'resolve', 'isTop', 'realParent', 'realOpener', 'parentWin', 'topWin', 'view', 'shared', 'navigate', 'reboot', 'postFrom', 'announce', 'runtimeSource', 'rtcServers', 'rtcDirect'])
+		peer[name] = (...a) => env[name]?.(...a);
+	return Object.freeze(peer);
+}
+
+/**
  * set up the runtime in `win` (this realm, or a same-origin child window)
  * @param {any} win
- * @param {object} cfg  { u, p, b, x, c, r, t, o, w }
- * @param {object | null} parentEnv  the creator, for about:blank children
+ * @param {object} cfg  { u, p, b, x, k, c, v, r, t, o, w }
+ * @param {object | null} parentEnv  the creator's peer, for about:blank children
  */
 export function install(win, cfg, parentEnv) {
 	const isWindow = typeof win.window !== 'undefined' && win.window === win;
@@ -150,9 +178,38 @@ export function install(win, cfg, parentEnv) {
 			env.conduit = parentEnv ? parentEnv.conduit : conduitPage(win, `${proxyOrigin}${cfg.b}`, cfg.conduit);
 		} catch {}
 	}
-	win[KEY] = env;
+	env.peer = peerOf(env);
+	win[KEY] = env.peer;
 	Object.defineProperty(win, KEY, { enumerable: false });
 	env.get = syncGet(win);
+
+	// telling the service worker what it goes by the teller of: through this
+	// realm's own ServiceWorker object; by a request where the worker served the
+	// realm but it has none (a worker; a Window reused from an about:blank,
+	// which had no controller); from a blob: worker through the realm that made
+	// it; else through a realm of the same origin above (about:blank, srcdoc).
+	// false: there is no way
+	const { fetch: nativeFetch, BroadcastChannel: NativeBC } = win;
+	let toCreator = null;
+	env.send = (msg) => {
+		if (env.swc) env.swc.postMessage(msg);
+		else if (codec.isProxied(nativeLocation.href)) nativeFetch.call(win, `${codec.full}!/msg`, { method: 'POST', body: JSON.stringify(msg) }).catch(() => {});
+		else if (!isWindow) {
+			if (nativeLocation.protocol !== 'blob:' || !NativeBC) return false;
+			(toCreator ??= new NativeBC(`dynamo-send:${nativeLocation.href}`)).postMessage(msg);
+		} else {
+			for (const w of [env.realParent(), env.realOpener()]) {
+				try {
+					const peer = w && w !== win ? w[KEY] : null;
+					if (peer && peer.origin() === env.origin()) return peer.send(msg);
+				} catch {}
+			}
+			return false;
+		}
+		return true;
+	};
+	// this realm is about to send a frame to `to`
+	env.announce = (to, top) => env.send({ dy: 'nav', to, url: env.href(), origin: env.origin(), top });
 	// a blob: worker tells the service worker which it is (sw: rememberClient),
 	// with the native fetch and before the page's code can block the thread
 	if (!isWindow && nativeLocation.protocol === 'blob:') win.fetch(`${proxyOrigin}${cfg.p}!/worker?u=${encodeURIComponent(nativeLocation.href)}`).catch(() => {});
@@ -372,6 +429,7 @@ export function install(win, cfg, parentEnv) {
 		if (target === null || target === undefined || typeof target !== 'object') return target;
 		let te;
 		let isLoc = false;
+		// (a viewer is this realm, or another's peer)
 		try {
 			te = target[KEY];
 			if (!te && target.window === target) {
@@ -391,14 +449,27 @@ export function install(win, cfg, parentEnv) {
 		}
 		if (!te) return target;
 		if (te.origin() === viewer.origin() && te.origin() !== 'null') return target;
-		if (te === viewer) return target;
+		if (te === viewer || te === viewer.peer) return target;
 		let r = restricted.get(target);
 		if (!r) {
-			r = isLoc ? restrictedLocation(te) : restrictedWindow(target, te);
+			// (asked of the viewed realm: see env.shared)
+			r = te.shared(`${isLoc ? 'location ' : ''}${viewer.origin()}`, () => (isLoc ? restrictedLocation(te) : restrictedWindow(target, te)));
 			restricted.set(target, r);
 		}
 		return r;
 	};
+	// Natively another origin's window is one object to everyone, and code
+	// compares it: `do i = i ? i.parent : window; while (i !== top)` asks each
+	// realm on the way up for its parent, and never ends if each has a wrapper
+	// of its own. So the viewed realm hands the viewers of one origin the same
+	// one. (Weakly: the wrapper is a viewer's, and must not keep it alive.)
+	const wrappers = new Map();
+	env.shared = (key, make) => {
+		let r = wrappers.get(key)?.deref();
+		if (!r) wrappers.set(key, new WeakRef((r = make())));
+		return r;
+	};
+	// location object -> the peer of its realm
 	const locOwner = parentEnv?.locOwner ?? new WeakMap();
 	env.locOwner = locOwner;
 	// navigate another window from this realm, so the browser counts this
@@ -584,7 +655,8 @@ export function install(win, cfg, parentEnv) {
 				if (/html|xml/i.test(d.contentType) && d.readyState === 'loading') return;
 			}
 			tried.add(doc);
-			const next = { ...env.cfg, u: codec.decode(href) ?? href, c: undefined };
+			// (an about:blank is its creator's site: what it was served with holds)
+			const next = { ...env.cfg, u: codec.decode(href) ?? href, ...(codec.isProxied(href) ? { c: undefined, v: undefined } : {}) };
 			let scripts = true;
 			try {
 				const fe = Object.getOwnPropertyDescriptor(w, 'frameElement')?.get?.call(w);
@@ -593,13 +665,13 @@ export function install(win, cfg, parentEnv) {
 			} catch {}
 			const src = scripts ? env.runtimeSource() : '';
 			if (src) {
-				Object.defineProperty(w, '$dy$adopt', { value: { cfg: next, parent: env }, configurable: true });
+				Object.defineProperty(w, '$dy$adopt', { value: { cfg: next, parent: env.peer }, configurable: true });
 				// the child's own eval, before anything can have replaced it
 				try {
 					w.eval(src);
 				} catch {}
 			}
-			if (!w[KEY]) install(w, next, env);
+			if (!w[KEY]) install(w, next, env.peer);
 		} catch {}
 	};
 	// the runtime's own source, to evaluate in children (from the HTTP cache)
@@ -617,13 +689,16 @@ export function install(win, cfg, parentEnv) {
 
 	// --- the pieces ----------------------------------------------------------------
 	env.location = isWindow ? createLocation(env) : createWorkerLocation(env);
-	locOwner.set(env.location, env);
+	locOwner.set(env.location, env.peer);
 	// eval and its indirect forms
 	const nativeEval = win.eval;
+	const scriptText = trustedScript(win);
 	env.evalFn = h.disguise(
 		{
 			eval(x) {
-				return nativeEval(typeof x === 'string' ? rw.js(x) : x);
+				const s = scriptText(x);
+				// (anything else eval hands back unchanged)
+				return nativeEval(typeof s === 'string' ? rw.js(s) : x);
 			},
 		}.eval,
 		nativeEval,
@@ -661,7 +736,11 @@ export function install(win, cfg, parentEnv) {
 			env.swc?.postMessage({ dy: 'hello', url: env.href(), origin: env.origin(), top: env.isTop() });
 		} catch {}
 	}
-	if (isWindow && !parentEnv) hello();
+	if (isWindow && !parentEnv) {
+		hello();
+		// (history.pushState renames the document)
+		win.navigation?.addEventListener('currententrychange', hello);
+	}
 	return env;
 }
 

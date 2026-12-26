@@ -4,14 +4,15 @@
 // The port can die without a word (the SharedWorker goes with the last page
 // that started it), so a silent one is pinged, and replaced when it does not
 // answer.
+import { withCache } from './cache.js';
 
 const gone = (unsent) => Object.assign(new Error('conduit is gone'), { gone: true, unsent });
 
 /**
  * @param {() => Promise<MessagePort | null>} connect  a port to the SharedWorker, or null when no page can provide one
- * @param {{ idle?: number, timeout?: number, left?: () => Promise<boolean> }} [o]  how long a port may be silent before it is asked whether it is there, how long it has to say so, and whether the page that gave the port has left
+ * @param {{ idle?: number, timeout?: number, left?: () => Promise<boolean>, storage?: CacheStorage }} [o]  how long a port may be silent before it is asked whether it is there, how long it has to say so, whether the page that gave the port has left, and where responses are cached (`caches` where there is one)
  */
-export function createConduitTransport(connect, { idle = 1000, timeout = 5000, left } = {}) {
+export function createConduitTransport(connect, { idle = 1000, timeout = 5000, left, storage } = {}) {
 	let nextId = 1;
 	// the port new requests take: { port, heard, waiters }
 	let current = null;
@@ -62,6 +63,7 @@ export function createConduitTransport(connect, { idle = 1000, timeout = 5000, l
 	const done = (id) => {
 		const f = inflight.get(id);
 		if (!inflight.delete(id)) return false;
+		f.off?.();
 		rest();
 		release(f.on);
 		return true;
@@ -72,6 +74,7 @@ export function createConduitTransport(connect, { idle = 1000, timeout = 5000, l
 		for (const [id, f] of inflight) {
 			if (f.on !== link) continue;
 			inflight.delete(id);
+			f.off?.();
 			f.fail(gone(false));
 		}
 		rest();
@@ -167,9 +170,11 @@ export function createConduitTransport(connect, { idle = 1000, timeout = 5000, l
 			const transfer = body instanceof ArrayBuffer ? [body] : [];
 			p.postMessage({ type: 'fetch', id, url, method, headers, body: body ?? null }, transfer);
 			signal?.addEventListener('abort', abort, { once: true });
+			// (a signal made of long-lived ones keeps whatever still listens)
+			f.off = () => signal?.removeEventListener('abort', abort);
 		});
 
-	return {
+	const transport = {
 		async request(url, init) {
 			for (let attempt = 0; ; attempt++) {
 				if (init.signal?.aborted) throw new DOMException('aborted', 'AbortError');
@@ -190,6 +195,15 @@ export function createConduitTransport(connect, { idle = 1000, timeout = 5000, l
 			inflight.clear();
 		},
 	};
+	// bytes off a socket: the browser's HTTP cache never sees them
+	const cached = withCache(transport, { storage });
+	/** hand the SharedWorker a message; false where no port to it is to be had */
+	cached.post = async (msg) => {
+		const link = await reach();
+		link?.port.postMessage(msg);
+		return !!link;
+	};
+	return cached;
 }
 
 /**
@@ -217,6 +231,11 @@ export function withFallback(primary, fallback, { ttl = 10 * 60e3, max = 256 } =
 		avoid.set(origin, until);
 		if (avoid.size > max) for (const [k, v] of avoid) if (v !== Infinity) return avoid.delete(k);
 	};
+	// what goes past the primary may still change what it has cached
+	const past = (url, init) => {
+		if (!/^(?:GET|HEAD|OPTIONS|TRACE)$/.test(init.method ?? 'GET')) primary.invalidate?.(url);
+		return fallback.request(url, init);
+	};
 	return {
 		async request(url, init) {
 			if (
@@ -224,11 +243,11 @@ export function withFallback(primary, fallback, { ttl = 10 * 60e3, max = 256 } =
 				url.includes('__cf_chl') ||
 				init.keyed?.some(([k, v]) => k === 'cookie' && /(?:^|; )cf_clearance=/.test(v))
 			)
-				return fallback.request(url, init);
+				return past(url, init);
 			const origin = new URL(url).origin;
 			const until = avoid.get(origin);
 			if (until !== undefined) {
-				if (until > Date.now()) return fallback.request(url, init);
+				if (until > Date.now()) return past(url, init);
 				avoid.delete(origin);
 			}
 			// a body is sent once: only what can be asked again is

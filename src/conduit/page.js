@@ -60,12 +60,12 @@ export function conduitPage(win, base, config) {
 
 	return {
 		connect,
-		/** open a WebSocket; `on` receives its { event, data, code, reason } */
-		open(url, protocols, headers, on) {
+		/** open a WebSocket; `on` receives its { event, data, code, reason }. `ticket`: the service worker's word on it (its cookies) is to be waited for */
+		open(url, protocols, headers, ticket, on) {
 			const p = connect();
 			const id = nextId++;
 			sockets.set(id, on);
-			p.postMessage({ type: 'ws-open', id, url, protocols, headers });
+			p.postMessage({ type: 'ws-open', id, url, protocols, headers, ticket });
 			return {
 				send: (data) => p.postMessage({ type: 'ws-send', id, data }, data instanceof ArrayBuffer ? [data] : []),
 				close: (code, reason) => p.postMessage({ type: 'ws-close', id, code, reason }),

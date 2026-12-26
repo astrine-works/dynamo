@@ -59,11 +59,32 @@ test('static import specifiers name the same URL import() and the import map do'
 	assert.equal(inline(`import * as r from 'https://cdn.example/b.js';`), `import * as r from '${to}b.js';`);
 	assert.equal(
 		inline(`import d, {\n x as y,\n z\n} from "https://cdn.example/c.js?q=1";\nimport("https://cdn.example/d.js");`),
-		`import d, {\n x as y,\n z\n} from "${to}c.js?q=1";\nimport($dy$i("https://cdn.example/d.js")/*$dy$i*/);`,
+		`import d, {\n x as y,\n z\n} from "${to}c.js?q=1";\nimport($dy$i("https://cdn.example/d.js","https://site.example")/*$dy$i*/);`,
 	);
 	// what stays: relative specifiers (they resolve under the proxy), and text that only looks like an import
 	const same = `import a from "./a.js"; import { b } from "../b.js"; const s = 'import "https://cdn.example/x.js"'; obj.import = "https://cdn.example/y.js";`;
 	assert.equal(inline(same), same);
+});
+
+// two URLs for one module are two instances of it (two copies of a framework)
+test("a root-relative module has one URL: its own origin's, however it is named", () => {
+	const src = `import a from "/a.js"; import("/b.js"); import(path); import(\`/c/\${x}\`)`;
+	const out = rw.js(src, 'https://cdn.example/m/main.js');
+	assert.ok(out.includes(`from "${P}https:cdn.example/a.js"`), out);
+	assert.ok(out.includes(`import("${P}https:cdn.example/b.js")`), out);
+	// a computed one is resolved at run time, against the same origin
+	assert.ok(out.includes('import($dy$i(path,"https://cdn.example")/*$dy$i*/)'), out);
+	assert.equal(unrewriteJs(rw.js('import(path, o)', 'https://cdn.example/m.js')), 'import(path, o)');
+	const inline = page('<script type="module">import "/x.js"</script>');
+	assert.ok(inline.includes(`import "${P}https:site.example/x.js"`), inline);
+	// and an import map's keys and targets agree, controlled by the worker or not
+	const d = createRewriter(codec, { inject: () => '' }).document('https://site.example/app/', {});
+	const map = d.write('<script type="importmap">{"imports":{"v":"/v.js","/lib/":"/lib@2/","l":"./l.js"}}</script>') + d.end();
+	assert.deepEqual(JSON.parse(map.slice(map.indexOf('>') + 1, map.lastIndexOf('<'))).imports, {
+		v: `${P}https:site.example/v.js`,
+		[`${P}https:site.example/lib/`]: `${P}https:site.example/lib@2/`,
+		l: './l.js',
+	});
 });
 
 test('a static import with a long clause is still found', () => {

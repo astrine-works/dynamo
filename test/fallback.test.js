@@ -1,6 +1,81 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { build } from 'esbuild';
 import { withFallback } from '../src/conduit/index.js';
+
+// the SharedWorker, bundled with `client` in place of the TLS client, and a
+// port to it that records what it posts back
+const workerCode = (
+	await build({
+		entryPoints: [new URL('../src/conduit/worker.js', import.meta.url).pathname],
+		bundle: true,
+		write: false,
+		format: 'iife',
+		logLevel: 'silent',
+		plugins: [
+			{
+				name: 'fake-client',
+				setup(b) {
+					b.onResolve({ filter: /\/(?:epoxy|libcurl)\.js$/ }, (a) => ({ path: a.path, namespace: 'fake' }));
+					b.onLoad({ filter: /./, namespace: 'fake' }, () => ({
+						contents: 'export const loadEpoxy = async () => self.client; export const loadLibcurl = loadEpoxy;',
+					}));
+				},
+			},
+		],
+	})
+).outputFiles[0].text;
+
+function conduit(client) {
+	const self = { client };
+	new Function('self', workerCode)(self);
+	const posted = [];
+	const port = { postMessage: (m) => posted.push(m), start() {} };
+	self.onconnect({ ports: [port] });
+	const send = (data) => port.onmessage({ data });
+	send({ type: 'init', config: {} });
+	return { send, posted };
+}
+const tick = () => new Promise((r) => setTimeout(r, 10));
+
+test('a fetch cancelled before its response head stops the download', async () => {
+	let answer;
+	let cancelled = false;
+	const w = conduit({ fetch: () => new Promise((r) => (answer = r)) });
+	w.send({ type: 'fetch', id: 1, url: 'https://a.test/big' });
+	await tick();
+	w.send({ type: 'fetch-cancel', id: 1 });
+	answer({ status: 200, headers: [], body: new ReadableStream({ cancel: () => void (cancelled = true) }) });
+	await tick();
+	assert.ok(cancelled);
+	assert.deepEqual(w.posted, []);
+});
+
+test('a WebSocket closed while connecting fails, and the socket it gets later is closed', async () => {
+	let connected;
+	const closed = [];
+	const w = conduit({
+		socket: (url, protocols, headers, on) =>
+			new Promise((resolve) => {
+				connected = () => {
+					on.open('');
+					resolve({ send() {}, close: (code) => closed.push(code) });
+				};
+			}),
+	});
+	w.send({ type: 'ws-open', id: 1, url: 'wss://a.test/' });
+	await tick();
+	w.send({ type: 'ws-close', id: 1 });
+	const events = () => w.posted.map((m) => [m.event, m.code]);
+	assert.deepEqual(events(), [
+		['error', undefined],
+		['close', 1006],
+	]);
+	connected();
+	await tick();
+	assert.deepEqual(closed, [1000]);
+	assert.equal(w.posted.length, 2, 'nothing more is said of it');
+});
 
 const make = (fn) => {
 	const calls = [];

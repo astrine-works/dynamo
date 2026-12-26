@@ -5,6 +5,78 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
+Rebuild (`npm run build`) and restart the server together: relayed WebSockets use a new route.
+
+### Added
+
+- The conduit transport has an HTTP cache, so scripts, styles, fonts and images are no longer
+  downloaded again on every page load.
+- `bench/sites/`: loads real sites through both transports and reports what broke.
+
+### Changed
+
+- With the Epoxy client, `WebSocket.protocol` is the subprotocol the server picked, not the first one
+  the page offered.
+- The browser downloads about 140 KB (was 63 KB): the public suffix list is now included.
+
+### Security
+
+- A link to the relay URL, or a proxied URL the service worker did not answer, could run a site's
+  scripts on the proxy's origin, where they could read every site's cookies.
+- Private addresses were reachable over the WebSocket route and when written as IPv4-mapped IPv6.
+- Page script could reach the runtime and every site's cookies, HttpOnly included; internal routes
+  handed them to any caller, and workers received them all. HttpOnly cookies now never reach a page.
+- A request with non-Latin-1 header text or malformed metadata could crash the server.
+- Cookies could be set for public suffixes such as `co.uk` or `github.io`.
+
+### Fixed
+
+- open.spotify.com stayed on a gray screen when signed in (conduit with Epoxy): Epoxy's WebSocket
+  handshake, which Spotify never answers, is replaced by dynamo's own over Epoxy's TLS stream.
+- With Epoxy, every response ended by closing its connection lost its last 40–100 KB and was treated
+  as complete.
+- Connections, event streams and long polls that stayed quiet for `timeout` were closed.
+- Scripts: `Object.entries`, `values` and `assign` of `window`, and destructuring with string or
+  computed keys, returned the proxy's address; `ns.top()` on a module exporting `top` threw;
+  `{ __proto__: null }` objects lost `.location`; root-relative imports in another origin's module
+  loaded from the wrong host; Trusted Types passed to `eval` or timers ran unrewritten; Shift_JIS,
+  GBK, Big5 and GB18030 scripts escaped rewriting.
+- Markup: URL attribute selectors (`a[href="/login"]`) did not match; an unclosed `<svg>` or `<math>`
+  broke later scripts; `target="_top"` navigated the host page; style sheets added with `integrity`
+  were blocked; characters split across chunks in `<textarea>` were corrupted.
+- Cookies and origin: navigations from pages with a strict referrer policy, or after a service worker
+  restart, sent the wrong cookies and `Sec-Fetch-*`; `Authorization` followed cross-origin redirects.
+- Platform: `navigator.serviceWorker.ready` never resolved; `cookieStore`, the origin private file
+  system and storage buckets were not per site; `Storage.prototype` methods threw on `localStorage`;
+  `Error.prepareStackTrace` could recurse; blob URLs failed in `new Audio()` and worklets.
+- Network: `Link` headers were hidden from `fetch`; progress passed 100% on compressed responses;
+  cancelled requests and WebSockets closed while connecting kept running.
+- The "Loading…" page replaced the registered service worker, dropping options such as `conduit`.
+- Relayed WebSockets send the browser's own handshake headers; Discord's login socket was refused.
+- `import()` with a root-relative path in another origin's module, or a computed one, loaded from the
+  wrong host (vuejs.org and chatgpt.com failed).
+- `fetch` with `keepalive` bypassed the service worker in Firefox (reddit.com rendered in part over
+  the relay).
+- Every frame of a site rewrote the cookie mirror on each cookie change, raising a `storage` event in
+  every proxied frame: on pages full of ad frames, tens of thousands in seconds.
+- Ad scripts that walk up to `top` comparing windows never finished in a frame nested under another
+  origin's, freezing the tab: each frame handed out its own wrapper for the same window.
+- Chrome: scripts and stylesheets loaded by `about:blank` frames (ad frames filled with
+  `document.write`) pass the service worker by, and arrived unrewritten, seeing the host page as
+  `top` (bbc.com froze). The server now rewrites them.
+- A cookie getter or setter borrowed from a fresh frame read and wrote the host page's cookies.
+- Conduit: a page's WebSockets stayed open upstream after it was left, and each one that closed
+  opened another tunnel to the server.
+
+### Known issues
+
+- Pages that create hundreds of frames (speedtest.net's ads) can saturate the tab and use gigabytes
+  of memory, mostly over conduit: each frame costs the runtime about 19 ms and 2.5 MB.
+- Conduit: an HTTP/1.1 response still streaming when its page is left stays open upstream until the
+  last proxied tab closes. Epoxy drops the connection without closing its stream.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

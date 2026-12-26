@@ -10,6 +10,7 @@
 //
 // Same interface as upstream.js:
 //   impersonating(url, method, headers) -> { on('response' | 'error'), end(body), destroy() }
+// (header values are bytes, one per char)
 
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -86,6 +87,11 @@ function ordered(family, headers) {
 	return headers.sort((a, b) => rank(a) - rank(b));
 }
 
+// curl is given its headers as arguments, which Node encodes as UTF-8: the
+// text whose encoding is these bytes, where there is one
+const argvText = (v) => (/[\x80-\xff]/.test(v) ? Buffer.from(v, 'latin1').toString('utf8') : v);
+const argvSafe = (v) => !/[\x80-\xff]/.test(v) || Buffer.from(argvText(v)).equals(Buffer.from(v, 'latin1'));
+
 const STATUS = /^HTTP\/[\d.]+\s+(\d{3})\s*(.*)$/;
 
 // the curl_firefoxNN / curl_chromeNN commands run curl with --compressed: it
@@ -97,7 +103,7 @@ const decodedByCurl = (encoding) => encoding.split(',').every((e) => DECODED.has
  * @param {object} o
  * @param {(host: string, opts: object, cb: Function) => void} o.lookup  the relay's own (it refuses private addresses)
  * @param {number} o.timeout  ms until the response starts
- * @param {number} [o.concurrency]  curl processes at once
+ * @param {number} [o.concurrency]  curl processes still waiting for their response, at once
  * @param {Record<string, [number, string][]>} [o.profiles]
  */
 export function createImpersonating({ lookup, timeout, concurrency = 24, profiles = findProfiles() }) {
@@ -176,7 +182,7 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 			const names = ['host'];
 			for (const [k, v] of ordered(profile?.[1] ?? 'firefox', list)) {
 				names.push(k);
-				args.push('-H', `${k}: ${String(v).replace(/[\r\n]+/g, ' ')}`);
+				args.push('-H', `${k}: ${argvText(String(v)).replace(/[\r\n]+/g, ' ')}`);
 			}
 			if (profile) args.push('--http-header-order', names.join(','));
 			args.push('-H', 'Expect:', url.href);
@@ -227,6 +233,9 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 					bodyStream = new PassThrough();
 					Object.assign(bodyStream, { statusCode: code, statusMessage: status[2], rawHeaders: raw, headers: map });
 					responded = true;
+					// a body may run for hours (an event stream, a long poll): it
+					// holds no slot the next request is waiting for
+					release();
 					proc.stdout.off('data', onData);
 					if (head.length) bodyStream.write(head);
 					proc.stdout.pipe(bodyStream);
@@ -284,9 +293,9 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 		available,
 		profiles,
 		request,
-		/** a request through the profile matching `headers['user-agent']`, or null when there is none */
+		/** a request through the profile matching `headers['user-agent']`, or null when curl cannot make it */
 		for(url, method, headers) {
-			if (url.protocol !== 'https:') return null;
+			if (url.protocol !== 'https:' || !Object.values(headers).every((v) => argvSafe(String(v)))) return null;
 			const bin = pickProfile(profiles, headers['user-agent']);
 			return bin ? request(bin, url, method, headers) : null;
 		},

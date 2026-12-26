@@ -55,6 +55,8 @@ function proxied() {
 		evalFn: (x) => nativeEval(typeof x === 'string' ? rewriteJs(x) : x),
 	};
 	installGlobals(env);
+	// (as the runtime marks a window it has set up)
+	Object.defineProperty(win, KEY, { value: env });
 	const run = (body) => vm.runInContext(rewriteJs(`(function () { ${body} })()`), ctx);
 	run.env = env;
 	run.ctx = ctx;
@@ -98,6 +100,28 @@ const cases = {
 	'proxy revocable': 'const seen = []; const r = Proxy.revocable({}, { get(t, k) { seen.push(k); return 2 } }); const v = r.proxy.location; r.revoke(); try { r.proxy.location } catch (e) { return [v, seen, e.name] }',
 	'proxy returns globals': 'const p = new Proxy({}, { get: (t, k) => window[k] }); return [p.location === location, p.location.href, typeof p.eval, p.eval("1 + 1")]',
 	'Proxy looks native': 'let threw; try { Proxy({}, {}) } catch (e) { threw = e.name } return [typeof Proxy, Proxy.name, Proxy.length, String(Proxy), "prototype" in Proxy, threw, Proxy.revocable.name, Proxy.revocable.length, String(Proxy.revocable), new Proxy(function () { return 7 }, {})()]',
+
+	// a pattern's keys, however they are spelled
+	'string key pattern': 'const { "location": l, "top": t } = window; return [l.href, t === window]',
+	'computed key pattern': 'const k = "location"; const { [k]: l, ["t" + "op"]: t } = window; return [l.href, t === window]',
+	'computed key parameter': 'const k = "location"; return (function ({ [k]: l }) { return l.protocol })(window)',
+	'computed key pattern of a plain object': 'const k = "top"; const { [k]: t, "location": l } = { top: 1, location: 2 }; return [t, l]',
+	'string keys in a literal and a case': 'const o = { "location": 1, ["top"]: 2 }; let r; switch (o && "top") { case "top": r = 3 } return [o, r]',
+
+	// a key that is made a string at the subscript
+	'array key': 'return window[["location"]].href',
+	'object key read once': 'let n = 0; const k = { toString() { n++; return "location" } }; return [window[k].href, n]',
+
+	// a window's values read in bulk
+	'entries of window': 'return Object.entries(window).filter(([k]) => k === "location" || k === "top").map(([, v]) => v === window ? "window" : v.href)',
+	'values of window': 'return Object.values(window).map(String).filter((s) => s.includes("real.example")).length',
+	'assign from window': 'const o = Object.assign({}, window); return [o.location.href, o.top === window]',
+	'assign stays assign': 'const a = { x: 1 }; return [Object.assign(a, { y: 2 }, null, { x: 3 }) === a, a, Object.assign.name, Object.assign.length, Object.entries({ top: 1, location: 2 }), Object.values("ab")]',
+
+	// a literal without a prototype
+	'literal without prototype': 'const o = { __proto__: null, location: 1 }; return [o.location, o.top, Object.keys(o), Object.getPrototypeOf(o), o.__proto__ === undefined]',
+	'empty literal without prototype': 'const o = { __proto__: null }; o.top = 4; o.location = 5; return [o.top, o.location, JSON.stringify(o)]',
+	'__proto__ elsewhere': 'const p = { x: 1 }; const o = { __proto__: p }; const { __proto__: q = null } = o; return [o.x, q === p, ({ "__proto__": null }).toString]',
 
 	// with
 	'with own': 'const o = { location: "w", top: "t" }; with (o) { return [location, top] }',
@@ -150,7 +174,6 @@ const cases = {
 // what dynamo still answers differently (README, Limits): the native result
 // each of these should have once fixed
 const known = {
-	'literal without prototype': ['const o = { __proto__: null, location: 1 }; return o.location', 1],
 	'class declaration name': ['class top {} return top.name', 'top'],
 	'inferred name': ['var top = function () {}; return top.name', 'top'],
 	'expression after an operator': ['return (0 || function top() {}).name', 'top'],

@@ -249,7 +249,7 @@ test('a rewritten URL keeps the bytes of a byte-for-byte document', () => {
 test('an import map comes out right whatever the encoding', () => {
 	const out = all('<script type="importmap">{"imports":{"é":"/a.js"}}</script>');
 	assert.doesNotMatch(out, /[^\x00-\x7f]/);
-	assert.ok(out.includes('"\\u00e9":"/dy/~/https:ex.com/a.js"'), out);
+	assert.ok(out.includes('"\\u00e9":"http://proxy.test/dy/~/https:ex.com/a.js"'), out);
 });
 
 test('scripts and styles in SVG and XML are character data', () => {
@@ -267,4 +267,71 @@ test('scripts and styles in SVG and XML are character data', () => {
 		const html = `<svg><g>${end}<style>a::after{content:"&apos;";background:url(/x.png)}</style>`;
 		assert.ok(all(html).includes('content:"&apos;";background:url(/dy/~/https:ex.com/x.png)'), end);
 	}
+});
+
+// the tree builder leaves foreign content at an end tag of an element around it:
+// what follows is HTML, where a script's text is not character data
+test('an end tag of an ancestor closes an unclosed <svg> or <math>', () => {
+	for (const open of ['<div><svg></div>', '<table><tr><td><math><mi></td>', '<a href="#"><svg><g></a>', '<p><span><svg><path></span>']) {
+		const out = doc(`${open}<script>if (a && b < c) location.href = 1</script>`);
+		assert.match(out, /<script>if \(a && b < c\) \$dy\$loc\$\.href = 1<\/script>/, open);
+	}
+});
+
+test('end tags that name nothing around an <svg> leave it open', () => {
+	// (a stray </div>, the foreign <a> inside an HTML one, </body>)
+	for (const open of ['<svg></div>', '<a><svg><a></a>', '<body><svg></body>', '<span></span><svg></span>']) {
+		const svg = `${open}<title><a href="//real.test/">x</a></title>`;
+		assert.doesNotMatch(doc(svg), /href="\/\/real\.test/, open);
+	}
+});
+
+test('a raw text chunk boundary does not split a surrogate pair', () => {
+	const html = `<textarea>${'\u{1f600}'.repeat(8)}</textarea>`;
+	for (let cut = 1; cut < html.length; cut++) {
+		// (a decoder never splits a pair across the chunks it hands over)
+		if ((html.charCodeAt(cut - 1) & 0xfc00) === 0xd800) continue;
+		const r = rw.document('https://ex.com/');
+		for (const piece of [r.write(html.slice(0, cut)), r.write(html.slice(cut)), r.end()])
+			assert.ok(piece.isWellFormed(), `cut at ${cut}: ${JSON.stringify(piece)}`);
+	}
+});
+
+// bytes as the worker reads and writes a legacy charset
+const fromBytes = (bytes) => new TextDecoder('x-user-defined').decode(Uint8Array.from(bytes));
+const toBytes = (s) => Uint8Array.from(s, (c) => (c.charCodeAt(0) < 0x80 ? c.charCodeAt(0) : c.charCodeAt(0) >= 0xf780 ? c.charCodeAt(0) - 0xf700 : 0x3f));
+// pairs whose second byte is ASCII
+const TRAILS = {
+	shift_jis: [0x95, 0x5c],
+	gbk: [0x81, 0x5c],
+	big5: [0xa5, 0x5c],
+	gb18030: [0x81, 0x30, 0x81, 0x30, 0x81, 0x5c],
+};
+
+test('a second byte that is ASCII does not derail an inline script or handler', () => {
+	for (const [charset, pair] of Object.entries(TRAILS)) {
+		const high = fromBytes(pair);
+		const code = `var s = "${high}", t = '${high}[', u = /${high}/; location.href = s`;
+		const html = `<script>${code}</script><a onclick="f(&quot;${high}&quot;, location)">x</a>`;
+		for (const [meta, extra] of [
+			[`<meta charset="${charset}">`, undefined],
+			[`<meta http-equiv="Content-Type" content="text/html; charset=${charset}">`, undefined],
+			['', { charset }],
+		]) {
+			const r = rw.document('https://ex.com/', extra);
+			const out = r.write(meta + html) + r.end();
+			assert.match(out, /\$dy\$loc\$\.href = s<\/script>/, `${charset} ${meta}`);
+			assert.match(out, /onclick="f\(&quot;[^"]*\$dy\$/, `${charset} handler`);
+			// every byte of the script's own comes out as it went in
+			const bytes = Buffer.from(toBytes(out));
+			assert.ok(bytes.includes(Buffer.from(toBytes(`var s = "${high}", t = '${high}[', u = /${high}/; `))), charset);
+			assert.ok(!bytes.includes(0x3f), charset);
+		}
+	}
+});
+
+test('private-use characters of a UTF-8 script are not taken for trail bytes', () => {
+	const r = rw.document('https://ex.com/', { charset: 'utf-8' });
+	const out = r.write('<meta charset="shift_jis"><script>location.href = "\uf75c"</script>') + r.end();
+	assert.match(out, /\$dy\$loc\$\.href = "\uf75c"/);
 });

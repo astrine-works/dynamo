@@ -113,6 +113,26 @@ export function installBlob(env) {
 		method(h, win.XMLHttpRequest.prototype, 'open', function (n, m, url, ...rest) {
 			return n.call(this, m, typeof url === 'string' ? blobIn(url) : url instanceof win.URL ? blobIn(url.href) : url, ...rest);
 		});
+	if (win.Worklet)
+		method(h, win.Worklet.prototype, 'addModule', function (n, ...a) {
+			if (a.length) a[0] = blobIn(env.sub(`${a[0]}`));
+			return n.apply(this, a);
+		});
+	// notification artwork is fetched by the browser
+	if (win.Notification) {
+		const NN = win.Notification;
+		const art = ['icon', 'image', 'badge'];
+		construct(h, win, 'Notification', ([title, options], nt) => {
+			if (options === null || typeof options !== 'object') return Reflect.construct(NN, [title, options], nt);
+			const o = { ...options };
+			for (const k of art) if (o[k] !== undefined) o[k] = blobIn(`${o[k]}`);
+			return Reflect.construct(NN, [title, o], nt);
+		});
+		for (const k of art)
+			accessor(h, NN.prototype, k, function (g) {
+				return blobOut(g.call(this));
+			});
+	}
 	if (win.FontFace) {
 		const NF = win.FontFace;
 		// (its url() is fetched by the browser: in proxy form, as a stylesheet's)
@@ -146,6 +166,16 @@ export function installBlob(env) {
 					s.call(this, typeof v === 'string' ? blobIn(v) : v);
 				},
 			);
+	}
+	// new Audio(url) sets src behind the setter's back: set it through the hooks
+	if (win.Audio) {
+		const NA = win.Audio;
+		const setSrc = Object.getOwnPropertyDescriptor(win.HTMLMediaElement.prototype, 'src').set;
+		construct(h, win, 'Audio', ([src], nt) => {
+			const audio = Reflect.construct(NA, [], nt);
+			if (src !== undefined) setSrc.call(audio, `${src}`);
+			return audio;
+		});
 	}
 	if (win.HTMLScriptElement)
 		accessor(

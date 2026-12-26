@@ -120,16 +120,25 @@ export function installGlobals(env) {
 		set: h.disguise(() => {}, null, 'set top'),
 	});
 	hidden(win, '$dy$eval', { value: env.evalFn, writable: true, configurable: true });
-	hidden(win, '$dy$e', { value: (x) => (typeof x === 'string' ? env.rw.js(x) : x) });
+	// eval runs a TrustedScript's text too
+	const tt = win.trustedTypes;
+	const nIsScript = tt?.isScript;
+	hidden(win, '$dy$e', {
+		value: (x) => (typeof x === 'string' ? env.rw.js(x) : nIsScript && nIsScript.call(tt, x) ? env.rw.js(String(x)) : x),
+	});
 	hidden(win, '$dy$m', { value: env.meta });
 	// import(x): a blob: specifier mapped to its real (rewritten) URL, an
-	// absolute http(s) one to its proxy form (a relative one resolves against
-	// the module's own proxied URL by itself)
+	// absolute http(s) or root-relative one to its proxy form (a relative one
+	// resolves against the module's own proxied URL by itself). from: the
+	// origin of the script that imports, where the rewriter knew it
 	hidden(win, '$dy$i', {
-		value: (x) => {
+		value: (x, from) => {
 			const v = typeof x === 'string' ? x : win.URL && x instanceof win.URL ? x.href : x;
 			if (typeof v !== 'string') return x;
 			if (/^(?:https?:)?\/\//i.test(v) && env.sub) return env.sub(v);
+			// (under the proxy's own origin it would be a second URL for the
+			// module, and so a second instance of it)
+			if (v.charCodeAt(0) === 47 && env.sub) return env.sub(from === undefined || v.startsWith(env.base) ? v : from + v);
 			if (/^data:/i.test(v)) return dataScript(v, env.rw.js) ?? x;
 			if (!v.startsWith('blob:') || !env.blobIn) return x;
 			const r = env.blobIn(v);
@@ -137,9 +146,15 @@ export function installGlobals(env) {
 		},
 	});
 	// window[k], document[k]: the names the rewriter would have swapped
+	const nKeys = win.Reflect.ownKeys;
 	hidden(win, '$dy$k', {
 		value: (k) => {
-			if (typeof k !== 'string') return k;
+			if (typeof k !== 'string') {
+				if (k === null || (typeof k !== 'object' && typeof k !== 'function')) return k;
+				// window[["location"]]: made a property key here, once
+				k = nKeys({ [k]: 0 })[0];
+				if (typeof k !== 'string') return k;
+			}
 			switch (k) {
 				case 'location':
 					return '$dy$loc$';
@@ -193,7 +208,7 @@ export function installGlobals(env) {
 			function () {
 				if (this !== null && typeof this === 'object') {
 					const e = envOf(this);
-					if (e) return e.view(e.location, env);
+					if (e) return e.view(e.location, env.peer);
 					if (this.nodeType === 9) return null; // a document without a window
 				}
 				return this.location;
@@ -313,6 +328,8 @@ export function installGlobals(env) {
 		nDefine(NP, UNSC, scopes);
 	} catch {}
 	env.np = NP;
+	// {__proto__: null}, rewritten
+	hidden(win, '$dy$np', { value: NP });
 	/** every realm's hidden prototype this one has met */
 	const nps = env.parent?.nps ?? new WeakSet();
 	nps.add(NP);
@@ -526,6 +543,36 @@ export function installGlobals(env) {
 		if (r.location) r.location = shownAs(o, 'location', r.location);
 		return r;
 	}, nGOPDs);
+
+	// A window's (or a document's) values, read in bulk, answer as reading
+	// each would
+	const nEntries = O.entries;
+	const nValues = O.values;
+	const nAssign = O.assign;
+	const entriesOf = (o) => {
+		const r = nEntries(o);
+		for (const pair of r) if (renamed(o, pair[0])) pair[1] = o[to(pair[0])];
+		return r;
+	};
+	O.entries = h.disguise(function entries(o) {
+		return decorated.has(o) ? entriesOf(o) : nEntries(o);
+	}, nEntries);
+	O.values = h.disguise(function values(o) {
+		return decorated.has(o) ? entriesOf(o).map((pair) => pair[1]) : nValues(o);
+	}, nValues);
+	O.assign = h.disguise(function assign(target, source) {
+		let bulk = false;
+		for (let i = 1; i < arguments.length; i++) bulk ||= decorated.has(arguments[i]);
+		if (!bulk) return nAssign.apply(this, arguments);
+		const out = nAssign(target);
+		for (let i = 1; i < arguments.length; i++) {
+			const from = arguments[i];
+			nAssign(out, from);
+			for (const k of ['top', 'location']) if (renamed(from, k) && nPIE.call(from, k)) out[k] = from[to(k)];
+		}
+		return out;
+	}, nAssign);
+	const nPIE = OP.propertyIsEnumerable;
 
 	// The same names asked for by string: a window's (or a document's) own
 	// top and location are the browser's, the host page and the proxy's

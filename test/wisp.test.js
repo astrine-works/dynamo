@@ -56,7 +56,7 @@ import { createServer } from 'node:net';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { serveWisp } from '../server/wisp.js';
-import { dynamo } from '../server/index.js';
+import { dynamo, isPrivate } from '../server/index.js';
 
 const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', () => r(server.address().port)));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -123,6 +123,20 @@ test('serveWisp: CONNECT to local echo server relays DATA', async () => {
 	assert.ok(data, 'should receive echoed DATA');
 	assert.deepEqual(parsePacket(data).payload, Buffer.from('ping'));
 
+	ws.onmessage(buildClose(1, 0x02));
+	ws.close();
+	echo.close();
+});
+
+test('serveWisp: the timeout is for connecting, not for a quiet open stream', async () => {
+	const echo = createServer((sock) => sock.pipe(sock));
+	const echoPort = await listen(echo);
+	const ws = mockWs();
+	serveWisp(ws, { allowPrivate: true, timeout: 100 });
+	ws.onmessage(buildInfo());
+	ws.onmessage(connectPkt(1, '127.0.0.1', echoPort));
+	await sleep(300);
+	assert.equal(ws.sent.filter((b) => parsePacket(b).type === 0x04).length, 0, 'no CLOSE for an idle stream');
 	ws.onmessage(buildClose(1, 0x02));
 	ws.close();
 	echo.close();
@@ -268,5 +282,16 @@ test('serveWisp: duplicate CONNECT on a live stream id is rejected', () => {
 	assert.equal(ws.sent.length, 0);
 	ws.onmessage(connectPkt(1, 'example.com', 80));
 	assert.equal(parsePacket(ws.sent[0]).payload[0], 0x41);
+	ws.close();
+});
+
+test('serveWisp: a private address is blocked however it is written', () => {
+	const ws = mockWs();
+	serveWisp(ws, { isPrivate, timeout: 100 });
+	ws.onmessage(buildInfo());
+	const hosts = ['::ffff:127.0.0.1', '::ffff:7f00:1', '[::ffff:a00:1]', '64:ff9b::a9fe:a9fe', '2002:7f00:1::', '100.64.0.1'];
+	hosts.forEach((host, i) => ws.onmessage(connectPkt(i + 1, host, 80)));
+	const closed = ws.sent.map(parsePacket).filter((p) => p.type === 0x04);
+	assert.deepEqual(closed.map((p) => [p.streamId, p.payload[0]]), hosts.map((_, i) => [i + 1, 0x48]));
 	ws.close();
 });

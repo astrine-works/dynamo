@@ -41,6 +41,8 @@ const SUB = {
 };
 // SVG presentation attributes that may name a url()
 const PAINT = new Set(['fill', 'stroke', 'filter', 'clip-path', 'mask', 'marker', 'marker-start', 'marker-mid', 'marker-end', 'cursor']);
+// the type a <script type=speculationrules> gets, here and in html.js
+const SPECULATION = 'text/dy-speculationrules';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 export function installDom(env) {
@@ -51,6 +53,9 @@ export function installDom(env) {
 	const D = win.Document.prototype;
 	const nGetAttr = E.getAttribute;
 	const nSetAttr = E.setAttribute;
+	const nRemoveAttr = E.removeAttribute;
+	const nQuery = D.querySelector;
+	const nTimeout = win.setTimeout;
 	const origin = () => env.origin();
 	const esc = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 	const formsRe = new RegExp(
@@ -63,7 +68,8 @@ export function installDom(env) {
 	const unHtml = (s) => {
 		if (typeof s !== 'string') return s;
 		if (s.indexOf(codec.prefix) !== -1) {
-			s = s.replace(injectRe, '').replace(formsRe, (m, t, off) => {
+			// (URL selectors in its style sheets first: they are made of proxy forms)
+			s = rw.unselect(s).replace(injectRe, '').replace(formsRe, (m, t, off) => {
 				const o = codec.untoken(t);
 				if (o === null) return m;
 				if (m.startsWith(codec.full)) return o;
@@ -72,6 +78,7 @@ export function installDom(env) {
 			});
 		}
 		if (s.indexOf(SANDBOX_MARK) !== -1) s = s.split(SANDBOX_MARK).join('');
+		if (s.indexOf(SPECULATION) !== -1) s = s.split(SPECULATION).join('speculationrules');
 		if (env.blobOutAll) s = env.blobOutAll(s);
 		return rw.unjs(s);
 	};
@@ -141,8 +148,11 @@ export function installDom(env) {
 	const subUrl = (u) => (env.controlled ? (rw.nav(u, env.baseHref(), 'sub') ?? String(u)) : env.sub(u));
 	const unSub = (u) => rw.unnav(u, origin());
 	// (blob: URLs too, whose real origin the page never sees: blob.js)
-	const subCss = (v) => (typeof v === 'string' ? css(env.blobInAll(v), subUrl) : v);
-	const unCss = (v) => (typeof v === 'string' ? env.blobOutAll(v.indexOf(codec.prefix) !== -1 ? css(v, unSub) : v) : v);
+	// (URL attribute selectors are asked of the proxy forms: selector.js)
+	const select = (s) => rw.select(s, env.baseHref);
+	// (a style's text can come round again, moved to another: translate it once)
+	const subCss = (v) => (typeof v === 'string' ? css(env.blobInAll(rw.unselect(v)), subUrl, select) : v);
+	const unCss = (v) => (typeof v === 'string' ? env.blobOutAll(v.indexOf(codec.prefix) !== -1 ? css(rw.unselect(v), unSub) : v) : v);
 	env.subCss = subCss;
 
 	/** an attribute's value on the way in */
@@ -165,6 +175,8 @@ export function installDom(env) {
 			return refresh(String(value), (u) => rw.nav(u, env.baseHref()));
 		if (tag === 'meta' && n === 'http-equiv' && /content-security-policy/i.test(String(value))) return 'x-dy-csp';
 		if (tag === 'script' && n === 'integrity') return '';
+		// (rules would have the browser prerender real URLs: inert, as in markup)
+		if (tag === 'script' && n === 'type' && /^\s*speculationrules\s*$/i.test(value)) return SPECULATION;
 		if (tag === 'script' && n === 'src') return dataScript(String(value), rw.js) ?? subUrl(value);
 		if (SUB[tag]?.includes(n)) return n === 'srcset' || n === 'imagesrcset' ? srcset(String(value), subUrl) : subUrl(value);
 		if (n === 'style' || (PAINT.has(n) && el.namespaceURI === SVG_NS)) return css(String(value), subUrl);
@@ -185,6 +197,7 @@ export function installDom(env) {
 		}
 		if (n === 'sandbox' || n === 'srcdoc' || n === 'ping') return unHtml(value);
 		if (tag === 'meta' && n === 'content') return refresh(value, (u) => rw.unnav(u, origin()));
+		if (tag === 'script' && n === 'type' && value === SPECULATION) return 'speculationrules';
 		if (tag === 'script' && n === 'src') return dataScript(value, rw.unjs) ?? unSub(value);
 		if (SUB[tag]?.includes(n)) return n === 'srcset' || n === 'imagesrcset' ? srcset(value, unSub) : unSub(value);
 		if (n === 'style' || (PAINT.has(n) && el.namespaceURI === SVG_NS)) return unCss(value);
@@ -349,6 +362,35 @@ export function installDom(env) {
 		});
 	}
 
+	// --- URL attribute selectors -----------------------------------------------
+	const query = function (n, s) {
+		if (typeof s !== 'string' || s.indexOf('[') === -1) return arguments.length > 1 ? n.call(this, s) : n.call(this);
+		const t = select(s);
+		if (t === s) return n.call(this, s);
+		try {
+			return n.call(this, t);
+		} catch {
+			// (the native's own error, quoting the selector the page gave)
+			return n.call(this, s);
+		}
+	};
+	for (const P of [E, D, win.DocumentFragment.prototype])
+		for (const m of ['querySelector', 'querySelectorAll', 'matches', 'closest', 'webkitMatchesSelector', 'mozMatchesSelector'])
+			method(h, P, m, query);
+	const SR = win.CSSStyleRule?.prototype;
+	if (SR)
+		accessor(
+			h,
+			SR,
+			'selectorText',
+			function (g) {
+				return rw.unselect(g.call(this));
+			},
+			function (s, v) {
+				s.call(this, select(String(v)));
+			},
+		);
+
 	// --- URL-reflecting properties -------------------------------------------
 	const unwrap = env.unwrap;
 	const getters = [
@@ -510,7 +552,7 @@ export function installDom(env) {
 				});
 			if (SS.addRule)
 				method(h, SS, 'addRule', function (n, sel, style, ...rest) {
-					return n.call(this, sel, subCss(String(style)), ...rest);
+					return n.call(this, select(String(sel)), subCss(String(style)), ...rest);
 				});
 		}
 		// Web Animations: keyframes are style values too
@@ -548,7 +590,7 @@ export function installDom(env) {
 		const CR = win.CSSRule?.prototype;
 		if (CR)
 			accessor(h, CR, 'cssText', function (g) {
-				return env.unwrapAll(g.call(this));
+				return env.unwrapAll(rw.unselect(g.call(this)));
 			});
 		const IR = win.CSSImportRule?.prototype;
 		if (IR)
@@ -745,7 +787,8 @@ export function installDom(env) {
 		);
 	}
 
-	// integrity: rewritten scripts would never match it; keep what was set
+	// integrity: rewritten scripts and style sheets would never match it; keep
+	// what was set (a link's rel may not even be there yet)
 	const integrity = new WeakMap();
 	for (const iface of ['HTMLScriptElement', 'HTMLLinkElement']) {
 		const P = win[iface]?.prototype;
@@ -758,7 +801,6 @@ export function installDom(env) {
 					return integrity.get(this) ?? g.call(this);
 				},
 				function (s, v) {
-					if (iface === 'HTMLLinkElement' && !/(?:^|\s)(?:modulepreload|preload)(?:\s|$)/i.test(nGetAttr.call(this, 'rel') ?? '')) return s.call(this, v);
 					integrity.set(this, String(v));
 				},
 			);
@@ -766,6 +808,18 @@ export function installDom(env) {
 
 	// script text
 	const S = win.HTMLScriptElement.prototype;
+	accessor(
+		h,
+		S,
+		'type',
+		function (g) {
+			const v = g.call(this);
+			return v === SPECULATION ? 'speculationrules' : v;
+		},
+		function (s, v) {
+			s.call(this, attrIn(this, 'type', String(v)));
+		},
+	);
 	accessor(
 		h,
 		S,
@@ -954,33 +1008,91 @@ export function installDom(env) {
 	}
 
 	// --- the last line: links and forms that still point outside --------------------
-	const nAction = Object.getOwnPropertyDescriptor(win.HTMLFormElement.prototype, 'action');
 	const fix = (el, attr) => {
 		const v = nGetAttr.call(el, attr);
 		if (v === null) return;
 		const r = navValue(el, v);
 		if (r !== v) nSetAttr.call(el, attr, r);
 	};
+	// `_top` and `_parent` mean the site's frames. The proxied top frame is
+	// itself framed by the host's page, which natively they would navigate. The
+	// target is changed only for the moment the browser takes to read it.
+	const retarget = (el, attr = 'target') => {
+		let t = nGetAttr.call(el, attr);
+		const own = t;
+		if (t === null) {
+			const base = nQuery.call(el.ownerDocument, 'base[target]');
+			t = base && nGetAttr.call(base, 'target');
+		}
+		if (!t || !/^_(?:top|parent)$/i.test(t)) return;
+		let to = '_self';
+		let top = null;
+		let name;
+		if (!env.isTop()) {
+			// (from a child of the site's frames, `_parent` is right as it is)
+			if (t.toLowerCase() === '_parent') return;
+			top = env.topWin();
+			if (top === env.realParent()) {
+				to = '_parent';
+				top = null;
+			} else {
+				name = top.name;
+				to = top.name = 'dy-top';
+			}
+		}
+		nSetAttr.call(el, attr, to);
+		nTimeout.call(win, () => {
+			if (own === null) nRemoveAttr.call(el, attr);
+			else nSetAttr.call(el, attr, own);
+			if (top) top.name = name;
+		});
+	};
+	const follow = (link) => {
+		fix(link, 'href');
+		retarget(link);
+	};
+	// a link or form opening another window fires no `navigate` here: the
+	// worker is told who started it
+	const elsewhere = (target) => !!target && !/^_(?:self|parent|top)$/i.test(target);
+	const tellNav = (to) => env.swc?.postMessage({ dy: 'nav', to, url: env.href(), origin: env.origin(), top: true });
 	const onClick = (e) => {
-		let t = e.target;
-		for (let i = 0; t && i < 32; i++, t = t.parentNode) {
+		for (const t of e.composedPath()) {
 			const n = t.localName;
 			if (n === 'a' || n === 'area') {
-				fix(t, 'href');
+				follow(t);
+				if (elsewhere(nGetAttr.call(t, 'target')) || e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) tellNav(String(t.href?.baseVal ?? t.href));
 				break;
 			}
 		}
 	};
+	// (a link outside the document: its click() reaches no listener of ours)
+	method(h, win.HTMLElement.prototype, 'click', function (n) {
+		if (!this.isConnected && (this.localName === 'a' || this.localName === 'area')) follow(this);
+		return n.call(this);
+	});
+	// (submit() fires no event)
+	method(h, win.HTMLFormElement.prototype, 'submit', function (n) {
+		if (this.localName === 'form') {
+			fix(this, 'action');
+			retarget(this);
+		}
+		return n.call(this);
+	});
 	win.addEventListener('click', onClick, true);
 	win.addEventListener('auxclick', onClick, true);
 	win.addEventListener(
 		'submit',
 		(e) => {
 			const f = e.target;
-			if (f && f.localName === 'form') fix(f, 'action');
-			if (e.submitter) fix(e.submitter, 'formaction');
+			const by = e.submitter;
+			if (by) fix(by, 'formaction');
+			if (f && f.localName === 'form') {
+				fix(f, 'action');
+				if (by && nGetAttr.call(by, 'formtarget') !== null) retarget(by, 'formtarget');
+				else retarget(f);
+				if (elsewhere(by?.getAttribute('formtarget') ?? nGetAttr.call(f, 'target'))) tellNav(String(by?.hasAttribute('formaction') ? by.formAction : f.action));
+			}
 		},
 		true,
 	);
-	void nAction;
 }

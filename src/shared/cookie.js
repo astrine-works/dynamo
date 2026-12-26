@@ -1,7 +1,9 @@
 // A cookie jar after RFC 6265bis, the way Chrome applies it: host-only and
 // domain cookies, default paths, Max-Age/Expires, Secure, HttpOnly,
-// SameSite (Lax by default), the __Secure- and __Host- prefixes, and
-// "SameSite=None requires Secure".
+// SameSite (Lax by default), the __Secure- and __Host- prefixes,
+// "SameSite=None requires Secure", public suffixes, and size and count limits.
+
+import PSL from './psl.js';
 
 const isSecureUrl = (u) =>
 	u.protocol === 'https:' ||
@@ -29,18 +31,79 @@ function pathMatch(reqPath, cookiePath) {
 	return false;
 }
 
-/** registrable-domain-ish: the last two labels (a public suffix list is out of scope) */
-export function site(host) {
-	if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host.startsWith('[')) return host;
-	const parts = host.split('.');
-	return parts.length <= 2 ? host : parts.slice(-2).join('.');
+/** the Public Suffix List's rules, labels reversed; unpacked on first use */
+let rules = null;
+
+function unpack() {
+	const set = new Set();
+	let prev = '';
+	for (const entry of PSL.match(/[A-Z][^A-Z]*/g)) {
+		prev = prev.slice(0, entry.charCodeAt(0) - 65) + entry.slice(1);
+		set.add(prev);
+	}
+	return set;
 }
+
+/** how many of the host's trailing labels are its public suffix */
+function suffixLength(labels) {
+	rules ??= unpack();
+	let key = '';
+	let length = 1; // an unlisted TLD is one
+	for (let n = 1; n <= labels.length; n++) {
+		const label = labels[labels.length - n];
+		if (key) {
+			if (rules.has(`${key}.!${label}`)) return n - 1;
+			if (rules.has(`${key}.*`)) length = n;
+			key += `.${label}`;
+		} else key = label;
+		if (rules.has(key)) length = n;
+	}
+	return length;
+}
+
+const isIp = (host) => host.startsWith('[') || /^\d+\.\d+\.\d+\.\d+$/.test(host);
+
+/** the parts of a hostname (as URL gives it), and how long its suffix is */
+function split(host) {
+	const dot = host.endsWith('.') ? '.' : '';
+	const labels = (dot ? host.slice(0, -1) : host).split('.');
+	return { labels, dot, suffix: suffixLength(labels) };
+}
+
+function isPublicSuffix(host) {
+	if (isIp(host)) return false;
+	const { labels, suffix } = split(host);
+	return suffix === labels.length;
+}
+
+/**
+ * the registrable domain (the public suffix and one label more): what makes
+ * two hosts the same site. An IP address or a bare suffix is its own.
+ */
+export function site(host) {
+	if (isIp(host)) return host;
+	const { labels, dot, suffix } = split(host);
+	return labels.length <= suffix + 1 ? host : labels.slice(-suffix - 1).join('.') + dot;
+}
+
+// what Chrome and Firefox allow: bytes of name and value together, bytes of
+// one attribute, cookies per site (purged down to PURGE_TO when exceeded)
+const MAX_PAIR = 4096;
+const MAX_ATTRIBUTE = 1024;
+const MAX_PER_SITE = 180;
+const PURGE_TO = 150;
+// Chrome's "Lax-allow-unsafe": how young a cookie without SameSite goes with a
+// cross-site POST navigation
+const LAX_UNSAFE_MS = 120_000;
+
+const encoder = new TextEncoder();
+/** is s longer than max bytes of UTF-8? (encodes only when it could be) */
+const longer = (s, max) => s.length > max || (s.length * 3 > max && encoder.encode(s).length > max);
 
 export class CookieJar {
 	constructor() {
 		/** @type {Map<string, object>} */
 		this.map = new Map();
-		this.version = 0;
 		this.onchange = null;
 	}
 
@@ -48,7 +111,7 @@ export class CookieJar {
 	 * store one Set-Cookie line received for `url`
 	 * @param {string} line
 	 * @param {URL | string} url
-	 * @param {{ http?: boolean, sameSiteContext?: 'strict' | 'lax' | 'none' }} [opts]
+	 * @param {{ http?: boolean, sameSiteContext?: 'strict' | 'lax' | 'lax-post' | 'none' }} [opts]
 	 *   http: false when set from script (document.cookie), which can not
 	 *   touch HttpOnly cookies
 	 */
@@ -65,6 +128,7 @@ export class CookieJar {
 		}
 		if (!name && !value) return false;
 		if (/[\x00-\x08\x0a-\x1f\x7f]/.test(name + value)) return false;
+		if (longer(name + value, MAX_PAIR)) return false;
 		const now = Date.now();
 		let expires = null;
 		let maxAgeSeen = false;
@@ -78,6 +142,7 @@ export class CookieJar {
 			const i = part.indexOf('=');
 			const key = (i === -1 ? part : part.slice(0, i)).trim().toLowerCase();
 			const val = i === -1 ? '' : part.slice(i + 1).trim();
+			if (longer(val, MAX_ATTRIBUTE)) continue;
 			switch (key) {
 				case 'expires':
 					if (!maxAgeSeen) {
@@ -119,14 +184,13 @@ export class CookieJar {
 		let hostOnly = true;
 		if (domain !== null) {
 			if (!domainMatch(host, domain)) return false;
-			if (domain !== host) {
-				if (!domain.includes('.')) return false; // a bare TLD
-				hostOnly = false;
-			}
+			// Domain= a public suffix: refused, unless it names the host itself,
+			// which then keeps the cookie to itself
+			if (isPublicSuffix(domain)) {
+				if (domain !== host) return false;
+			} else if (domain !== host) hostOnly = false;
 		}
-		if (!hostOnly) {
-			/* domain cookie */
-		} else domain = host;
+		if (hostOnly) domain = host;
 		if (path === null) path = defaultPath(u);
 		const secureUrl = isSecureUrl(u);
 		if (secure && !secureUrl) return false;
@@ -146,7 +210,7 @@ export class CookieJar {
 		if (expires !== null && expires <= now) {
 			if (old) {
 				this.map.delete(key);
-				this.changed();
+				this.changed(domain);
 			}
 			return true;
 		}
@@ -161,23 +225,48 @@ export class CookieJar {
 			httpOnly,
 			sameSite,
 			sameSiteGiven,
-			created: old ? old.created : now + this.map.size * 1e-6,
+			// as Chrome: a new value is a new cookie to Lax-allow-unsafe
+			created: old?.value === value ? old.created : now + this.map.size * 1e-6,
+			accessed: now,
 		});
-		this.changed();
+		if (!old) this.evict(domain);
+		this.changed(domain);
 		return true;
 	}
 
-	changed() {
-		this.version++;
-		this.onchange?.();
+	/** keep a site within its share: the least recently used go, insecure first */
+	evict(domain) {
+		if (this.map.size <= MAX_PER_SITE) return;
+		const reg = site(domain);
+		const sub = `.${reg}`;
+		const own = [];
+		for (const entry of this.map) {
+			const d = entry[1].domain;
+			// (the suffix test first: most cookies are other sites')
+			if (d === reg || (d.endsWith(sub) && site(d) === reg)) own.push(entry);
+		}
+		if (own.length <= MAX_PER_SITE) return;
+		own.sort(([, a], [, b]) => a.secure - b.secure || (a.accessed ?? a.created) - (b.accessed ?? b.created));
+		for (let i = 0; i < own.length - PURGE_TO; i++) this.map.delete(own[i][0]);
+	}
+
+	changed(domain) {
+		this.onchange?.(domain);
+	}
+
+	/** what script of a site may ever read: its cookies but the HttpOnly ones */
+	scriptable(reg) {
+		const sub = `.${reg}`;
+		return this.dump().filter((c) => !c.httpOnly && (c.domain === reg || (c.domain.endsWith(sub) && site(c.domain) === reg)));
 	}
 
 	/**
 	 * the cookies to send to `url`
 	 * @param {URL | string} url
-	 * @param {{ http?: boolean, sameSite?: 'strict' | 'lax' | 'none' }} [opts]
+	 * @param {{ http?: boolean, sameSite?: 'strict' | 'lax' | 'lax-post' | 'none' }} [opts]
 	 *   sameSite: how far the request's context lets cookies go: 'strict'
-	 *   (same-site), 'lax' (a cross-site top-level navigation), 'none'
+	 *   (same-site), 'lax' (a cross-site top-level navigation), 'lax-post' (one
+	 *   with an unsafe method), 'none'
 	 */
 	list(url, opts = {}) {
 		const u = typeof url === 'string' ? new URL(url) : url;
@@ -199,6 +288,8 @@ export class CookieJar {
 			if (c.httpOnly && !http) continue;
 			if (ctx === 'none' && c.sameSite !== 'none') continue;
 			if (ctx === 'lax' && c.sameSite === 'strict') continue;
+			if (ctx === 'lax-post' && c.sameSite !== 'none' && (c.sameSiteGiven || now - c.created >= LAX_UNSAFE_MS)) continue;
+			c.accessed = now;
 			out.push(c);
 		}
 		out.sort((a, b) => b.path.length - a.path.length || a.created - b.created);

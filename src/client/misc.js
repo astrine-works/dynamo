@@ -1,6 +1,6 @@
 // Messaging, history, code from strings, and what stacks, timings and styles
 // say about URLs.
-import { CSS_URL_PROPS, KEY, accessor, construct, method, hidden, domException, replace } from './core.js';
+import { CSS_URL_PROPS, KEY, accessor, construct, method, hidden, domException, replace, trustedScript } from './core.js';
 import { postForm } from '../shared/post.js';
 
 export function installMisc(env) {
@@ -29,6 +29,7 @@ export function installMisc(env) {
 		wrapCtor(win.eval('(function*(){})').constructor);
 		wrapCtor(win.eval('(async function*(){})').constructor);
 	} catch {}
+	const source = trustedScript(win);
 	for (const name of ['setTimeout', 'setInterval']) {
 		const n = win[name];
 		if (typeof n !== 'function') continue;
@@ -37,8 +38,11 @@ export function installMisc(env) {
 			name,
 			h.disguise(
 				{
-					[name](fn, ...rest) {
-						return n.call(this, typeof fn === 'string' ? rw.js(fn) : fn, ...rest);
+					[name](...args) {
+						// whatever is not a function is source to the engine: a string,
+						// a TrustedScript, any object by its toString
+						if (args.length && typeof args[0] !== 'function') args[0] = rw.js(`${source(args[0])}`);
+						return n.apply(this, args);
 					},
 				}[name],
 				n,
@@ -152,12 +156,12 @@ export function installMisc(env) {
 				if (owner.np) realmEnv.nps?.add(owner.np);
 			} catch {}
 		};
-		const me = new WeakRef(env);
+		const me = new WeakRef(env.peer);
 		const join = () => {
 			for (let i = reg.length - 1; i >= 0; i--) if (!reg[i].deref()) reg.splice(i, 1);
 			for (const ref of reg) {
 				const other = ref.deref();
-				if (!other || other === env) continue;
+				if (!other || other === env.peer) continue;
 				define(other, env);
 				define(env, other);
 			}
@@ -170,7 +174,7 @@ export function installMisc(env) {
 			for (const ref of reg) {
 				const other = ref.deref();
 				try {
-					if (other && other !== env) {
+					if (other && other !== env.peer) {
 						delete other.win.Object.prototype[sym];
 						if (other.np) delete other.np[sym];
 					}
@@ -255,7 +259,7 @@ export function installMisc(env) {
 	const histories = env.parent?.histories ?? new WeakMap();
 	env.histories = histories;
 	try {
-		histories.set(win.history, env);
+		histories.set(win.history, env.peer);
 	} catch {}
 	for (const m of ['pushState', 'replaceState']) {
 		method(h, HP, m, function (n, state, title, url) {
@@ -296,6 +300,19 @@ export function installMisc(env) {
 			accessor(h, HCE, p, function (g) {
 				return env.unwrap(g.call(this));
 			});
+
+	// whose navigation it is, and for which frame: the worker can not tell where
+	// a referrer policy cut the referrer
+	if (win.navigation && nDestUrl)
+		win.navigation.addEventListener('navigate', (e) => {
+			if (e.hashChange || e.destination.sameDocument || e.navigationType === 'reload' || e.navigationType === 'traverse') return;
+			let from = env;
+			try {
+				from = e.sourceElement?.ownerDocument.defaultView[KEY] ?? env;
+			} catch {}
+			// (said by the frame it is from, through its own worker object)
+			from.announce(nDestUrl.call(e.destination), env.isTop());
+		});
 
 	// the safety net: a navigation of this frame to anywhere outside the
 	// proxy is stopped and sent through it
@@ -358,8 +375,10 @@ export function installMisc(env) {
 	const MM = win.MediaMetadata;
 	if (MM && env.sub) {
 		const map = (list, fn) => (list === undefined || list === null ? list : Array.from(list, (a) => (a?.src === undefined ? a : { src: fn(a.src), sizes: a.sizes, type: a.type })));
+		const artIn = (src) => env.blobIn(env.sub(`${src}`));
+		const artOut = (src) => env.blobOut(env.unwrap(src));
 		construct(h, win, 'MediaMetadata', ([init], nt) => {
-			const args = init === undefined || init === null ? [] : [{ title: init.title, artist: init.artist, album: init.album, artwork: map(init.artwork, env.sub) ?? [] }];
+			const args = init === undefined || init === null ? [] : [{ title: init.title, artist: init.artist, album: init.album, artwork: map(init.artwork, artIn) ?? [] }];
 			return Reflect.construct(MM, args, nt);
 		});
 		accessor(
@@ -367,10 +386,10 @@ export function installMisc(env) {
 			MM.prototype,
 			'artwork',
 			function (g) {
-				return win.Object.freeze(map(g.call(this), env.unwrap));
+				return win.Object.freeze(map(g.call(this), artOut));
 			},
 			function (s, v) {
-				s.call(this, map(v, env.sub));
+				s.call(this, map(v, artIn));
 			},
 		);
 	}
@@ -527,6 +546,51 @@ function registry(env) {
 	return (env.registry = []);
 }
 
+/**
+ * V8 reads prepareStackTrace off the realm's own %Error%, and dynamo's
+ * formatter has to stay there. What the page calls Error is a Proxy of it whose
+ * prepareStackTrace is the page's alone: absent until it sets one, so `prev =
+ * Error.prepareStackTrace` chains to nothing, as natively.
+ */
+function installStackFormat(env) {
+	const { win, h } = env;
+	const E = win.Error;
+	const own = { __proto__: null }; // holds the page's property
+	const PROP = 'prepareStackTrace';
+	const P = new Proxy(E, {
+		get: (t, p, r) => (p === PROP ? Reflect.get(own, p, r) : Reflect.get(t, p, r)),
+		// (an assignment to a subclass makes the subclass's own, as usual)
+		set: (t, p, v, r) => Reflect.set(p === PROP && r === P ? own : t, p, v, p === PROP && r === P ? own : r),
+		has: (t, p) => (p === PROP ? p in own : Reflect.has(t, p)),
+		getOwnPropertyDescriptor: (t, p) => Reflect.getOwnPropertyDescriptor(p === PROP ? own : t, p),
+		defineProperty: (t, p, d) => Reflect.defineProperty(p === PROP ? own : t, p, p === PROP ? { ...d, configurable: true } : d),
+		deleteProperty: (t, p) => Reflect.deleteProperty(p === PROP ? own : t, p),
+		ownKeys: (t) => [...Reflect.ownKeys(t).filter((k) => k !== PROP), ...Reflect.ownKeys(own)],
+	});
+	h.disguised.set(P, h.fnToString.call(E));
+	h.proxied.add(P);
+	E.prepareStackTrace = (err, all) => {
+		const frames = all.filter((f) => !h.ours(String(f)));
+		const user = own[PROP];
+		if (typeof user === 'function') return Reflect.apply(user, P, [err, frames]);
+		let s;
+		try {
+			s = E.prototype.toString.call(err);
+		} catch {
+			s = 'Error';
+		}
+		for (const f of frames) s += `\n    at ${env.unwrapAll(String(f))}`;
+		return s;
+	};
+	Object.defineProperty(E, PROP, { enumerable: false });
+	// every way a page has to the real one
+	E.prototype.constructor = P;
+	const W = win.WebAssembly;
+	for (const C of [win.EvalError, win.RangeError, win.ReferenceError, win.SyntaxError, win.TypeError, win.URIError, win.AggregateError, win.SuppressedError, W?.CompileError, W?.LinkError, W?.RuntimeError])
+		if (C && Object.getPrototypeOf(C) === E) Object.setPrototypeOf(C, P);
+	Object.defineProperty(win, 'Error', { value: P, writable: true, configurable: true, enumerable: false });
+}
+
 function installErrors(env) {
 	const { win, h } = env;
 	const E = win.Error;
@@ -550,41 +614,7 @@ function installErrors(env) {
 	})();
 	if (v8) {
 		// V8: format stacks as V8 does, with real URLs
-		let user;
-		const fmt = (err, all) => {
-			const frames = all.filter((f) => !h.ours(String(f)));
-			if (user) return user(err, frames);
-			let head;
-			try {
-				head = E.prototype.toString.call(err);
-			} catch {
-				head = 'Error';
-			}
-			let s = head;
-			for (const f of frames) s += `\n    at ${env.unwrapAll(String(f))}`;
-			return s;
-		};
-		Object.defineProperty(E, 'prepareStackTrace', {
-			get: () => (user ? user : undefined),
-			set: (f) => {
-				user = typeof f === 'function' ? (err, frames) => f(err, frames) : null;
-			},
-			configurable: true,
-			enumerable: false,
-		});
-		// the engine reads the internal hook: keep ours in place
-		try {
-			Object.defineProperty(E, 'prepareStackTrace', { value: fmt, writable: true, configurable: true, enumerable: false });
-			const real = fmt;
-			Object.defineProperty(E, 'prepareStackTrace', {
-				get: () => real,
-				set: (f) => {
-					user = typeof f === 'function' && f !== real ? f : null;
-				},
-				configurable: true,
-				enumerable: false,
-			});
-		} catch {}
+		installStackFormat(env);
 	} else if (Object.getOwnPropertyDescriptor(E.prototype, 'stack')?.get) {
 		// Firefox, Safari: stack is an accessor on the prototype
 		accessor(h, E.prototype, 'stack', function (g) {

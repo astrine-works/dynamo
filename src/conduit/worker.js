@@ -23,12 +23,41 @@ const acceptLanguage = (() => {
 	return list.map((l, i) => (i === 0 ? l : `${l};q=${Math.max(0.1, 1 - i * step).toFixed(1)}`)).join(',');
 })();
 
-// response bodies being streamed to a port, by request id: cancel() them
+// a port's requests by id, until they end or are cancelled: null before the
+// head is in, then the body's reader
 const portFetches = new WeakMap();
 function getFetches(port) {
 	let m = portFetches.get(port);
 	if (!m) { m = new Map(); portFetches.set(port, m); }
 	return m;
+}
+
+// the service worker's word on a WebSocket about to be opened (the cookie and
+// Origin its handshake to that URL carries) and the page's ws-open naming its
+// ticket arrive in either order
+const grants = new Map(); // ticket -> the word, or the socket waiting for it
+function grant(ticket, ws) {
+	const held = grants.get(ticket);
+	if (typeof held === 'function') return held(ws);
+	grants.set(ticket, ws);
+	setTimeout(() => grants.delete(ticket), 30e3);
+}
+function redeem(ticket) {
+	const held = grants.get(ticket);
+	if (held) {
+		grants.delete(ticket);
+		return held;
+	}
+	return new Promise((resolve) => {
+		const done = (ws) => {
+			clearTimeout(late);
+			grants.delete(ticket);
+			resolve(ws);
+		};
+		// (no word: the socket goes without cookies)
+		const late = setTimeout(done, 5000, null);
+		grants.set(ticket, done);
+	});
 }
 
 const portSockets = new WeakMap();
@@ -55,6 +84,8 @@ function handleMessage(port, msg) {
 		return;
 	}
 
+	if (msg.type === 'ws-grant') return grant(msg.ticket, msg.ws);
+
 	if (msg.type === 'port') {
 		const incoming = msg.port;
 		incoming.onmessage = (ev) => handleMessage(incoming, ev.data);
@@ -66,17 +97,21 @@ function handleMessage(port, msg) {
 		(async () => {
 			const id = msg.id;
 			const fetches = getFetches(port);
+			fetches.set(id, null);
 			let sent = false;
 			try {
 				await starting;
+				if (!fetches.has(id)) return;
 				const headers = {};
 				if (msg.headers) for (const [k, v] of msg.headers) headers[k] = v;
 				if (acceptLanguage) headers['accept-language'] ??= acceptLanguage;
 				const res = await client.fetch(msg.url, { method: msg.method || 'GET', headers, body: msg.body ?? undefined });
+				// cancelled while the head was on its way: stop the download
+				if (!fetches.has(id)) return void res.body?.cancel().catch(() => {});
 				// the head goes out now and the body as it arrives: a stream
 				// (server-sent events, a chat reply) is usable while it runs
 				const reader = res.body ? res.body.getReader() : null;
-				if (reader) fetches.set(id, reader);
+				fetches.set(id, reader);
 				port.postMessage({ type: 'fetch-res', id, status: res.status, statusText: res.statusText, headers: res.headers });
 				sent = true;
 				while (reader) {
@@ -90,8 +125,8 @@ function handleMessage(port, msg) {
 				fetches.delete(id);
 				port.postMessage({ type: 'fetch-end', id });
 			} catch (e) {
-				// a cancelled stream is not an error anyone is waiting on
-				if (fetches.delete(id) || !sent) port.postMessage({ type: sent ? 'fetch-error' : 'fetch-res', id, error: String(e) });
+				// a cancelled request is not an error anyone is waiting on
+				if (fetches.delete(id)) port.postMessage({ type: sent ? 'fetch-error' : 'fetch-res', id, error: String(e) });
 			}
 		})();
 		return;
@@ -107,46 +142,73 @@ function handleMessage(port, msg) {
 	if (msg.type === 'ws-open') {
 		(async () => {
 			const id = msg.id;
+			const sockets = getSockets(port);
+			const s = { socket: null, open: false };
+			sockets.set(id, s);
+			// (once the socket is gone, its events are nobody's)
+			const post = (event, rest, transfer) => {
+				if (sockets.get(id) === s) port.postMessage({ type: 'ws-event', id, event, ...rest }, transfer);
+			};
+			const close = (code, reason) => {
+				post('close', { code, reason });
+				sockets.delete(id);
+			};
 			try {
 				await starting;
+				const word = msg.ticket ? await redeem(msg.ticket) : null;
+				if (sockets.get(id) !== s) return;
 				const headers = {};
 				if (msg.headers) for (const [k, v] of Object.entries(msg.headers)) headers[k] = v;
-				const ws = await client.socket(msg.url, msg.protocols || [], headers, {
-					open: () => port.postMessage({ type: 'ws-event', id, event: 'open' }),
-					close: (code, reason) => {
-						getSockets(port).delete(id);
-						port.postMessage({ type: 'ws-event', id, event: 'close', code, reason });
+				// the cookies are for the URL the service worker named, sent with
+				// the origin it found the page to have
+				if (word?.url === msg.url) {
+					headers.Origin = word.origin;
+					if (word.cookie) headers.Cookie = word.cookie;
+				}
+				s.socket = await client.socket(msg.url, msg.protocols || [], headers, {
+					// (the server's subprotocol, where the client can tell)
+					open: (protocol) => {
+						s.open = true;
+						post('open', { protocol });
 					},
-					error: (err) => port.postMessage({ type: 'ws-event', id, event: 'error', error: String(err) }),
+					close,
+					error: (err) => post('error', { error: String(err) }),
 					message: (data) => {
 						// binary frames arrive as a Uint8Array: a page gets bytes, as a
 						// WebSocket gives them, not a view onto WASM memory
 						if (ArrayBuffer.isView(data)) {
 							const whole = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength;
 							const buf = whole ? data.buffer : data.slice().buffer;
-							port.postMessage({ type: 'ws-event', id, event: 'message', data: buf }, [buf]);
-						} else if (data instanceof ArrayBuffer) port.postMessage({ type: 'ws-event', id, event: 'message', data }, [data]);
-						else port.postMessage({ type: 'ws-event', id, event: 'message', data });
+							post('message', { data: buf }, [buf]);
+						} else if (data instanceof ArrayBuffer) post('message', { data }, [data]);
+						else post('message', { data });
 					},
 				});
-				getSockets(port).set(id, ws);
+				// closed while it was connecting
+				if (sockets.get(id) !== s) s.socket.close(1000, '');
 			} catch (e) {
-				port.postMessage({ type: 'ws-event', id, event: 'error', error: String(e) });
-				port.postMessage({ type: 'ws-event', id, event: 'close', code: 1006, reason: String(e) });
+				post('error', { error: String(e) });
+				close(1006, String(e));
 			}
 		})();
 		return;
 	}
 
 	if (msg.type === 'ws-send') {
-		const ws = getSockets(port).get(msg.id);
-		if (ws) ws.send(msg.data);
+		getSockets(port).get(msg.id)?.socket?.send(msg.data);
 		return;
 	}
 
 	if (msg.type === 'ws-close') {
-		const ws = getSockets(port).get(msg.id);
-		if (ws) ws.close(msg.code ?? 1000, msg.reason ?? '');
+		const sockets = getSockets(port);
+		const s = sockets.get(msg.id);
+		if (!s) return;
+		if (s.open) return s.socket?.close(msg.code ?? 1000, msg.reason ?? '');
+		// still connecting: the connection fails, as a native WebSocket's does
+		sockets.delete(msg.id);
+		s.socket?.close(1000, '');
+		port.postMessage({ type: 'ws-event', id: msg.id, event: 'error', error: 'closed before the connection was established' });
+		port.postMessage({ type: 'ws-event', id: msg.id, event: 'close', code: 1006, reason: '' });
 		return;
 	}
 }

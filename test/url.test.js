@@ -67,3 +67,17 @@ test('an empty query or fragment is part of the URL', () => {
 	])
 		assert.equal(rw.nav(value, 'https://ex.com/', 'a'), want);
 });
+
+test('a token prefix covers every origin that begins so', () => {
+	for (const kind of ['plain', 'xor']) {
+		const c = createCodec({ prefix: '/p/', origin: 'http://h', codec: kind });
+		const origin = 'https://js.stripe.com';
+		for (let n = 1; n <= origin.length; n++) {
+			const prefixes = c.tokenPrefixes(origin.slice(0, n));
+			assert.ok(prefixes.some((p) => c.token(origin).startsWith(p)), `${kind} ${origin.slice(0, n)}`);
+		}
+		// (and not those of other hosts: all of what was given counts)
+		const narrow = c.tokenPrefixes(origin);
+		assert.ok(!narrow.some((p) => c.token('https://js.strode.example').startsWith(p)), kind);
+	}
+});

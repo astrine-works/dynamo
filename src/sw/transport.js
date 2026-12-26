@@ -33,7 +33,8 @@ const decoders = (() => {
 })();
 const acceptEncoding = [...decoders.keys()].join(', ') || 'identity';
 
-export function createTransport({ relay, mux: muxUrl, mode = 'auto' }) {
+/** @param {{ relay: string, mux?: string, mode?: string, key?: () => string }} o  `key`: a secret the relay's responses vary on */
+export function createTransport({ relay, mux: muxUrl, mode = 'auto', key }) {
 	if (globalThis.dynamoTransport) return globalThis.dynamoTransport;
 	let useMux = mode === 'mux';
 	let probed = mode !== 'auto';
@@ -46,7 +47,7 @@ export function createTransport({ relay, mux: muxUrl, mode = 'auto' }) {
 		try {
 			r = await fetch(`${relay}?u=${encodeURIComponent(url)}`, {
 				method,
-				headers: { 'x-dy': enc(keyed), 'x-dy-n': enc(loose) },
+				headers: { 'x-dy': enc(keyed), 'x-dy-n': enc(loose), ...(key ? { 'x-dy-k': key() } : {}) },
 				body,
 				cache: cache || 'default',
 				signal,
@@ -184,9 +185,14 @@ class Mux {
 					ctrl = c;
 				},
 				cancel: () => {
+					signal?.removeEventListener('abort', abort);
 					if (this.streams.delete(id) && ws.readyState === 1) this.frame(8, id);
 				},
 			});
+			const abort = () => {
+				if (this.streams.delete(id) && ws.readyState === 1) this.frame(8, id);
+				s.fail(new DOMException('aborted', 'AbortError'));
+			};
 			const s = {
 				started: false,
 				head: (h) => {
@@ -208,17 +214,18 @@ class Mux {
 					});
 				},
 				data: (p) => ctrl.enqueue(p.slice()),
-				end: () => ctrl.close(),
+				end: () => {
+					signal?.removeEventListener('abort', abort);
+					ctrl.close();
+				},
 				fail: (e) => {
+					signal?.removeEventListener('abort', abort);
 					if (!s.started) reject(e);
 					else ctrl.error(e);
 				},
 			};
 			this.streams.set(id, s);
-			signal?.addEventListener('abort', () => {
-				if (this.streams.delete(id) && ws.readyState === 1) this.frame(8, id);
-				s.fail(new DOMException('aborted', 'AbortError'));
-			});
+			signal?.addEventListener('abort', abort);
 			this.frame(1, id, JSON.stringify({ u: url, m: method, h: keyed.concat(loose), ae: acceptEncoding }));
 			if (body && body.byteLength) {
 				const bytes = new Uint8Array(body);

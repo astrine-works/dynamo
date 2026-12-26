@@ -12,7 +12,8 @@ const common = {
 	minify: !dev,
 	sourcemap: dev ? 'inline' : false,
 	target: ['chrome110', 'firefox115', 'safari16'],
-	legalComments: 'none',
+	// (the public suffix list's MPL-2.0 notice stays with it)
+	legalComments: 'inline',
 	logLevel: 'warning',
 };
 // conduit: the default transport, through epoxy-tls or libcurl.js (a SharedWorker, the

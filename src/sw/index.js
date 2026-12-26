@@ -15,6 +15,7 @@ import { css, escapeAttr, refresh } from '../shared/html.js';
 import { rewriteJs } from '../shared/js.js';
 import { createRewriter } from '../shared/rewrite.js';
 import { createCodec } from '../shared/url.js';
+import { bytesDecoder, charsetOf, encodeBytes, isUtf8, readScript, readStyle } from '../shared/charset.js';
 import { createTransport } from './transport.js';
 import { createConduitTransport, withFallback } from '../conduit/index.js';
 import { conduitConfig } from '../conduit/page.js';
@@ -27,7 +28,13 @@ const prefix = `${base}~/`;
 const opts = Object.fromEntries(swUrl.searchParams);
 const codec = createCodec({ prefix, origin, codec: opts.codec || 'plain' });
 const clientUrl = `${origin}${base}client.js?v=${typeof __CLIENT_VERSION__ === 'string' ? __CLIENT_VERSION__ : Date.now()}`;
+// Two secrets, kept across restarts. `realm`: the name runtimes find each other
+// under (client/core.js), one a page can not guess. `relay`: what the relay's
+// responses vary on, so a page asking the browser's HTTP cache for one (with the
+// Set-Cookie lines it lists) does not get it
+let secrets = { realm: crypto.randomUUID(), relay: crypto.randomUUID() };
 const relayTransport = createTransport({
+	key: () => secrets.relay,
 	relay: `${origin}${base}r`,
 	mux: `${origin.replace(/^http/, 'ws')}${base}m`,
 	mode: opts.transport || 'auto',
@@ -62,14 +69,15 @@ async function conduitPort() {
 	});
 }
 const holderLeft = async () => holder !== null && !(await sw.clients.get(holder));
-const transport = conduitCfg ? withFallback(createConduitTransport(conduitPort, { left: holderLeft }), relayTransport) : relayTransport;
+const conduit = conduitCfg ? createConduitTransport(conduitPort, { left: holderLeft }) : null;
+const transport = conduit ? withFallback(conduit, relayTransport) : relayTransport;
 
 // ?rtc=<json>: the operator's TURN servers for WebRTC ({ iceServers })
 let rtc = null;
 try {
 	if (opts.rtc) rtc = JSON.parse(opts.rtc);
 } catch {}
-const config = (extra) => ({ p: prefix, b: base, s: clientUrl, x: opts.codec || 'plain', ...(opts.dws ? { d: opts.dws } : {}), ...(conduitCfg ? { conduit: conduitCfg } : {}), ...(rtc ? { rt: rtc } : {}), ...extra });
+const config = (extra) => ({ p: prefix, b: base, s: clientUrl, k: secrets.realm, x: opts.codec || 'plain', ...(opts.dws ? { d: opts.dws } : {}), ...(conduitCfg ? { conduit: conduitCfg } : {}), ...(rtc ? { rt: rtc } : {}), ...extra });
 const injectFor = (url, extra) => `<script src="${clientUrl}" data-dy="${escapeAttr(JSON.stringify(config({ u: url, ...extra })))}"></script>`;
 // every URL of a document goes through the proxy, subresources too: the
 // browser then never names a real host (a content blocker, tracking
@@ -83,6 +91,12 @@ const childFrame = (u) => {
 	childFrames.add(frameKey(u));
 	if (childFrames.size > 512) childFrames.delete(childFrames.values().next().value);
 };
+// (a Map as a bounded cache: the entry longest unwritten goes)
+function remember(map, key, value, max) {
+	map.delete(key);
+	map.set(key, value);
+	if (map.size > max) map.delete(map.keys().next().value);
+}
 const firefox = /\bFirefox\//.test(sw.navigator.userAgent);
 const rw = createRewriter(codec, { inject: injectFor, full: true, frame: childFrame });
 // ?debug=1 on the worker's URL: every refused request says why on the
@@ -103,27 +117,106 @@ const fail = (why, url) => {
 
 // --- state ------------------------------------------------------------------
 const jar = new CookieJar();
-const bc = new BroadcastChannel('dynamo');
 let saveTimer = 0;
-// pages keep a synchronous mirror of the jar (document.cookie can not wait
-// for this worker: Chrome sends synchronous XHR around service workers)
-let dumpQueued = false;
-jar.onchange = () => {
-	if (!dumpQueued) {
-		dumpQueued = true;
-		queueMicrotask(() => {
-			dumpQueued = false;
-			bc.postMessage({ t: 'cookies', v: jar.version, list: jar.dump() });
-		});
-	}
-	clearTimeout(saveTimer);
-	saveTimer = setTimeout(saveCookies, 50);
+// pages keep a synchronous mirror (document.cookie can not wait for this
+// worker: Chrome sends synchronous XHR around service workers) of their own
+// site's cookies, the HttpOnly ones left out, sent on a channel of the site's
+const born = Date.now();
+const versions = new Map(); // site -> when its cookies last changed
+const versionOf = (s) => versions.get(s) ?? born;
+/** @param {string} [refused]  a line a page wrote and the jar did not take */
+const publish = (s, refused) => {
+	const channel = new BroadcastChannel(`dynamo-cookies:${s}`);
+	channel.postMessage({ v: versionOf(s), list: jar.scriptable(s), refused });
+	channel.close();
 };
+const dirty = new Set();
+jar.onchange = (domain) => {
+	const s = site(domain);
+	versions.set(s, Math.max(Date.now(), versionOf(s) + 1));
+	if (!dirty.size)
+		queueMicrotask(() => {
+			for (const d of dirty) publish(d);
+			dirty.clear();
+		});
+	dirty.add(s);
+	clearTimeout(saveTimer);
+	saveTimer = setTimeout(() => store('cookies', jar.dump()), 50);
+};
+/** clientId -> the real URL of the document this worker served it */
+const served = new Map();
+const originIn = (url) => {
+	try {
+		return new URL(url).origin;
+	} catch {
+		return '';
+	}
+};
+const siteIn = (url) => {
+	try {
+		return site(new URL(url).hostname);
+	} catch {
+		return '';
+	}
+};
+/**
+ * a client's origin from what this worker knows of it, whatever it says of
+ * itself; null where that is nothing (an about: or blob: document)
+ */
+function originOf(client) {
+	let url = served.get(client.id);
+	if (url === undefined) {
+		if (client.url?.startsWith(`${origin}${prefix}!/data`)) return 'null';
+		url = client.url ? codec.decode(client.url) : null;
+	}
+	return url && /^https?:/.test(url) ? originIn(url) : null;
+}
+/** the origin a sender speaks for (`known`: originOf it): it may only say it has none */
+const senderOrigin = (known, claimed) => (claimed === 'null' ? 'null' : (known ?? String(claimed)));
 /** clientId -> { url, origin, top } */
 const clientMeta = new Map();
-/** real URL -> last known "is the proxied top document" */
-const topUrls = new Map();
 const preflights = new Map();
+
+// Real URL, and origin, of a document -> was it the proxied top? Kept across
+// restarts: without it a link clicked in the page is taken for a frame's
+const tops = new Map();
+let topsTimer = 0;
+function noteTop(url, top) {
+	if (!/^https?:/.test(url)) return;
+	// (by origin too: history.pushState renames a document without a word; an
+	// origin seen as a top counts as one)
+	const o = new URL(url).origin;
+	remember(tops, o, top || tops.get(o) === true, 512);
+	remember(tops, frameKey(url), top, 512);
+	clearTimeout(topsTimer);
+	topsTimer = setTimeout(() => store('tops', [...tops]), 50);
+}
+const isTop = (url) => tops.get(frameKey(url)) ?? tops.get(new URL(url).origin) ?? false;
+
+// Real URL being navigated to -> { url, origin, top }, as the page starting it
+// said (dy: 'nav'): the request itself can not say where a referrer policy cut
+// the referrer, nor which frame it is for
+const navs = new Map();
+const noteNav = (to, from) => remember(navs, frameKey(to), { ...from, until: Date.now() + 30e3 }, 64);
+function takeNav(to) {
+	const n = navs.get(frameKey(to));
+	navs.delete(frameKey(to));
+	return n && n.until > Date.now() ? n : null;
+}
+
+// `clientId URL` a redirect is about to ask for -> how many of those requests
+// go without Authorization: it left an origin on the way, which the browser,
+// seeing only the proxy's, does not notice
+const deauthorized = new Map();
+function takeDeauthorized(key) {
+	const n = deauthorized.get(key);
+	if (n > 1) deauthorized.set(key, n - 1);
+	else deauthorized.delete(key);
+	return n !== undefined;
+}
+
+// document URL -> its legacy charset, which its undeclared scripts are in too
+const charsets = new Map();
 
 function idb() {
 	return new Promise((resolve, reject) => {
@@ -135,23 +228,28 @@ function idb() {
 }
 let dbp = null;
 const db = () => (dbp ??= idb());
-async function saveCookies() {
+async function store(key, value) {
 	try {
 		const d = await db();
-		d.transaction('kv', 'readwrite').objectStore('kv').put(jar.dump(), 'cookies');
+		d.transaction('kv', 'readwrite').objectStore('kv').put(value, key);
 	} catch {}
 }
 const ready = (async () => {
 	try {
 		const d = await db();
-		const list = await new Promise((resolve) => {
-			const r = d.transaction('kv').objectStore('kv').get('cookies');
-			r.onsuccess = () => resolve(r.result);
-			r.onerror = () => resolve(null);
-		});
+		const read = (key) =>
+			new Promise((resolve) => {
+				const r = d.transaction('kv').objectStore('kv').get(key);
+				r.onsuccess = () => resolve(r.result);
+				r.onerror = () => resolve(null);
+			});
+		const [cookies, seen, kept] = await Promise.all([read('cookies'), read('tops'), read('secrets')]);
+		for (const [k, v] of seen || []) tops.set(k, v);
+		if (kept) secrets = kept;
+		else store('secrets', secrets);
 		const onchange = jar.onchange;
 		jar.onchange = null;
-		jar.load(list);
+		jar.load(cookies);
 		jar.onchange = onchange;
 	} catch {}
 })();
@@ -176,32 +274,78 @@ sw.addEventListener('activate', (e) => e.waitUntil(sw.clients.claim()));
 
 sw.addEventListener('message', (e) => {
 	const d = e.data;
-	if (!d || typeof d !== 'object' || !d.dy) return;
-	if (d.dy === 'cookie' && typeof d.line === 'string') {
-		ready.then(() => jar.set(d.line, d.url, { http: false }));
-		return;
-	}
-	if (d.dy === 'cookies?') {
-		ready.then(() => bc.postMessage({ t: 'cookies', v: jar.version, list: jar.dump() }));
-		return;
-	}
-	if (d.dy === 'hello' && e.source?.id) {
-		rememberClient(e.source.id, { url: d.url, origin: d.origin, top: !!d.top });
-		if (d.top) {
-			topUrls.set(d.url, true);
-			if (topUrls.size > 256) topUrls.delete(topUrls.keys().next().value);
-		}
-	}
-	if (d.dy === 'frame' && typeof d.u === 'string') childFrame(d.u);
-	if (d.dy === 'worker' && typeof d.blob === 'string') {
-		blobWorkers.set(d.blob, { url: d.url, origin: d.origin, top: false });
+	const from = e.source;
+	if (!d || typeof d !== 'object' || !d.dy || !from) return;
+	const known = originOf(from);
+	if (d.dy === 'hello' && from.id) {
+		let url = String(d.url);
+		// its URL as it says (history.pushState renames it), within its origin
+		if (known && known !== 'null' && /^https?:/.test(url) && originIn(url) !== known) url = `${known}/`;
+		rememberClient(from.id, { url, origin: senderOrigin(known, d.origin), top: !!d.top });
+		ready.then(() => noteTop(url, !!d.top));
+	} else if (d.dy === 'frame' && typeof d.u === 'string') childFrame(d.u);
+	else if (d.dy === 'worker' && typeof d.blob === 'string') {
+		const o = senderOrigin(known, d.origin);
+		blobWorkers.set(d.blob, { url: d.url && o !== 'null' ? `${o}/` : '', origin: o, top: false });
 		if (blobWorkers.size > 256) blobWorkers.delete(blobWorkers.keys().next().value);
-	}
-	if (d.dy === 'conduit' && d.port) {
-		if (offered) offered(d.port, e.source?.id);
+	} else if (d.dy === 'conduit' && d.port) {
+		if (offered) offered(d.port, from.id);
 		else d.port.close();
+	} else {
+		const done = hear(d, known);
+		e.waitUntil?.(done);
 	}
 });
+
+/**
+ * what a realm says that goes by who says it, posted or (client/index.js:
+ * send) requested. `known`: that one's origin, null where it can not be told
+ */
+async function hear(d, known) {
+	// a page writes, and is sent, its own site's script cookies only
+	const ownSite = () => {
+		const s = siteIn(d.url);
+		return known === null || (known !== 'null' && siteIn(known) === s) ? s : '';
+	};
+	if (d.dy === 'cookie' && typeof d.line === 'string') {
+		const s = ownSite();
+		if (!s) return;
+		await ready;
+		if (!jar.set(d.line, d.url, { http: false })) publish(s, d.line);
+	} else if (d.dy === 'cookies?') {
+		const s = ownSite();
+		if (!s) return;
+		await ready;
+		publish(s);
+	} else if (d.dy === 'ws') await grantSocket(d, senderOrigin(known, d.o));
+	else if (d.dy === 'nav' && typeof d.to === 'string') {
+		const o = senderOrigin(known, d.origin);
+		noteNav(codec.decode(d.to) ?? d.to, { url: o === d.origin ? d.url : `${o}/`, origin: o, top: !!d.top });
+	}
+}
+
+/**
+ * A page's WebSocket: the cookies of its handshake, HttpOnly ones among them,
+ * are handed to whoever makes it, never to the page. `from` is the origin of
+ * the realm opening it; `x`, that another site frames it; `c`, that conduit
+ * makes it rather than the server
+ */
+async function grantSocket({ url, x, t, c }, from) {
+	await ready;
+	if (!/^wss?:/.test(url) || typeof t !== 'string') return;
+	let cookie = '';
+	try {
+		const to = new URL(url);
+		to.protocol = to.protocol === 'wss:' ? 'https:' : 'http:';
+		if (from !== 'null') {
+			const sameSite = !x && new URL(from).protocol === to.protocol && siteIn(from) === site(to.hostname);
+			cookie = jar.header(to, { sameSite: sameSite ? 'strict' : 'none' });
+		}
+	} catch {}
+	const grant = { url, cookie, origin: from };
+	if (c) await conduit?.post({ type: 'ws-grant', ticket: t, ws: grant });
+	else await fetch(`${origin}${base}wt`, { method: 'POST', headers: { 'x-dy': '1' }, body: JSON.stringify({ t, ...grant }), credentials: 'omit', cache: 'no-store' }).catch(() => {});
+}
 
 // --- routing -----------------------------------------------------------------
 sw.addEventListener('fetch', (e) => {
@@ -248,6 +392,7 @@ async function route(e) {
 		if (cl && real.startsWith('http:') && cl.origin.startsWith('https:')) real = `https:${real.slice(5)}`;
 	}
 	if (cl === null && req.mode !== 'navigate') cl = await clientOf(e);
+	if (req.mode === 'navigate' && e.resultingClientId) remember(served, e.resultingClientId, real, 512);
 	if ((req.destination === 'worker' || req.destination === 'sharedworker') && e.resultingClientId)
 		rememberClient(e.resultingClientId, { url: real, origin: new URL(real).origin, top: false });
 	try {
@@ -285,7 +430,7 @@ async function clientOf(e) {
 		if (c) {
 			const r = codec.decode(c.url);
 			if (r) {
-				const m2 = { url: r, origin: new URL(r).origin, top: topUrls.get(r) ?? false };
+				const m2 = { url: r, origin: new URL(r).origin, top: isTop(r) };
 				rememberClient(id, m2);
 				return m2;
 			}
@@ -294,7 +439,7 @@ async function clientOf(e) {
 	const ref = e.request.referrer;
 	if (ref) {
 		const r = codec.decode(ref);
-		if (r) return { url: r, origin: new URL(r).origin, top: topUrls.get(r) ?? false };
+		if (r) return { url: r, origin: new URL(r).origin, top: isTop(r) };
 	}
 	return null;
 }
@@ -326,10 +471,25 @@ const DROP_RESPONSE = new Set([
 	'report-to',
 	'reporting-endpoints',
 	'service-worker-allowed',
-	'link',
+	// (its rules would be fetched and followed outside the proxy)
+	'speculation-rules',
 	'origin-agent-cluster',
 	'x-dy-h',
 ]);
+// Link relations a browser acts on as a response arrives, with URLs nothing
+// rewrote: a fetch() keeps the rest of the header for its caller (pagination),
+// which from a preload only ever reads it
+const CONNECTS = /^(?:preconnect|dns-prefetch)$/i;
+const LOADS = /^(?:preconnect|dns-prefetch|preload|modulepreload|prefetch|prerender|stylesheet|compression-dictionary)$/i;
+const LINK_VALUE = /<[^>]*>(?:\s*;\s*[^;,=\s]+(?:\s*=\s*(?:"(?:[^"\\]|\\.)*"|[^;,]*))?)*/g;
+function linksWithout(value, acted) {
+	const all = value.match(LINK_VALUE) ?? [];
+	const kept = all.filter((l) => {
+		const rel = /;\s*rel\s*=\s*(?:"([^"]*)"|([^\s;,"]+))/i.exec(l.slice(l.indexOf('>') + 1));
+		return !(rel?.[1] ?? rel?.[2] ?? '').split(/\s+/).some((r) => acted.test(r));
+	});
+	return kept.length === all.length ? value : kept.join(', ');
+}
 const ACCEPT = {
 	document: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
 	iframe: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
@@ -385,6 +545,26 @@ function referrerFor(policy, refUrl, target) {
 	}
 }
 
+/**
+ * would the browser, under this request's referrer policy, name no origin on a
+ * request that is not CORS?
+ */
+function hidesOrigin(req, from, target) {
+	if (!req.referrer || from === null) return true;
+	switch (req.referrerPolicy) {
+		case 'no-referrer':
+			return true;
+		case 'same-origin':
+			return from !== target.origin;
+		case 'origin':
+		case 'origin-when-cross-origin':
+		case 'unsafe-url':
+			return false;
+		default:
+			return from.startsWith('https:') && target.protocol !== 'https:';
+	}
+}
+
 /** the real URL the browser computed a referrer from */
 function realReferrer(req, cl) {
 	const ref = req.referrer;
@@ -405,14 +585,21 @@ async function proxy(e, real, cl) {
 	const nav = req.mode === 'navigate';
 	const dest = req.destination;
 	const method = req.method;
-	const initiatorOrigin = cl ? cl.origin : null;
-	const refUrl = realReferrer(req, cl);
-	// a navigation started from the host page, or from the proxied top itself
-	const child = nav && dest !== 'document' && childFrames.has(frameKey(real));
-	const topNav = nav && !child && (dest === 'document' || !refUrl || (cl?.top ?? topUrls.get(refUrl) ?? false));
+	const unsafe = method !== 'GET' && method !== 'HEAD';
+	const deauthorize = takeDeauthorized(`${e.clientId} ${frameKey(real)}`);
+	// who a navigation is from: its referrer, or, where a policy cut that to
+	// nothing or to the proxy's origin, what the page starting it said
+	const said = nav ? takeNav(real) : null;
+	const source = !req.referrer || req.referrer === `${origin}/` ? said : null;
+	const refUrl = source && req.referrer ? source.url : realReferrer(req, cl);
+	// which frame it is for: that page knows, else a frame some markup pointed
+	// there, else the one the referrer is in (none: the host page's own)
+	const topNav =
+		nav && (dest === 'document' || (said ? said.top : !childFrames.has(frameKey(real)) && (!refUrl || (cl?.top ?? isTop(refUrl)))));
+	const child = nav && !topNav && childFrames.has(frameKey(real));
 
-	let initiator = initiatorOrigin;
-	if (nav) initiator = refUrl ? new URL(refUrl).origin : null;
+	let initiator = cl ? cl.origin : null;
+	if (nav) initiator = source ? source.origin : refUrl ? new URL(refUrl).origin : null;
 	const sameOrigin = initiator === target.origin;
 	const sameSite =
 		initiator === null ||
@@ -436,6 +623,7 @@ async function proxy(e, real, cl) {
 	for (const [k, v] of req.headers) {
 		// what the browser added itself describes the proxy, not the page
 		if (k === 'origin' || k === 'referer' || k === 'host' || k.startsWith('sec-fetch-')) continue;
+		if (k === 'authorization' && deauthorize) continue;
 		if (k === 'accept') hasAccept = true;
 		if (k === 'content-type') ct = v;
 		(NOT_KEYED.has(k) ? loose : keyed).push([k, v]);
@@ -444,14 +632,15 @@ async function proxy(e, real, cl) {
 		} else if (!SAFE_REQUEST.has(k) && !k.startsWith('sec-') && !k.startsWith('proxy-')) customHeaders.push(k);
 	}
 	if (!hasAccept) keyed.push(['accept', ACCEPT[dest] ?? '*/*']);
-	if (sendCookies && initiator !== 'null') {
-		const ctx = sameSite ? 'strict' : topNav && (method === 'GET' || method === 'HEAD') ? 'lax' : 'none';
+	// (an opaque origin's subresources get no cookies; where it navigates is
+	// just another cross-site place)
+	if (sendCookies && (nav || initiator !== 'null')) {
+		const ctx = sameSite ? 'strict' : !topNav ? 'none' : unsafe ? 'lax-post' : 'lax';
 		const cookie = jar.header(target, { sameSite: ctx });
 		if (cookie) keyed.push(['cookie', cookie]);
 	}
-	if (initiator !== null && (cors || (method !== 'GET' && method !== 'HEAD'))) {
-		keyed.push(['origin', initiator]);
-	}
+	if (unsafe && req.mode !== 'cors' && hidesOrigin(req, initiator, target)) keyed.push(['origin', 'null']);
+	else if (initiator !== null && (cors || unsafe)) keyed.push(['origin', initiator]);
 	const referer = referrerFor(req.referrerPolicy, refUrl, target);
 	if (referer) loose.push(['referer', referer]);
 	if (isSecure(target)) {
@@ -496,7 +685,7 @@ async function proxy(e, real, cl) {
 	// cookies
 	const isCorsFail =
 		cors && !corsAllowed(raw, initiator, credentials === 'include');
-	if (credentials !== 'omit' && !(cors && credentials !== 'include') && initiator !== 'null') {
+	if (credentials !== 'omit' && !(cors && credentials !== 'include') && (nav || initiator !== 'null')) {
 		const ctx = sameSite ? 'strict' : topNav ? 'lax' : 'none';
 		for (const [k, v] of raw) if (k.toLowerCase() === 'set-cookie') jar.set(v, target, { sameSiteContext: ctx });
 	}
@@ -520,6 +709,12 @@ async function proxy(e, real, cl) {
 			// by their real cross-origin URL follow the real one, which the
 			// browser hands straight back to this worker
 			if (child) childFrame(next.href);
+			// the next hop is still the same page's navigation
+			if (said) noteNav(next.href, said);
+			if (req.redirect === 'follow' && req.headers.has('authorization') && (deauthorize || next.origin !== target.origin)) {
+				const key = `${e.clientId} ${frameKey(next.href)}`;
+				remember(deauthorized, key, (deauthorized.get(key) ?? 0) + 1, 64);
+			}
 			const proxiedRequest = req.url.startsWith(origin);
 			const to = nav || proxiedRequest ? codec.encode(next) : next.href;
 			const rh = { location: to };
@@ -543,10 +738,17 @@ async function proxy(e, real, cl) {
 	const headers = new Headers();
 	let contentType = '';
 	let refreshHeader = null;
+	const nullBody = status === 204 || status === 205 || status === 304 || method === 'HEAD';
+	// the body arrives decompressed, and its Content-Length counted it compressed
+	const decoded = !nullBody && !/^(?:\s*identity)?\s*$/i.test(header(raw, 'content-encoding') ?? '');
 	for (let [k, v] of raw) {
 		const l = k.toLowerCase();
-		if (DROP_RESPONSE.has(l)) continue;
+		if (DROP_RESPONSE.has(l) || (decoded && l === 'content-length')) continue;
 		if (l === 'content-type') contentType = v;
+		if (l === 'link') {
+			v = linksWithout(v, dest === '' ? CONNECTS : LOADS);
+			if (!v) continue;
+		}
 		if (l === 'refresh') {
 			refreshHeader = v;
 			continue;
@@ -572,7 +774,6 @@ async function proxy(e, real, cl) {
 		if (credentials === 'include') headers.set('access-control-allow-credentials', 'true');
 	}
 	if (refreshHeader !== null) headers.set('refresh', refresh(refreshHeader, (u) => rw.nav(u, target.href, 'refresh')));
-	const nullBody = status === 204 || status === 205 || status === 304 || method === 'HEAD';
 	const init = { status: status < 200 || status > 599 ? 200 : status, statusText, headers };
 	if (nullBody) return new Response(null, init);
 
@@ -590,9 +791,10 @@ async function proxy(e, real, cl) {
 		if (mime === '') headers.set('content-type', 'text/html');
 		headers.delete('content-length');
 		const extra = {
-			r: document_referrer(req, refUrl, target, topNav),
+			// (document.referrer: what the browser would send)
+			r: referer,
 			c: jar.header(target, { http: false, sameSite: 'strict' }),
-			v: jar.version,
+			v: versionOf(site(target.hostname)),
 			t: topNav ? 1 : 0,
 			...(mime === 'application/xhtml+xml' ? { xml: true } : {}),
 		};
@@ -607,26 +809,29 @@ async function proxy(e, real, cl) {
 		return new Response(htmlStream(resBody, target.href, contentType, { inject: '', xml: true }), init);
 	}
 	if (dest === 'script' || dest === 'worker' || dest === 'sharedworker') {
-		if (status >= 200 && status < 300) {
+		// a module worker's static imports ask as the worker does, but in cors
+		// mode: its own script is same-origin
+		const worker = dest === 'script' ? null : req.mode === 'cors' ? 'import' : 'entry';
+		const js = /javascript|ecmascript/i.test(mime);
+		// (an import that is not a script is the browser's to refuse)
+		if (status >= 200 && status < 300 && (worker !== 'import' || js)) {
 			const buf = await res.arrayBuffer();
-			const out = await script(buf, contentType, dest !== 'script', target.href);
+			const out = await script(buf, contentType, worker, target.href, refUrl && charsets.get(frameKey(refUrl)));
 			if (out !== buf) headers.delete('content-length');
-			if (dest !== 'script' && !/javascript|ecmascript/i.test(mime))
-				headers.set('content-type', 'text/javascript');
+			if (worker && !js) headers.set('content-type', 'text/javascript');
 			return new Response(out, init);
 		}
 	}
 	if ((mime === 'text/css' || dest === 'style') && status >= 200 && status < 300) {
 		// url() and @import: the same rewrite a <style> gets
-		// (another charset is edited byte for byte: url() and @import are ASCII)
-		const cs = charsetOf(contentType);
-		const utf8 = cs === null || isUtf8(cs);
 		const buf = await res.arrayBuffer();
-		const text = utf8 ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf) : bytesDecoder.decode(buf);
-		const out = css(text, (u) => rw.nav(u, target.href, 'sub'));
-		if (out === text) return new Response(buf, init);
+		const source = readStyle(new Uint8Array(buf), contentType);
+		// (attribute selectors on URLs are the document's, not the stylesheet's)
+		const doc = cl?.url || refUrl || target.href;
+		const out = source.write(css(source.text, (u) => rw.nav(u, target.href, 'sub'), (s) => rw.select(s, doc)));
+		if (!out) return new Response(buf, init);
 		headers.delete('content-length');
-		return new Response(utf8 ? out : encodeBytes(out), init);
+		return new Response(out, init);
 	}
 	return new Response(resBody, init);
 }
@@ -679,12 +884,6 @@ async function sniff(body) {
 	return { html: HTML_SIGS.test(text), body: out };
 }
 
-function document_referrer(req, refUrl, target, topNav) {
-	// what document.referrer will say: the referrer the browser would send
-	if (!refUrl) return '';
-	return referrerFor(req.referrerPolicy, refUrl, target);
-}
-
 function header(raw, name) {
 	for (const [k, v] of raw) if (k.toLowerCase() === name) return v;
 	return null;
@@ -725,49 +924,28 @@ async function preflight(target, originValue, method, headers, withCredentials, 
 }
 
 // --- bodies --------------------------------------------------------------------
-function charsetOf(contentType) {
-	const m = /charset\s*=\s*["']?([^;"'\s]+)/i.exec(contentType);
-	return m ? m[1].toLowerCase() : null;
-}
-const isUtf8 = (cs) => cs === 'utf-8' || cs === 'utf8' || cs === 'unicode-1-1-utf-8';
-const bytesDecoder = new TextDecoder('x-user-defined');
-function encodeBytes(s) {
-	const n = s.length;
-	const out = new Uint8Array(n);
-	for (let i = 0; i < n; i++) {
-		const c = s.charCodeAt(i);
-		out[i] = c < 0x80 ? c : c >= 0xf780 && c <= 0xf7ff ? c - 0xf700 : 0x3f;
-	}
-	return out;
-}
+// the runtime with its configuration, as the start of a worker's script or as
+// a module of its own. (Already installed by an earlier one, it leaves the
+// configuration where it put it.)
+const bootstrap = async (extra) => `self.$dy$cfg=${JSON.stringify(config({ ...extra, w: 1 }))};${await runtime()}delete self.$dy$cfg;\n`;
 
-async function script(buf, contentType, isWorker, url) {
-	const cs = charsetOf(contentType);
-	const bytes = new Uint8Array(buf);
-	const utf8 = cs === null ? !hasHighBytes(bytes) || validUtf8(bytes) : isUtf8(cs);
-	const text = utf8 ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes) : bytesDecoder.decode(bytes);
-	let out = rw.js(text);
-	if (isWorker) {
-		const rt = await runtime();
-		const cfg = `self.$dy$cfg=${JSON.stringify(config({ u: url, w: 1, ck: jar.dump() }))};`;
-		const m = /^(\s*(?:(['"])use strict\2;?\s*))/.exec(out);
-		out = m ? m[1] + cfg + rt + out.slice(m[1].length) : `${cfg + rt}\n${out}`;
-	} else if (out === text) return buf;
-	return utf8 ? new TextEncoder().encode(out) : encodeBytes(out);
+/** @param {'entry' | 'import' | null} worker  a worker's own script, a module it imports, or neither */
+async function script(buf, contentType, worker, url, documentCharset) {
+	const source = readScript(new Uint8Array(buf), contentType, documentCharset);
+	let out = rw.js(source.text, url);
+	if (worker === 'entry') {
+		// (behind a 'use strict', which has to stay first. rl: the lines up to
+		// the script's own, to tell the runtime's stack frames from its)
+		const at = /^(?:\s*(['"])use strict\1;?\s*)?/.exec(out)[0];
+		const rl = at.split('\n').length + (await runtime()).split('\n').length - 1;
+		out = at + (await bootstrap({ u: url, rl })) + out.slice(at.length);
+	} else if (worker === 'import') {
+		// imports evaluate first, so each needs the runtime before it: one
+		// module, which the realm runs once. Same line, to keep line numbers
+		out = `import ${JSON.stringify(`${origin}${prefix}!/rt`)};${out}`;
+	} else return source.write(out) ?? buf;
+	return source.write(out, true);
 }
-function hasHighBytes(b) {
-	for (let i = 0; i < b.length; i++) if (b[i] > 127) return true;
-	return false;
-}
-function validUtf8(b) {
-	try {
-		new TextDecoder('utf-8', { fatal: true }).decode(b);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 let runtimeText = null;
 async function runtime() {
 	if (runtimeText === null) {
@@ -803,7 +981,8 @@ function htmlStream(body, url, contentType, extra) {
 		if (cs?.startsWith('utf-16') && !mark && headerCs === null) cs = 'utf-8';
 		mode = cs !== null && isUtf8(cs) ? 'utf8' : cs === 'utf-16be' ? cs : cs === 'utf-16le' || cs === 'utf-16' ? 'utf-16le' : 'bytes';
 		if (mode !== 'bytes') decoder = new TextDecoder(mode === 'utf8' ? 'utf-8' : mode, { ignoreBOM: true });
-		rewriter = rw.document(url, extra);
+		else if (cs !== null) remember(charsets, frameKey(url), cs, 64);
+		rewriter = rw.document(url, { ...extra, charset: cs ?? undefined });
 	};
 	const feed = (bytes, ctrl, final) => {
 		const s = mode === 'bytes' ? bytesDecoder.decode(bytes) : decoder.decode(bytes, { stream: !final });
@@ -859,26 +1038,35 @@ async function internal(e) {
 		return new Response(null, { status: 204 });
 	}
 	await ready;
-	const text = (s) => new Response(s, { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
 	try {
 		switch (op) {
-			case 'cookie': {
-				// document.cookie for a page at u (reads; POST sets one cookie line)
-				if (e.request.method === 'POST') jar.set(await e.request.text(), target, { http: false });
-				return text(jar.header(target, { http: false, sameSite: 'strict' }));
+			case 'rt': {
+				// the runtime as a module, for a module worker's imports. (Its
+				// location says where it is; u is for a blob: worker's, which
+				// does not. Not for a page's fetch(): the configuration is in it)
+				if (!/^(?:shared)?worker$/.test(e.request.destination)) return notFound();
+				const cl = await clientOf(e);
+				return new Response(await bootstrap({ u: cl?.url ?? '' }), {
+					headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' },
+				});
 			}
-			case 'ws': {
-				// the Cookie header a WebSocket handshake to u carries
-				const t = new URL(target);
-				t.protocol = t.protocol === 'wss:' ? 'https:' : 'http:';
-				const o = u.searchParams.get('o');
-				const ss = o && o !== 'null' && site(new URL(o).hostname) === site(t.hostname);
-				return text(jar.header(t, { sameSite: ss ? 'strict' : 'none' }));
+			case 'msg': {
+				// what a document or worker this one served says, having no way
+				// of posting it (client/index.js: send). Nothing comes back
+				const id = e.clientId;
+				let known = clientMeta.get(id)?.origin ?? null;
+				if (known === null && id) {
+					const c = await sw.clients.get(id);
+					if (c) known = originOf(c);
+				}
+				if (known !== null && e.request.method === 'POST') await hear(await e.request.json(), known);
+				return new Response(null, { status: 204 });
 			}
 			case 'log':
 				return new Response(JSON.stringify(log), { headers: { 'content-type': 'application/json' } });
 			case 'data': {
 				// a data: document in a frame: served under the proxy, opaque origin
+				if (e.request.mode !== 'navigate') return notFound();
 				const r = await fetch(target);
 				const ct = r.headers.get('content-type') || 'text/html';
 				if (!/html/i.test(ct)) return new Response(r.body, { headers: { 'content-type': ct } });

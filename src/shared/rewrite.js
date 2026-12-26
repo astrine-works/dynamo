@@ -2,6 +2,7 @@
 // and the page runtime: what a navigation URL becomes, and back.
 import { HtmlRewriter, rewriteHtml, SANDBOX_MARK } from './html.js';
 import { rewriteJs, unrewriteJs } from './js.js';
+import { createSelectors } from './selector.js';
 
 // browsers drop tabs and newlines anywhere in a URL, and leading/trailing
 // C0 controls and spaces
@@ -51,16 +52,29 @@ export function createRewriter(codec, opts = {}) {
 		}
 		return false;
 	}
-	// a module specifier naming an absolute URL: the proxy form of it
-	const spec = (u) => {
-		if (ours(u)) return null;
+	// a module specifier naming an absolute URL, or a root-relative one in a
+	// module whose URL is known: the proxy form of it
+	const spec = (u, base) => {
+		if (ours(u) || u.startsWith(prefix) || u.startsWith(protoRel)) return null;
 		try {
-			return codec.encode(new URL(u));
+			return codec.encode(new URL(u, base));
 		} catch {
 			return null;
 		}
 	};
-	const js = (code) => rewriteJs(code, spec);
+	// (base: the script's real URL, where it has one of its own)
+	const js = (code, base) => {
+		if (base === undefined) return rewriteJs(code, spec);
+		let from;
+		try {
+			const u = new URL(base);
+			if (u.protocol === 'http:' || u.protocol === 'https:') from = u.origin;
+		} catch {}
+		return rewriteJs(code, (u) => spec(u, base), from);
+	};
+	// URL attribute selectors, against URLs in proxy form
+	const selectors = createSelectors(codec);
+	const select = (selector, base) => selectors.translate(selector, base);
 
 	/**
 	 * a navigation URL as written in a document whose real base is `base`:
@@ -173,15 +187,20 @@ export function createRewriter(codec, opts = {}) {
 			url,
 			nav,
 			js,
+			spec,
 			full: extra?.full ?? !!opts.full,
 			xml: !!extra?.xml,
+			charset: extra?.charset,
+			select,
 			// a srcdoc document is never controlled by the worker: full mode
 			srcdoc: (html, base) =>
 				rewriteHtml(html, {
 					url: base,
 					nav,
 					js,
+					spec,
 					full: true,
+					select,
 					srcdoc: ctx.srcdoc,
 					// (its referrer: the creator, cut to its origin as the default policy does for about:srcdoc)
 					inject: opts.inject
@@ -200,6 +219,8 @@ export function createRewriter(codec, opts = {}) {
 		real,
 		js,
 		unjs: unrewriteJs,
+		select,
+		unselect: selectors.untranslate,
 		/** streaming rewriter for a document at `url` */
 		document(url, extra) {
 			return new HtmlRewriter(htmlContext(url, extra));

@@ -120,6 +120,9 @@ export function serveWisp(ws, opts = {}) {
 		sock.setNoDelay(true);
 
 		sock.on('connect', () => {
+			// `timeout` is for connecting: an open stream may stay quiet (a
+			// WebSocket between pings, a long poll)
+			sock.setTimeout(0);
 			if (ws.closed) return sock.destroy();
 			stream.connected = true;
 			send(buildContinue(id, INITIAL_WINDOW));

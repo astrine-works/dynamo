@@ -14,6 +14,12 @@
 //   postMessage     (the global function)                  -> $dy$post
 //   x[k]            (a computed name could be one of the above, and x any
 //                    alias of a window or a document)      -> x[$dy$k(k)]
+//   {__proto__: null}  (an object the names above could not be
+//                    inherited by)                         -> {__proto__: $dy$np}
+//
+// A module's export names are its interface: a renamed binding is exported
+// under both its own name and the new one (ns.top(), ns.$dy$loc$), and
+// imported by its own.
 //
 // A function or class named location/top/eval is renamed like every other
 // binding; `$dy$n=` in front of it (a setter the runtime answers) puts its
@@ -41,7 +47,14 @@ export const NAMES = {
 	post: '$dy$post',
 	imp: '$dy$i',
 	name: '$dy$n',
+	noProto: '$dy$np',
 };
+// around text the rewriter added: unrewriteJs drops it, markers and all
+const ADD = '/*$dy$+*/';
+const END = '/*$dy$-*/';
+// what a renamed name is called, by trigger number
+const ALIAS = [null, NAMES.location, NAMES.top, NAMES.eval, null, NAMES.post];
+const DECLARATORS = new Set(['const', 'let', 'var']);
 
 // where a line comment ends: any line terminator, not only \n (a CRLF file's
 // comment would otherwise swallow its \r, and the scan back over the
@@ -86,7 +99,7 @@ const R_TAIL = 5; // }...`
 
 // quotes, slashes, brackets, backslashes (outside strings, comments and regex
 // literals one only spells an identifier with \u escapes) and the trigger words
-const WORDS = String.raw`\b(?:location|top|eval|import|postMessage)\b`;
+const WORDS = String.raw`\b(?:location|top|eval|import|postMessage|__proto__)\b`;
 // (an empty or numeric subscript needs no look at all)
 const jumper = (chars, comments = '') => new RegExp(`[${chars}]|\\[(?!\\d*\\])|${comments}${WORDS}`, 'gm');
 // outside a template expression we never need braces
@@ -104,6 +117,7 @@ const TRIGGERS = new Map([
 	['top', 2],
 	['eval', 3],
 	['postMessage', 5],
+	['__proto__', 6],
 ]);
 // words a `[` after which opens an array or a pattern, never a member access
 // (REGEX_WORDS are the others: an expression starts after them)
@@ -144,7 +158,7 @@ const GEOMETRY_CALLS = new Set(['getBoundingClientRect', 'getClientRects', 'offs
 const NUMBER_METHOD = /to(?:Fixed|Precision|Exponential)\b/y;
 
 /** cheap test: could this source need rewriting at all? */
-export const mayNeedRewrite = (src) => /\b(?:location|top|eval|import|postMessage)|[\w$\])]\s*(?:\?\.\s*)?\[(?!\s*\d+\s*\])|\\u/.test(src);
+export const mayNeedRewrite = (src) => /\b(?:location|top|eval|import|postMessage|__proto__)|[\w$\])}]\s*(?:\?\.\s*)?\[(?!\s*\d+\s*\])|[{,]\s*\[|\\u/.test(src);
 
 // a `<!--` or `-->` with only blanks before it on its line: where scripts
 // that carry HTML comments have them (not in the middle of "<!--" strings)
@@ -164,14 +178,17 @@ let rK = new Uint8Array(1024);
 /**
  * Rewrite a script. Returns the input string itself when nothing changed.
  * @param {string} src
- * @param {(url: string) => string | null} [spec] where an absolute http(s)
- *   module specifier (`import x from "https://…"`) goes instead: its proxy
- *   form, or null to leave it. A module is one instance per URL, so every way
- *   of naming it (static import, import(), import map, script tag) has to
- *   agree on the URL.
+ * @param {(url: string) => string | null} [spec] where an absolute http(s) or
+ *   root-relative module specifier (`import x from "https://…"`, "/x.js")
+ *   goes instead: its proxy form, or null to leave it. A module is one
+ *   instance per URL, so every way of naming it (static import, import(),
+ *   import map, script tag) has to agree on the URL, and a root-relative one
+ *   is relative to the module's origin, not the proxy's.
+ * @param {string} [origin] that origin, where the script's URL is known: what
+ *   the runtime resolves a root-relative import(x) against
  * @returns {string}
  */
-export function rewriteJs(src, spec) {
+export function rewriteJs(src, spec, origin) {
 	const s = src;
 	const n = s.length;
 	let rn = 0; // recorded spans
@@ -204,6 +221,9 @@ export function rewriteJs(src, spec) {
 	// set while the word at hand is spelled with escapes: the replacement
 	// then carries the original spelling, for unrewriteJs to put back
 	let spelled = false;
+	// export specifiers to add at the module's end, for renamed declarations
+	let tail = null;
+	const hasExport = s.includes('export');
 	const edit = (a, b, str) => {
 		if (spelled && b > a) {
 			const written = s.slice(a, b);
@@ -591,8 +611,11 @@ export function rewriteJs(src, spec) {
 
 		if (c === 34 || c === 39) {
 			i = string(end - 1, c);
-			// (an absolute specifier starts with an h)
-			if (spec !== undefined && s.charCodeAt(end) === 104) specifier(end - 1, i - 1);
+			const first = s.charCodeAt(end);
+			// (a specifier that moves starts with h or /)
+			if (spec !== undefined && (first === 104 || first === 47)) specifier(end - 1, i - 1);
+			// 'location', 'top', 'eval', 'postMessage': a pattern's key, maybe
+			if ((first === 108 || first === 116 || first === 101 || first === 112) && i - end < 13 && TRIGGERS.get(s.slice(end, i - 1)) < 6) stringKey(end - 1, i);
 			continue;
 		}
 
@@ -666,6 +689,10 @@ export function rewriteJs(src, spec) {
 				a = end - 11;
 				w = 5;
 				break;
+			case 95: // __proto_(_)
+				a = end - 9;
+				w = 6;
+				break;
 			default: // impor(t)
 				a = end - 6;
 				w = 4;
@@ -681,7 +708,10 @@ export function rewriteJs(src, spec) {
 		word(a, end, w);
 	}
 
-	if (ePos === null) return src;
+	if (ePos === null && tail === null) return src;
+	ePos ??= [];
+	eEnd ??= [];
+	eStr ??= [];
 	while (closes.length) {
 		const c = closes.pop();
 		ePos.push(c);
@@ -694,7 +724,8 @@ export function rewriteJs(src, spec) {
 		out += s.slice(last, ePos[k]) + eStr[k];
 		last = eEnd[k];
 	}
-	return out + s.slice(last);
+	out += s.slice(last);
+	return tail === null ? out : `${out}${ADD}\n;export{${tail.join(',')}};${END}`;
 
 	// an identifier with a \u escape in it, at the backslash p: loc\u0061tion
 	// is location. Returns where the identifier ends.
@@ -726,16 +757,132 @@ export function rewriteJs(src, spec) {
 		return Math.max(b, p + 1);
 	}
 
-	// the string at [p, q] is an absolute URL: if it is a module specifier
-	// (import "u", import x from "u", export * from "u"), map it
+	// the string at [p, q) is a pattern's key, naming what is renamed
+	// ({'location': l} = window): read through $dy$k like x['location']
+	function stringKey(p, q) {
+		if (s.charCodeAt(nextSig(q)) !== 58) return;
+		const j = back(p);
+		if (j < 0 || backKind !== 0 || (s.charCodeAt(j) !== 123 && s.charCodeAt(j) !== 44)) return;
+		if (!patternAround(p)) return;
+		edit(p, p, `${ADD}[${NAMES.key}(${END}`);
+		edit(q, q, `${ADD})]${END}`);
+	}
+
+	// is p directly inside a destructuring pattern without a rest element?
+	function patternAround(p) {
+		const o = opener(p);
+		return o >= 0 && s.charCodeAt(o) === 123 && isPattern(o) && !hasRest(o);
+	}
+
+	// the name at a is in an `import {…}` (1) or `export {…}` (2) clause, or
+	// neither (0)
+	function moduleClause(a) {
+		const o = opener(a);
+		if (o < 0 || s.charCodeAt(o) !== 123) return 0;
+		let j = back(o);
+		let defaulted = false;
+		if (j >= 0 && backKind === 0 && s.charCodeAt(j) === 44) {
+			// import def, {
+			j = back(j);
+			if (j < 0 || backKind !== 0 || !isId(s.charCodeAt(j))) return 0;
+			j = back(wordStart(j));
+			defaulted = true;
+		}
+		if (j < 0 || backKind !== 0 || !isId(s.charCodeAt(j))) return 0;
+		const w = wordAt(j);
+		return w === 'import' ? 1 : w === 'export' && !defaulted ? 2 : 0;
+	}
+
+	// is the word ending at j the keyword w? Where it starts, or -1
+	function keywordAt(j, w) {
+		return j >= 0 && backKind === 0 && isId(s.charCodeAt(j)) && wordAt(j) === w ? wordStart(j) : -1;
+	}
+
+	// a name in an import or export clause: the module's interface keeps it,
+	// the binding (if the name is one here) is renamed
+	function clauseName(a, b, w, kind, pw, j) {
+		const name = ALIAS[w];
+		const k = nextSig(b);
+		const source = s.startsWith('as', k) && !isId(s.charCodeAt(k + 2));
+		const target = pw === 'as';
+		if (kind === 1) {
+			// import {top as t} names the export; {x as top}, {top} bind
+			if (target) edit(a, b, name);
+			else if (!source) edit(b, b, `${ADD} as ${name}${END}`);
+			return;
+		}
+		const close = closing(opener(a));
+		const reexport = close >= 0 && s.startsWith('from', nextSig(close + 1));
+		if (source) {
+			// export {top as x}: a local binding, unless it is another module's
+			if (!reexport) edit(a, b, name);
+			return;
+		}
+		if (target) {
+			// export {x as top}: under the new name too
+			const q = back(wordStart(j));
+			if (q < 0 || backKind !== 0 || !isId(s.charCodeAt(q))) return;
+			let local = wordAt(q);
+			if (!reexport) local = ALIAS[TRIGGERS.get(local)] ?? local;
+			edit(b, b, `${ADD},${local} as ${name}${END}`);
+			return;
+		}
+		const written = s.slice(a, b);
+		if (reexport) edit(b, b, `${ADD},${written} as ${name}${END}`);
+		else edit(a, b, `${ADD}${name} as ${END}${written}${ADD},${name}${END}`);
+	}
+
+	// is the name at a declared by export const, let, var, function or class?
+	// (j, pc, pw: what comes before it)
+	function exportDeclared(a, j, pc, pw) {
+		let at = -1;
+		if (DECLARATORS.has(pw) || pw === 'function' || pw === 'class') at = wordStart(j);
+		else if (pc === 42) at = keywordAt(back(j), 'function');
+		else if (pc === 123 || pc === 91 || pc === 44) {
+			// export const {location} = …, export const [top] = …
+			const o = opener(a);
+			if (o >= 0 && s.charCodeAt(o) !== 40) {
+				const q = back(o);
+				if (q >= 0 && backKind === 0 && isId(s.charCodeAt(q)) && DECLARATORS.has(wordAt(q))) at = wordStart(q);
+			}
+		}
+		if (at < 0) return false;
+		let q = back(at);
+		const async = keywordAt(q, 'async');
+		if (async >= 0) q = back(async);
+		return keywordAt(q, 'export') >= 0;
+	}
+
+	// {__proto__: null}: an object with no prototype would not inherit the
+	// renamed names; it gets the runtime's hidden one, which reads as null
+	function protoLiteral(a, b) {
+		const colon = nextSig(b);
+		if (s.charCodeAt(colon) !== 58) return;
+		const value = nextSig(colon + 1);
+		if (!s.startsWith('null', value) || isId(s.charCodeAt(value + 4))) return;
+		const next = s.charCodeAt(nextSig(value + 4));
+		if (next !== 44 && next !== 125) return;
+		const j = back(a);
+		if (j < 0 || backKind !== 0 || (s.charCodeAt(j) !== 123 && s.charCodeAt(j) !== 44)) return;
+		const o = opener(a);
+		if (o < 0 || s.charCodeAt(o) !== 123 || isPattern(o)) return;
+		edit(value, value + 4, NAMES.noProto);
+	}
+
+	// the string at [p, q] is an absolute or root-relative URL: if it is a
+	// module specifier (import "u", import x from "u", export * from "u"), map it
 	function specifier(p, q) {
 		const j = back(p);
 		if (j < 0 || backKind !== 0 || !isId(s.charCodeAt(j)) || s.charCodeAt(q) !== s.charCodeAt(p)) return;
 		const a = wordStart(j);
 		const w = s.slice(a, j + 1);
 		if ((w !== 'from' && w !== 'import') || propertyName(a)) return;
+		moveSpecifier(p, q);
+	}
+
+	function moveSpecifier(p, q) {
 		const url = s.slice(p + 1, q);
-		if (!/^https?:\/\/[^\\\n\r]*$/.test(url)) return;
+		if (!/^(?:https?:\/\/|\/)[^\\\n\r]*$/.test(url)) return;
 		const to = spec(url);
 		if (to !== null && to !== url) edit(p + 1, q, to);
 	}
@@ -779,8 +926,21 @@ export function rewriteJs(src, spec) {
 			} else if (c === 41 || c === 125) {
 				// if (x) [a] = b, and } [a] after a block
 				if (regexAt(q)) return;
-			} else if (c !== 93) return;
+			} else if (c !== 93) {
+				// {[k]: v} = window, a computed key of a pattern, reads too
+				if (c !== 123 && c !== 44) return;
+				const o = opener(p);
+				if (o < 0 || s.charCodeAt(o) !== 123) return;
+				const close = closing(p);
+				if (close < 0 || s.charCodeAt(nextSig(close + 1)) !== 58 || !patternAround(p)) return;
+			}
 		} else if (backKind !== R_VALUE && backKind !== R_TAIL) return;
+		member(p, q, k, d);
+	}
+
+	// the subscript opened at p (its first character d, at k) reads a key:
+	// wrap it, unless it can not be one of the names
+	function member(p, q, k, d) {
 		PATH.lastIndex = k;
 		let close;
 		if (PATH.test(s)) {
@@ -849,8 +1009,9 @@ export function rewriteJs(src, spec) {
 	}
 
 	// a trigger identifier at [a, b): 1 location, 2 top, 3 eval, 4 import,
-	// 5 postMessage
+	// 5 postMessage, 6 __proto__
 	function word(a, b, w) {
+		if (w === 6) return protoLiteral(a, b);
 		const j = back(a);
 		const pk = backKind;
 		const pc = j >= 0 ? s.charCodeAt(j) : -1;
@@ -903,11 +1064,18 @@ export function rewriteJs(src, spec) {
 				if (close < 0 || s.charCodeAt(close) !== 41) return;
 				if (s.charCodeAt(nextSig(close + 1)) === 123) return; // import() { : a method
 				const arg = firstComma?.get(k) ?? close;
-				if (nextSig(k + 1) === arg) return;
+				const first = nextSig(k + 1);
+				if (first === arg) return;
+				// import("/x.js"): the module's origin's, not the proxy's
+				const quote = s.charCodeAt(first);
+				if (spec !== undefined && (quote === 34 || quote === 39) && s.charCodeAt(first + 1) === 47) {
+					const e = s.indexOf(s[first], first + 1);
+					if (e !== -1 && nextSig(e + 1) === arg) return moveSpecifier(first, e);
+				}
 				if (/^(["'])(?!blob:|https?:|\/\/)[^"'\\\n]*\1$/.test(s.slice(k + 1, arg).trim())) return; // import("./x.js"): resolved by the browser against the module's own URL
 				edit(k + 1, k + 1, `${NAMES.imp}(`);
 				closes.push(arg);
-				closeKinds.push(IMPORT_CLOSE);
+				closeKinds.push(origin === undefined ? IMPORT_CLOSE : `,${JSON.stringify(origin)}${IMPORT_CLOSE}`);
 			}
 			return;
 		}
@@ -916,6 +1084,29 @@ export function rewriteJs(src, spec) {
 		// labels stay as written; a line break after break/continue ends the
 		// statement (no label), and what follows is an ordinary statement
 		if ((pw === 'break' || pw === 'continue') && !lineBreak(j + 1, a)) return;
+		// export * as top from "m"
+		if (pw === 'as') {
+			const star = back(wordStart(j));
+			if (star >= 0 && backKind === 0 && s.charCodeAt(star) === 42) {
+				const at = keywordAt(back(star), 'export');
+				if (at >= 0) {
+					let k = nextSig(b);
+					if (!s.startsWith('from', k)) return;
+					k = nextSig(k + 4);
+					const e = s.indexOf(s[k], k + 1);
+					if (e === -1) return;
+					const url = s.slice(k + 1, e);
+					const to = spec !== undefined && /^(?:https?:\/\/|\/)/.test(url) ? spec(url) : null;
+					edit(at, at, `${ADD}export * as ${ALIAS[w]} from ${s[k]}${to ?? url}${s[k]};${END}`);
+					return;
+				}
+			}
+		}
+		if ((pc === 123 || pc === 44 || pw === 'as') && pk === 0) {
+			const kind = moduleClause(a);
+			if (kind !== 0) return clauseName(a, b, w, kind, pw, j);
+		}
+		if (hasExport && w !== 5 && s.charCodeAt(nextSig(b)) !== 58 && exportDeclared(a, j, pc, pw)) (tail ??= []).push(`${ALIAS[w]} as ${s.slice(a, b)}`);
 		// a function's or a class's own name (function location() {},
 		// function* top() {}, class top {}): a binding like any other
 		if (w !== 5) {
@@ -1432,7 +1623,7 @@ export function rewriteJs(src, spec) {
 }
 
 const UNDO =
-	/(?:\$dy\$(?:loc\$|top|eval|post|m\(import\.meta\))|(?:\?\.)?\[\$dy\$pm\](?:\/\*\$dy\$p\*\/)?)\/\*\$dy\$=([^*]*)\*\/|\[\$dy\$pm\]\/\*\$dy\$p\*\/|\[\$dy\$pm\]\/\*\$dy\$s\*\/:|\$dy\$n=(?:\$dy\$(?:loc\$|top|eval);)?|\$dy\$k\(|\)\/\*\$dy\$k\*\/|\$dy\$i\(|\)\/\*\$dy\$i\*\/|\$dy\$e\(|\)\/\*\$dy\$\*\/|\/\*\$dy\$\*\/:\$dy\$(?:loc\$|top|eval|post)|\$dy\$m\(import\.meta\)|\?\.\[\$dy\$pm\]|\[\$dy\$pm\]|\$dy\$loc\$|\$dy\$top|\$dy\$eval|\$dy\$post/g;
+	/\/\*\$dy\$\+\*\/[\s\S]*?\/\*\$dy\$-\*\/|(?:\$dy\$(?:loc\$|top|eval|post|m\(import\.meta\))|(?:\?\.)?\[\$dy\$pm\](?:\/\*\$dy\$p\*\/)?)\/\*\$dy\$=([^*]*)\*\/|\[\$dy\$pm\]\/\*\$dy\$p\*\/|\[\$dy\$pm\]\/\*\$dy\$s\*\/:|\$dy\$n=(?:\$dy\$(?:loc\$|top|eval);)?|\$dy\$k\(|\)\/\*\$dy\$k\*\/|\$dy\$i\(|(?:,"[^"\\\n]*")?\)\/\*\$dy\$i\*\/|\$dy\$e\(|\)\/\*\$dy\$\*\/|\/\*\$dy\$\*\/:\$dy\$(?:loc\$|top|eval|post)|\$dy\$m\(import\.meta\)|\?\.\[\$dy\$pm\]|\[\$dy\$pm\]|\$dy\$loc\$|\$dy\$top|\$dy\$eval|\$dy\$post|\$dy\$np/g;
 
 /** the source a rewritten script came from */
 export function unrewriteJs(s) {
@@ -1448,6 +1639,8 @@ export function unrewriteJs(s) {
 				return 'top';
 			case '$dy$eval':
 				return 'eval';
+			case '$dy$np':
+				return 'null';
 			case '[$dy$pm]':
 				return '.postMessage';
 			case '?.[$dy$pm]':

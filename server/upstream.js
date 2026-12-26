@@ -4,6 +4,9 @@
 // is never remembered. Both look the same to the relay:
 //   upstream(opts) -> { on('response', r), on('error', e), end(body), destroy(), setTimeout }
 //   r: { statusCode, statusMessage, rawHeaders, pipe(), on('data'|'end'|'error'), pause(), resume() }
+// Header values are bytes, one per char, as Node's http takes them. `timeout`
+// is for connecting and for the response to start, not for its body: an event
+// stream or a long poll may be quiet for as long as it likes.
 import { EventEmitter } from 'node:events';
 import { connect as h2connect, constants as H2 } from 'node:http2';
 import { request as httpRequest } from 'node:http';
@@ -47,7 +50,7 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout }) {
 
 	function viaH1(url, method, headers) {
 		const secure = url.protocol === 'https:';
-		return (secure ? httpsRequest : httpRequest)({
+		const req = (secure ? httpsRequest : httpRequest)({
 			method,
 			host: url.hostname.replace(/^\[|\]$/g, ''),
 			port: url.port || (secure ? 443 : 80),
@@ -59,6 +62,8 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout }) {
 			timeout,
 			maxHeaderSize: MAX_HEADER_SIZE,
 		});
+		req.on('response', (r) => r.socket.setTimeout(0));
+		return req;
 	}
 
 	return function upstream(url, method, headers) {
@@ -113,6 +118,8 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout }) {
 			}
 			inner = st;
 			h2stream = st;
+			// (the session outlives the request; its errors reach the stream now)
+			s.off('error', onEarlyError);
 			let responded = false;
 			st.setTimeout(timeout, () => {
 				st.close(H2.NGHTTP2_CANCEL);
@@ -123,6 +130,7 @@ export function createUpstream({ httpAgent, httpsAgent, lookup, timeout }) {
 			});
 			st.on('response', (hs) => {
 				responded = true;
+				st.setTimeout(0);
 				const raw = [];
 				for (const [k, v] of Object.entries(hs)) {
 					if (k.startsWith(':')) continue;

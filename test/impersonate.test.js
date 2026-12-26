@@ -216,3 +216,63 @@ test('more requests than slots all finish, one batch after another', { skip }, a
 		},
 	);
 });
+
+test('a response that never ends does not hold up the next request', { skip }, async () => {
+	await withServer(
+		(req, res) => {
+			if (req.url === '/stream') return res.writeHead(200, { 'content-type': 'text/event-stream' }).write('open\n');
+			res.end('ok');
+		},
+		async (url) => {
+			const one = createImpersonating({ lookup: (h, o, cb) => cb(null, '127.0.0.1', 4), timeout: 5000, concurrency: 1 });
+			const stream = one.request(bin, new URL('/stream', url), 'GET', {});
+			await new Promise((resolve, reject) => {
+				stream.on('error', reject);
+				stream.on('response', resolve);
+				stream.end();
+			});
+			const next = await Promise.race([fetchVia(one, url, 'GET'), new Promise((r) => setTimeout(r, 3000, null))]);
+			stream.destroy();
+			assert.equal(next?.body.toString(), 'ok');
+		},
+	);
+});
+
+test('a response under way may stay quiet past the timeout', { skip }, async () => {
+	await withServer(
+		(req, res) => {
+			res.writeHead(200, { 'content-type': 'text/event-stream' });
+			res.write('one\n');
+			setTimeout(() => res.end('two\n'), 1500);
+		},
+		async (url) => {
+			const imp = createImpersonating({ lookup: (h, o, cb) => cb(null, '127.0.0.1', 4), timeout: 800 });
+			const { body } = await fetchVia(imp, url, 'GET');
+			assert.equal(body.toString(), 'one\ntwo\n');
+		},
+	);
+});
+
+test('header bytes reach the server as given, not encoded twice', { skip }, async () => {
+	let cookie;
+	await withServer(
+		(req, res) => {
+			cookie = req.headers.cookie;
+			res.end();
+		},
+		async (url, imp) => {
+			// (one char per byte, as the relay hands them over)
+			const bytes = Buffer.from('a=€; b=é');
+			await fetchVia(imp, url, 'GET', { cookie: bytes.toString('latin1') });
+			assert.deepEqual(Buffer.from(cookie, 'latin1'), bytes);
+		},
+	);
+});
+
+// an argument is text: bytes that are no UTF-8 cannot be given to curl
+test('header bytes that are not UTF-8 are left to the plain upstream', () => {
+	const imp = createImpersonating({ lookup: () => {}, timeout: 1000, profiles });
+	const url = new URL('https://a.test/');
+	assert.equal(imp.for(url, 'GET', { 'user-agent': FF(161), cookie: 'a=\xe9' }), null);
+	assert.ok(imp.for(url, 'GET', { 'user-agent': FF(161), cookie: 'a=\xc3\xa9' }));
+});

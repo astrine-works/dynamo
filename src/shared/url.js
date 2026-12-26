@@ -22,6 +22,7 @@ const tail = (u) => u.href.slice(u.href.indexOf('/', u.protocol.length + 2));
 const b64u = (s) =>
 	btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64u = (s) => atob(s.replace(/-/g, '+').replace(/_/g, '/'));
+const B64U = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 
 /**
  * @param {{ prefix: string, origin: string, codec?: 'plain' | 'xor' }} opts
@@ -80,6 +81,23 @@ export function createCodec({ prefix, origin, codec = 'plain' }) {
 		return o;
 	}
 
+	/**
+	 * strings one of which the token of every origin beginning with `start`
+	 * begins with. (xor: base64 fixes six bits a character, so the one after
+	 * the last whole character of `start` has a few values left.)
+	 */
+	function tokenPrefixes(start) {
+		if (codec !== 'xor') return [start.replace(/:\/{0,2}/, ':')];
+		if (/[^\0-\xff]/.test(start)) return [];
+		const t = b64u(xor(start));
+		const whole = Math.floor((start.length * 8) / 6);
+		const head = `x${t.slice(0, whole)}`;
+		const bits = (start.length * 8) % 6;
+		if (!bits) return [head];
+		const low = B64U.indexOf(t[whole]);
+		return Array.from({ length: 1 << (6 - bits) }, (_, i) => head + B64U[low + i]);
+	}
+
 	/** the path a real http(s) URL is proxied at (no proxy origin) */
 	function path(real) {
 		const u = typeof real === 'string' ? new URL(real) : real;
@@ -92,8 +110,11 @@ export function createCodec({ prefix, origin, codec = 'plain' }) {
 		full,
 		host,
 		token,
+		tokenPrefixes,
 		untoken,
 		path,
+		/** tokens do not spell their origin */
+		obfuscated: codec === 'xor',
 		/** proxied absolute URL of a real one; non-http(s) URLs come back as given */
 		encode(real) {
 			let u;

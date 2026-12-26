@@ -18,6 +18,9 @@
 // The rewriter works on strings decoded either as UTF-8 or byte-for-byte
 // (x-user-defined), so a page's own encoding survives untouched.
 
+import { maskTrail, unmaskTrail } from './charset.js';
+import { ATTRIBUTE, ATTRIBUTE_HINT, cssUnescape } from './selector.js';
+
 const ATTR_NAV = {
 	base: 'href',
 	a: 'href',
@@ -54,8 +57,14 @@ const BEFORE_INJECT = new Set([
 const BREAKOUT = new Set(
 	'b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var'.split(' '),
 );
-// foreign elements whose children are HTML again
-const INTEGRATION = new Set(['foreignobject', 'desc', 'title', 'mi', 'mo', 'mn', 'ms', 'mtext']);
+// foreign elements whose children are HTML again, by the root they are in
+const INTEGRATION = { svg: new Set(['foreignobject', 'desc', 'title']), math: new Set(['mi', 'mo', 'mn', 'ms', 'mtext']) };
+// HTML elements that never have content
+const VOID = new Set('area base basefont bgsound br col embed frame hr image img input keygen link meta param source track wbr'.split(' '));
+// end tags that leave what is inside their element open
+const KEEPS_OPEN = new Set(['html', 'head', 'body', 'form']);
+// start tags ignored outside a table
+const TABLE_PARTS = new Set('caption colgroup tbody td tfoot th thead tr'.split(' '));
 // SVG presentation attributes that take url()
 const PAINT = new Set(['fill', 'stroke', 'filter', 'mask', 'clip-path', 'marker', 'marker-start', 'marker-mid', 'marker-end', 'cursor']);
 const JS_TYPE =
@@ -219,6 +228,8 @@ function attrValue(s, a) {
  * @property {boolean} [xml] an XHTML document: <x/> closes any element
  * @property {string} [inject] markup to put before the first element that needs it
  * @property {(html: string, base: string) => string} [srcdoc] rewrite a srcdoc document
+ * @property {string} [charset] the document's charset (else its <meta>'s)
+ * @property {(selector: string, base: string) => string} [select] translate URL attribute selectors
  */
 
 export class HtmlRewriter {
@@ -227,8 +238,12 @@ export class HtmlRewriter {
 		this.ctx = ctx;
 		this.base = ctx.url;
 		this.baseSet = false; // only the first <base href> counts
-		this.ns = []; // open foreign roots and integration points: [name, foreign]
+		// from the first <svg> or <math> on, every open element:
+		// [name, its children are foreign, 'svg' | 'math' when they are]
+		this.ns = [];
+		this.open = new Map(); // HTML elements open around it: name -> how many
 		this.foreign = false; // the tag being rewritten is SVG or MathML
+		this.charset = ctx.charset;
 		this.buf = '';
 		this.raw = null; // inside this raw text element
 		this.rawJs = false; // ... and it is a script to rewrite
@@ -276,7 +291,9 @@ export class HtmlRewriter {
 						// (where a script ends depends on all that follows a '<!--')
 						if (this.raw === 'script' && s.indexOf('<!--', i) !== -1) break;
 						// keep a tail that could start the end tag
-						const keep = Math.max(i, n - this.raw.length - 2);
+						let keep = Math.max(i, n - this.raw.length - 2);
+						// (not splitting a surrogate pair: each half alone encodes as U+FFFD)
+						if (keep > i && (s.charCodeAt(keep - 1) & 0xfc00) === 0xd800) keep--;
 						out += s.slice(i, keep);
 						i = keep;
 						break;
@@ -347,7 +364,7 @@ export class HtmlRewriter {
 				}
 				if (!this.injected && /^<\/(?:head|body|html)[\s>/]/i.test(s.slice(lt, e + 1)))
 					out += this.inject();
-				if (this.ns.length) this.leave(s.slice(lt + 2, e));
+				this.leave(s.slice(lt + 2, e));
 				out += s.slice(lt, e + 1);
 				i = e + 1;
 				continue;
@@ -385,7 +402,8 @@ export class HtmlRewriter {
 				this.raw = tag.name;
 				this.rawJs = tag.name === 'script' && this.scriptIsJs;
 				this.rawCss = tag.name === 'style' && !!this.ctx.full;
-				this.rawMap = tag.name === 'script' && this.scriptIsMap && !!this.ctx.full;
+				// (import maps in any mode: module specifiers are rewritten in any)
+				this.rawMap = tag.name === 'script' && this.scriptIsMap;
 				this.rawForeign = this.foreign;
 			}
 		}
@@ -397,13 +415,21 @@ export class HtmlRewriter {
 	rawText(text) {
 		if (!this.rawJs && !this.rawCss && !this.rawMap) return text;
 		const map = (u) => this.ctx.nav(u, this.base, 'sub');
-		if (this.rawMap) return importMap(text, map);
-		const fn = this.rawJs ? this.ctx.js : (v) => css(v, map);
+		// (root-relative in an import map: the site's, as in the scripts)
+		if (this.rawMap) return importMap(text, (u) => (u.charCodeAt(0) === 47 ? this.ctx.spec(u, this.base) : map(u)));
+		const { select } = this.ctx;
+		const fn = this.rawJs ? (v) => this.js(v) : (v) => css(v, map, select && ((sel) => select(sel, this.base)));
 		if (!(this.rawForeign || this.ctx.xml) || (text.indexOf('&') === -1 && text.indexOf('<![CDATA[') === -1))
 			return fn(text);
 		const v = decodeText(text);
 		const r = fn(v);
 		return r === v ? text : escapeAttr(r, text).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+	}
+
+	/** the script rewriter, not misled by a legacy charset's second bytes */
+	js(code) {
+		const masked = maskTrail(code, this.charset);
+		return masked === code ? this.ctx.js(code, this.base) : unmaskTrail(this.ctx.js(masked, this.base));
 	}
 
 	isForeign() {
@@ -422,31 +448,45 @@ export class HtmlRewriter {
 			while (this.isForeign()) this.ns.pop();
 			foreign = false;
 		}
-		if (name === 'svg' || name === 'math') {
-			if (!tag.selfClose) this.ns.push([name, true]);
+		// (inside the other root it is one more element of that one, but for
+		// <svg> in <annotation-xml>)
+		if ((name === 'svg' || name === 'math') && (!foreign || this.ns[this.ns.length - 1][0] === 'annotation-xml')) {
+			if (!tag.selfClose) this.ns.push([name, true, name]);
 			return true;
 		}
-		if (
-			foreign &&
-			!tag.selfClose &&
-			(INTEGRATION.has(name) ||
-				(name === 'annotation-xml' &&
-					attrs.some((a) => a.name === 'encoding' && /html/i.test(attrValue(s, a)))))
-		)
-			this.ns.push([name, false]);
+		if (foreign) {
+			const kind = this.ns[this.ns.length - 1][2];
+			const html =
+				INTEGRATION[kind].has(name) ||
+				(kind === 'math' && name === 'annotation-xml' && attrs.some((a) => a.name === 'encoding' && /html/i.test(attrValue(s, a))));
+			if (!tag.selfClose) this.ns.push([name, !html, kind]);
+		} else if (!VOID.has(name) && !(tag.selfClose && this.ctx.xml)) {
+			if (!this.ns.length && TABLE_PARTS.has(name) && !this.open.get('table')) return false;
+			if (this.ns.length) this.ns.push([name, false]);
+			else this.open.set(name, (this.open.get(name) ?? 0) + 1);
+		}
 		return foreign;
 	}
 
-	/** an end tag closes the foreign root or integration point it names */
+	/**
+	 * an end tag closes the element it names and all inside it: one that names
+	 * an HTML element around an unclosed <svg> or <math> ends that too
+	 */
 	leave(text) {
 		const name = /^[^\s/>]*/.exec(text)[0].toLowerCase();
-		// (</p> and </br> end foreign content, as their start tags do)
-		if (name === 'p' || name === 'br') while (this.isForeign()) this.ns.pop();
-		for (let k = this.ns.length - 1; k >= 0; k--)
-			if (this.ns[k][0] === name) {
-				this.ns.length = k;
-				break;
-			}
+		if (this.ns.length) {
+			// (</p> and </br> end foreign content, as their start tags do)
+			if (name === 'p' || name === 'br') while (this.isForeign()) this.ns.pop();
+			for (let k = this.ns.length - 1; k >= 0; k--)
+				if (this.ns[k][0] === name) {
+					this.ns.length = k;
+					return;
+				}
+			if (!this.open.get(name) || KEEPS_OPEN.has(name)) return;
+			this.ns.length = 0;
+		}
+		const open = this.open.get(name);
+		if (open) this.open.set(name, open - 1);
 	}
 
 	/** a start tag, rewritten */
@@ -473,7 +513,7 @@ export class HtmlRewriter {
 				// on* handler
 				if (a.vs >= 0) {
 					const v = attrValue(s, a);
-					const r = ctx.js(v);
+					const r = this.js(v);
 					if (r !== v) put(a, r);
 				}
 				continue;
@@ -543,6 +583,16 @@ export class HtmlRewriter {
 				else if (!url) r = css(v, map);
 				else r = an === 'srcset' || an === 'imagesrcset' ? srcset(v, map) : map(v);
 				if (r !== null && r !== v) put(a, r);
+			}
+		}
+
+		// (a legacy charset named by the page itself, for the scripts after it)
+		if (name === 'meta' && this.charset === undefined) {
+			const a = attrs.find((x) => x.name === 'charset');
+			if (a) this.charset = attrValue(s, a);
+			else if (metaEquiv === 'content-type') {
+				const content = attrs.find((x) => x.name === 'content');
+				this.charset = content && /charset\s*=\s*["']?([^;"'\s]+)/i.exec(attrValue(s, content))?.[1];
 			}
 		}
 
@@ -721,8 +771,9 @@ export function importMap(text, map) {
 }
 
 // what bounds or hides a URL: comments, strings, escapes, at-rules and the
-// punctuation (names are only read where a '(' or '@' calls for it)
-const CSS_TOKEN = /\/\*[\s\S]*?(?:\*\/|$)|"(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*"?|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*'?|\\[\s\S]|[@(){};]/g;
+// punctuation (names are only read where a '(' or '@' calls for it), and the
+// '[' of an attribute selector
+const CSS_TOKEN = /\/\*[\s\S]*?(?:\*\/|$)|"(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*"?|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*'?|\\[\s\S]|[@(){};[]/g;
 const CSS_NAME = /(?:[-\w\u0080-\uffff]|\\(?:[0-9a-fA-F]{1,6}(?:\r\n|[ \t\n\r\f])?|[^0-9a-fA-F\n\r\f]))*/y;
 // the functions whose arguments are URLs, as the name before a '('
 const CSS_FUNCTION = /(?:^|[^-\w\u0080-\uffff])(url|(?:-webkit-)?image-set)$/i;
@@ -731,25 +782,13 @@ const CSS_LAST_NAME = /(?:[-\w\u0080-\uffff]|\\(?:[0-9a-fA-F]{1,6}(?:\r\n|[ \t\n
 const CSS_URL =
 	/([ \t\n\r\f]*)((?:[^"'()\\ \t\n\r\f]|\\(?:[0-9a-fA-F]{1,6}(?:\r\n|[ \t\n\r\f])?|[^0-9a-fA-F\n\r\f]))*)([ \t\n\r\f]*(?:\)|$))/y;
 
-function cssUnescape(v) {
-	if (v.indexOf('\\') === -1) return v;
-	return v.replace(
-		/\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\r\f])?|(\r\n|[\n\r\f])|([\s\S]))/g,
-		(m, hex, newline, char) => {
-			if (newline) return '';
-			if (!hex) return char;
-			const cp = parseInt(hex, 16);
-			return cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? '\ufffd' : String.fromCodePoint(cp);
-		},
-	);
-}
-
 /**
- * map the URLs in CSS text: url(), @import and image-set() strings. What is
- * not rewritten stays as written; @namespace names are not URLs to fetch.
+ * map the URLs in CSS text: url(), @import and image-set() strings, and with
+ * `select` its URL attribute selectors. What is not rewritten stays as
+ * written; @namespace names are not URLs to fetch.
  */
-export function css(text, map) {
-	if (!/url\(|@import|image-set\(|\\/i.test(text)) return text;
+export function css(text, map, select) {
+	if (!/url\(|@import|image-set\(|\\/i.test(text) && !(select && ATTRIBUTE_HINT.test(text))) return text;
 	let out = '';
 	let done = 0;
 	const stack = []; // open parentheses: 'url', 'set' or ''
@@ -804,6 +843,17 @@ export function css(text, map) {
 			CSS_TOKEN.lastIndex = CSS_NAME.lastIndex;
 			imports = name === 'import';
 			namespace = name === 'namespace';
+		} else if (c === 91 /* [ */) {
+			ATTRIBUTE.lastIndex = m.index;
+			const a = select && ATTRIBUTE.exec(text);
+			if (a) {
+				CSS_TOKEN.lastIndex = ATTRIBUTE.lastIndex;
+				const r = select(a[0]);
+				if (r !== a[0]) {
+					out += text.slice(done, m.index) + r;
+					done = CSS_TOKEN.lastIndex;
+				}
+			}
 		} else if (c === 41 /* ) */) stack.pop();
 		else if (c === 92 /* an escape */) escaped = m.index;
 		else {

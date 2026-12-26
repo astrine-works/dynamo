@@ -1,0 +1,43 @@
+# one URL a line; a mix of frameworks, sockets, workers, media and logins
+https://example.com/
+https://open.spotify.com/
+https://duckduckgo.com/?q=web+proxy
+https://www.google.com/
+https://www.youtube.com/
+https://www.wikipedia.org/
+https://en.wikipedia.org/wiki/Proxy_server
+https://github.com/
+https://www.reddit.com/
+https://x.com/
+https://www.instagram.com/
+https://www.tiktok.com/
+https://discord.com/login
+https://www.twitch.tv/
+https://www.amazon.com/
+https://www.netflix.com/
+https://www.microsoft.com/
+https://www.apple.com/
+https://stackoverflow.com/questions
+https://www.bbc.com/
+https://www.cnn.com/
+https://www.nytimes.com/
+https://chatgpt.com/
+https://claude.ai/
+https://gemini.google.com/
+https://vercel.com/
+https://react.dev/
+https://vuejs.org/
+https://nextjs.org/
+https://www.figma.com/
+https://www.notion.so/
+https://www.pinterest.com/
+https://www.linkedin.com/
+https://www.roblox.com/
+# speedtest.net is left out: its hundreds of ad frames, each with a runtime of
+# its own through the proxy, have taken a browser process to 9 GB.
+# https://www.speedtest.net/
+https://excalidraw.com/
+https://www.desmos.com/calculator
+https://codepen.io/
+https://soundcloud.com/
+https://www.cloudflare.com/

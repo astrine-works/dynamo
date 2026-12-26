@@ -1,0 +1,323 @@
+// The service worker itself, bundled and run against a fake worker global, a
+// fake IndexedDB (which outlives a "restart") and a recording transport: what
+// goes upstream for a fetch event, and what comes back to the page.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+
+const code = (
+	await build({
+		entryPoints: [new URL('../src/sw/index.js', import.meta.url).pathname],
+		bundle: true,
+		write: false,
+		format: 'iife',
+		define: { __CLIENT_VERSION__: '"test"' },
+		logLevel: 'silent',
+	})
+).outputFiles[0].text;
+
+const ORIGIN = 'https://proxy.test';
+const P = `${ORIGIN}/dynamo/~/`;
+const at = (url) => P + url.replace('://', ':');
+const RUNTIME = '/*runtime*/\nboot();';
+const settle = () => new Promise((r) => setTimeout(r, 100));
+
+function fakeIdb(store = new Map()) {
+	const request = (result) => {
+		const r = {};
+		queueMicrotask(() => {
+			r.result = typeof result === 'function' ? result() : result;
+			r.onsuccess?.();
+		});
+		return r;
+	};
+	const kv = { get: (k) => request(() => structuredClone(store.get(k))), put: (v, k) => void store.set(k, structuredClone(v)) };
+	return { open: () => request({ transaction: () => ({ objectStore: () => kv }) }) };
+}
+
+/** a running worker. `upstream(url, init)` answers { status, headers, body } */
+function start({ idb = fakeIdb(), upstream = () => ({}) } = {}) {
+	const listeners = {};
+	const sent = [];
+	const self = {
+		location: { href: `${ORIGIN}/dynamo/sw.js` },
+		navigator: { userAgent: 'Mozilla/5.0 Chrome/150' },
+		clients: { get: async () => undefined, matchAll: async () => [], claim: async () => {} },
+		addEventListener: (type, fn) => (listeners[type] = fn),
+		skipWaiting() {},
+	};
+	globalThis.dynamoTransport = {
+		async request(url, init) {
+			sent.push({ url, ...init, headers: new Map([...init.keyed, ...init.loose]) });
+			const { status = 200, headers = [], body = '' } = upstream(url, init);
+			const res = new Response(body);
+			return { status, statusText: '', headers, body: res.body, arrayBuffer: () => res.arrayBuffer() };
+		},
+	};
+	const published = []; // what went to pages over BroadcastChannel
+	const granted = []; // what went to the server about sockets
+	class Channel {
+		constructor(name) {
+			this.name = name;
+		}
+		postMessage(data) {
+			published.push({ channel: this.name, ...structuredClone(data) });
+		}
+		close() {}
+	}
+	new Function('self', 'indexedDB', 'BroadcastChannel', 'fetch', code)(self, idb, Channel, async (url, init) => {
+		if (url.endsWith('/wt')) granted.push(JSON.parse(init.body));
+		return new Response(RUNTIME);
+	});
+	delete globalThis.dynamoTransport;
+
+	const fetch = (url, { method = 'GET', mode = 'cors', destination = '', headers = {}, referrer = '', referrerPolicy = '', redirect = 'follow', clientId = 'c1', resultingClientId = '' } = {}) => {
+		let answer;
+		listeners.fetch({
+			clientId,
+			resultingClientId,
+			request: {
+				url,
+				method,
+				mode,
+				destination,
+				headers: new Headers(headers),
+				referrer,
+				referrerPolicy,
+				redirect,
+				credentials: mode === 'navigate' ? 'include' : 'same-origin',
+				cache: 'default',
+				signal: new AbortController().signal,
+				arrayBuffer: async () => new ArrayBuffer(0),
+			},
+			respondWith: (p) => (answer = p),
+		});
+		return answer;
+	};
+	/** from the client `id`, a document at the real URL `page` */
+	const message = (data, id = 'c1', page = data.url) => listeners.message({ data, source: { id, url: page ? at(page) : '' } });
+	/** a navigation; answers the headers that went upstream */
+	const navigate = async (url, o) => {
+		const n = sent.length;
+		await fetch(at(url), { mode: 'navigate', destination: 'iframe', clientId: '', ...o });
+		assert.ok(sent.length > n, 'the navigation reached upstream');
+		return sent.at(-1).headers;
+	};
+	const cookie = (line, url) => message({ dy: 'cookie', line, url });
+	return { fetch, message, navigate, cookie, sent, idb, published, granted };
+}
+
+test('pages are sent their own site’s script cookies, never an HttpOnly one', async () => {
+	const sw = start({ upstream: () => ({ headers: [['content-type', 'text/html'], ['set-cookie', 'sid=secret; HttpOnly'], ['set-cookie', 'seen=1']] }) });
+	sw.cookie('other=2', 'https://other.test/');
+	const doc = await (await sw.fetch(at('https://bank.test/'), { mode: 'navigate', destination: 'iframe', clientId: '' })).text();
+	assert.ok(doc.includes('seen=1'));
+	assert.ok(!doc.includes('secret'));
+	await settle();
+	const names = (channel) => sw.published.filter((m) => m.channel === channel).at(-1).list.map((c) => c.name);
+	assert.deepEqual(names('dynamo-cookies:bank.test'), ['seen']);
+	assert.deepEqual(names('dynamo-cookies:other.test'), ['other']);
+	assert.ok(!JSON.stringify(sw.published).includes('secret'));
+	// no internal route answers with cookies, a worker's runtime included
+	for (const [route, o] of [['cookie?u=https://bank.test/', {}], ['ws?u=wss://bank.test/&o=https://bank.test', {}], ['rt', {}], ['rt', { destination: 'worker' }]]) {
+		const res = await sw.fetch(`${P}!/${route}`, { referrer: at('https://bank.test/'), clientId: 'b', ...o });
+		assert.ok(!(await res.text()).includes('secret'), route);
+	}
+});
+
+test('a page writes and asks for its own site’s cookies only; a refused write is taken back', async () => {
+	const sw = start({ upstream: () => ({ headers: [['set-cookie', 'sid=secret; HttpOnly']] }) });
+	await sw.fetch(at('https://bank.test/'), { referrer: at('https://bank.test/') });
+	await settle();
+	const before = sw.published.length;
+	sw.message({ dy: 'cookie', line: 'planted=1', url: 'https://bank.test/' }, 'evil', 'https://evil.test/');
+	sw.message({ dy: 'cookies?', url: 'https://bank.test/' }, 'evil', 'https://evil.test/');
+	await settle();
+	assert.equal(sw.published.length, before);
+	sw.message({ dy: 'cookie', line: 'sid=mine', url: 'https://bank.test/' });
+	await settle();
+	assert.deepEqual(sw.published.slice(before).map((m) => [m.refused, m.list]), [['sid=mine', []]]);
+});
+
+test('a socket’s cookies go to the server, by what the worker knows of who asks', async () => {
+	const sw = start();
+	sw.cookie('s=1; SameSite=Strict; Secure; Path=/', 'https://bank.test/');
+	sw.cookie('n=2; SameSite=None; Secure', 'https://bank.test/');
+	const ask = async (page, claimed, extra) => {
+		sw.message({ dy: 'ws', url: 'wss://bank.test/feed', o: claimed, t: 't', ...extra }, page, `${page}/`);
+		await settle();
+		const g = sw.granted.at(-1);
+		return [g.url, g.cookie, g.origin];
+	};
+	assert.deepEqual(await ask('https://bank.test', 'https://bank.test'), ['wss://bank.test/feed', 's=1; n=2', 'https://bank.test']);
+	// saying it is the bank changes nothing
+	assert.deepEqual(await ask('https://evil.test', 'https://bank.test'), ['wss://bank.test/feed', 'n=2', 'https://evil.test']);
+	// framed by another site, or opaque
+	assert.equal((await ask('https://bank.test', 'https://bank.test', { x: true }))[1], 'n=2');
+	assert.equal((await ask('https://bank.test', 'null'))[1], '');
+	// and neither does a hello saying so: its own requests stay cross-site
+	sw.message({ dy: 'hello', url: 'https://bank.test/', origin: 'https://bank.test', top: true }, 'forger', 'https://evil.test/');
+	await sw.fetch(at('https://bank.test/x'), { clientId: 'forger', mode: 'no-cors' });
+	assert.equal(sw.sent.at(-1).headers.get('cookie'), undefined);
+});
+
+test('Link keeps what a page reads from it and loses what a browser would fetch', async () => {
+	const link = '<https://api.test/items?page=2,3>; rel="next", <https://cdn.test/a.js>; rel=preload; as=script, <https://cdn.test>; rel="preconnect"';
+	const sw = start({ upstream: () => ({ headers: [['content-type', 'text/html'], ['Link', link], ['Speculation-Rules', '"/rules.json"']] }) });
+	const xhr = await sw.fetch(at('https://api.test/items'), { referrer: at('https://api.test/') });
+	assert.equal(xhr.headers.get('link'), '<https://api.test/items?page=2,3>; rel="next", <https://cdn.test/a.js>; rel=preload; as=script');
+	assert.equal(xhr.headers.get('speculation-rules'), null);
+	const doc = await sw.fetch(at('https://api.test/'), { mode: 'navigate', destination: 'iframe' });
+	assert.equal(doc.headers.get('link'), '<https://api.test/items?page=2,3>; rel="next"');
+	assert.equal(doc.headers.get('speculation-rules'), null);
+});
+
+test("a decompressed body does not keep the compressed one's Content-Length", async () => {
+	let encoding = 'br';
+	const sw = start({ upstream: () => ({ headers: [['content-length', '10'], ['content-encoding', encoding]] }) });
+	const get = (o) => sw.fetch(at('https://a.test/f'), { referrer: at('https://a.test/'), ...o });
+	assert.equal((await get()).headers.get('content-length'), null);
+	// (nothing is decompressed: a HEAD says what the server said)
+	assert.equal((await get({ method: 'HEAD' })).headers.get('content-length'), '10');
+	encoding = 'identity';
+	assert.equal((await get()).headers.get('content-length'), '10');
+});
+
+test('Authorization does not follow a redirect to another origin, nor return with a later one', async () => {
+	const hops = {
+		'https://a.test/start': 'https://a.test/moved',
+		'https://a.test/moved': 'https://b.test/one',
+		'https://b.test/one': 'https://a.test/back',
+	};
+	const sw = start({
+		upstream: (url, { method }) =>
+			method === 'OPTIONS'
+				? { headers: [['access-control-allow-origin', '*'], ['access-control-allow-headers', 'authorization']] }
+				: hops[url]
+					? { status: 302, headers: [['location', hops[url]], ['access-control-allow-origin', '*']] }
+					: { headers: [['access-control-allow-origin', '*']] },
+	});
+	const seen = [];
+	let url = at('https://a.test/start');
+	// follow as the browser does: the same request, headers and all
+	for (;;) {
+		const res = await sw.fetch(url, { headers: { authorization: 'Bearer t' }, referrer: at('https://a.test/') });
+		const last = sw.sent.at(-1);
+		seen.push([last.url, last.headers.get('authorization') ?? null]);
+		const next = res.headers.get('location');
+		if (!next) break;
+		url = next;
+	}
+	assert.deepEqual(seen, [
+		['https://a.test/start', 'Bearer t'],
+		['https://a.test/moved', 'Bearer t'],
+		['https://b.test/one', null],
+		['https://a.test/back', null],
+	]);
+	await sw.fetch(at('https://a.test/back'), { headers: { authorization: 'Bearer t' }, referrer: at('https://a.test/') });
+	assert.equal(sw.sent.at(-1).headers.get('authorization'), 'Bearer t', 'a request of its own keeps it');
+});
+
+test('a navigation whose referrer policy hides its page is still that page’s', async () => {
+	const sw = start();
+	sw.cookie('s=1; SameSite=Strict; Secure', 'https://bank.test/');
+	sw.cookie('n=1; SameSite=None; Secure', 'https://bank.test/');
+	const from = (url) => ({ dy: 'nav', to: at('https://bank.test/pay'), url, origin: new URL(url).origin, top: true });
+
+	// no-referrer (or rel=noreferrer): no Referer, `Origin: null`, yet cross-site
+	sw.message(from('https://evil.test/page'));
+	let h = await sw.navigate('https://bank.test/pay', { method: 'POST', referrerPolicy: 'no-referrer' });
+	assert.equal(h.get('sec-fetch-site'), 'cross-site');
+	assert.equal(h.get('origin'), 'null');
+	assert.equal(h.get('referer'), undefined);
+	assert.equal(h.get('cookie'), 'n=1');
+
+	// origin: the browser hands the worker only the proxy's own
+	sw.message(from('https://evil.test/page'));
+	h = await sw.navigate('https://bank.test/pay', { method: 'POST', referrer: `${ORIGIN}/`, referrerPolicy: 'origin' });
+	assert.equal(h.get('origin'), 'https://evil.test');
+	assert.equal(h.get('referer'), 'https://evil.test/');
+	assert.equal(h.get('sec-fetch-site'), 'cross-site');
+	assert.equal(h.get('cookie'), 'n=1');
+
+	// the same page's own form
+	sw.message(from('https://bank.test/form'));
+	h = await sw.navigate('https://bank.test/pay', { method: 'POST', referrerPolicy: 'no-referrer' });
+	assert.equal(h.get('sec-fetch-site'), 'same-origin');
+	assert.match(h.get('cookie'), /s=1/);
+
+	// a POST no page spoke for still carries an Origin, as the browser's would
+	h = await sw.navigate('https://bank.test/pay', { method: 'POST' });
+	assert.equal(h.get('origin'), 'null');
+});
+
+test('a top-level cross-site POST sends fresh unattributed cookies, not Lax ones', async () => {
+	const sw = start();
+	sw.cookie('fresh=1', 'https://shop.test/');
+	sw.cookie('lax=1; SameSite=Lax', 'https://shop.test/');
+	sw.message({ dy: 'hello', url: 'https://pay.test/done', origin: 'https://pay.test', top: true }, 'pay');
+	const h = await sw.navigate('https://shop.test/return', { method: 'POST', referrer: at('https://pay.test/done') });
+	assert.equal(h.get('cookie'), 'fresh=1');
+});
+
+test('a link clicked after a worker restart and a pushState is still the top’s', async () => {
+	const first = start();
+	first.cookie('lax=1; SameSite=Lax', 'https://other.test/');
+	first.message({ dy: 'hello', url: 'https://app.test/', origin: 'https://app.test', top: true }, 'top');
+	first.message({ dy: 'hello', url: 'https://ads.test/frame', origin: 'https://ads.test', top: false }, 'frame');
+	await settle();
+	const sw = start({ idb: first.idb });
+	const h = await sw.navigate('https://other.test/', { referrer: at('https://app.test/pushed/route') });
+	assert.equal(h.get('cookie'), 'lax=1');
+	assert.equal(h.get('sec-fetch-dest'), 'document');
+	const child = await sw.navigate('https://other.test/', { referrer: at('https://ads.test/frame') });
+	assert.equal(child.get('cookie'), undefined);
+	assert.equal(child.get('sec-fetch-dest'), 'iframe');
+});
+
+test('a URL attribute selector in an external stylesheet matches the proxied attribute', async () => {
+	const sw = start({ upstream: () => ({ headers: [['content-type', 'text/css']], body: 'a[href^="https://other.test/"]{color:red}' }) });
+	const res = await sw.fetch(at('https://cdn.test/a.css'), { destination: 'style', mode: 'no-cors', referrer: at('https://site.test/') });
+	assert.match(await res.text(), /\/dynamo\/~\/https:other\.test\//);
+});
+
+test('a module worker installs the runtime once, before its imports', async () => {
+	const source = "'use strict';\nimport './dep.js';\nthrow location;";
+	const sw = start({ upstream: (url) => ({ headers: [['content-type', 'text/javascript']], body: url.endsWith('dep.js') ? 'export const d = location.href;' : source }) });
+	const get = async (path, o) => (await sw.fetch(at(`https://w.test/${path}`), { destination: 'worker', referrer: at('https://w.test/'), ...o })).text();
+
+	const entry = await get('main.js', { mode: 'same-origin', resultingClientId: 'w1' });
+	assert.ok(entry.startsWith("'use strict';\nself.$dy$cfg="));
+	const cfg = JSON.parse(/self\.\$dy\$cfg=(\{.*?\});\/\*runtime/.exec(entry)[1]);
+	// the script's own lines, and only they, are past the runtime's
+	const lines = entry.split('\n');
+	const own = lines.findIndex((l) => l.startsWith("import './dep.js'")) + 1;
+	const runtime = lines.findIndex((l) => l.startsWith('boot();')) + 1;
+	assert.ok(runtime <= cfg.rl && cfg.rl < own, `${runtime} <= ${cfg.rl} < ${own}`);
+
+	const dep = await get('dep.js', { clientId: 'w1' });
+	assert.ok(dep.startsWith(`import "${P}!/rt";export const d = `), dep);
+	assert.ok(!dep.includes('runtime'));
+	const rt = await (await sw.fetch(`${P}!/rt`, { destination: 'worker', clientId: 'w1' })).text();
+	assert.match(rt, /^self\.\$dy\$cfg=.*"w":1.*boot\(\);\ndelete self\.\$dy\$cfg;/s);
+});
+
+test('a Shift_JIS trail byte that reads as a backslash does not hide what follows', async () => {
+	// var s = "<U+8868>"; location  (U+8868 is 0x95 0x5C)
+	const body = Buffer.concat([Buffer.from('var s = "'), Buffer.from([0x95, 0x5c]), Buffer.from('"; location.href')]);
+	let type = 'text/javascript; charset=Shift_JIS';
+	const sw = start({
+		upstream: (url) =>
+			url.endsWith('.js') ? { headers: [['content-type', type]], body } : { headers: [['content-type', 'text/html; charset=shift_jis']], body: '<p></p>' },
+	});
+	const script = async () => Buffer.from(await (await sw.fetch(at('https://jp.test/a.js'), { destination: 'script', mode: 'no-cors', referrer: at('https://jp.test/') })).arrayBuffer());
+	const check = (out) => {
+		assert.ok(out.includes(Buffer.from([0x22, 0x95, 0x5c, 0x22])), 'the character is as it was');
+		assert.ok(out.includes('$dy$'), 'location is rewritten');
+	};
+	check(await script());
+	// undeclared: it is in its document's charset
+	type = 'text/javascript';
+	await (await sw.fetch(at('https://jp.test/'), { mode: 'navigate', destination: 'iframe', clientId: '' })).text();
+	check(await script());
+});

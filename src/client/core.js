@@ -6,7 +6,12 @@
 
 import { unrewriteJs } from '../shared/js.js';
 
-export const KEY = Symbol.for('dynamo');
+// where a realm shows the others' runtimes what they need of it (index.js:
+// peerOf): under a name the worker makes up (cfg.k), which no page can guess
+export let KEY = Symbol('dynamo');
+export const useKey = (k) => {
+	if (k) KEY = Symbol.for(k);
+};
 
 /** the CSS properties whose values can hold a url(): a declaration's accessors for them (camelCase and dashed, as engines name them) */
 export const CSS_URL_PROPS = [
@@ -31,6 +36,9 @@ export function realm(win) {
 	// one map for all the realms of a tab: a page reads one realm's functions
 	// with another's toString (a fresh iframe's, to see past hooks)
 	let disguised;
+	// the partitioned localStorage/sessionStorage wrappers (storage.js), shared
+	// for the same reason: any realm's Storage.prototype is called on any's
+	let areas;
 	for (const other of ['parent', 'opener']) {
 		try {
 			const w = win[other];
@@ -39,10 +47,12 @@ export function realm(win) {
 				disguised = theirs.disguised;
 				decorated = theirs.decorated;
 				proxied = theirs.proxied;
+				areas = w[KEY].h.areas;
 			}
 		} catch {}
 	}
 	disguised ??= new WeakMap();
+	areas ??= new WeakMap();
 	// The runtime's own script, as its stack frames name it. Natively nothing
 	// stands between a page and a native function: a page that makes one throw
 	// reads the error's stack to see whether something does.
@@ -59,6 +69,7 @@ export function realm(win) {
 		disguised,
 		decorated,
 		proxied,
+		areas,
 		/** a blob: worker's runtime is the first lines of the worker's script: how many */
 		lines: Infinity,
 		/** whether a frame, or a script name, is the runtime's */
@@ -249,10 +260,23 @@ export function construct(h, win, name, make) {
 	h.disguised.set(P, h.fnToString.call(N));
 	h.proxied.add(P);
 	try {
-		Object.defineProperty(N.prototype, 'constructor', { value: P, writable: true, configurable: true });
+		// (a legacy factory, Audio, has another constructor's prototype: its stays)
+		if (N.prototype.constructor === N) Object.defineProperty(N.prototype, 'constructor', { value: P, writable: true, configurable: true });
 	} catch {}
 	Object.defineProperty(win, name, { value: P, writable: true, configurable: true, enumerable: false });
 	return P;
+}
+
+/**
+ * a TrustedScript as the source it holds, anything else as it is: the engine
+ * would run the one unrewritten
+ */
+export function trustedScript(win) {
+	const tt = win.trustedTypes;
+	if (!tt) return (x) => x;
+	const isScript = tt.isScript.bind(tt);
+	const text = win.TrustedScript.prototype.toString;
+	return (x) => (typeof x === 'object' && x !== null && isScript(x) ? text.call(x) : x);
 }
 
 /** define a hidden (non-enumerable) global */

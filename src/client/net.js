@@ -1,10 +1,141 @@
 // Networking: what fetch/XHR responses say about their URL, WebSockets (the
 // one request kind a service worker never sees), workers, popups, WebRTC.
 import { KEY, accessor, construct, method, domException, replace } from './core.js';
+import { PARTITION } from './storage.js';
+
+/**
+ * navigator.serviceWorker without service workers: registering answers with a
+ * registration whose worker is active and takes messages, and which has no push
+ * subscription, no syncs and no background fetches. Its objects are real
+ * EventTargets wearing the native prototypes, whose members answer for them.
+ */
+function installServiceWorker(env, NavP, handlerAttrs) {
+	const { win, h } = env;
+	const resolve = (v) => win.Promise.resolve(v);
+	const refuse = (name, message) => win.Promise.reject(domException(win, message, name));
+	const done = () => resolve();
+	const none = () => resolve([]);
+
+	const states = new win.WeakMap(); // stand-in -> its state
+	const fake = (Iface, state) => {
+		const o = new win.EventTarget();
+		Object.setPrototypeOf(o, Iface.prototype);
+		state.handlers = {};
+		states.set(o, state);
+		return o;
+	};
+	const handlersOf = (o) => states.get(o)?.handlers;
+	const getters = (P, names) => {
+		for (const p of names)
+			accessor(h, P, p, function (g) {
+				const s = states.get(this);
+				return s ? s[p] : g.call(this);
+			});
+	};
+	const methods = (P, table) => {
+		for (const name in table)
+			method(h, P, name, function (n, ...a) {
+				const s = states.get(this);
+				return s ? table[name].call(this, s, ...a) : n.apply(this, a);
+			});
+	};
+
+	const regs = new Map(); // scope -> registration
+	const match = (url) => {
+		let best = '';
+		for (const scope of regs.keys()) if (scope.length > best.length && url.startsWith(scope)) best = scope;
+		return regs.get(best);
+	};
+	// resolves with the first registration whose scope covers the document
+	let settle;
+	const ready = new win.Promise((r) => (settle = r));
+	const sameOrigin = (url) => {
+		if (url.origin !== env.origin()) throw domException(win, "Failed to register a ServiceWorker: The origin of the provided scriptURL does not match the current origin.", 'SecurityError');
+		return url;
+	};
+
+	// the registration's managers: each one's interface, where the engine has it
+	const managers = [
+		['navigationPreload', 'NavigationPreloadManager', { enable: done, disable: done, setHeaderValue: done, getState: () => resolve({ enabled: false, headerValue: 'true' }) }],
+		['pushManager', 'PushManager', { getSubscription: () => resolve(null), permissionState: () => resolve('denied'), subscribe: () => refuse('NotAllowedError', 'Registration failed - permission denied') }],
+		['sync', 'SyncManager', { register: done, getTags: none }],
+		['periodicSync', 'PeriodicSyncManager', { register: () => refuse('NotAllowedError', 'Permission denied.'), unregister: done, getTags: none }],
+		['backgroundFetch', 'BackgroundFetchManager', { fetch: () => refuse('NotAllowedError', 'Permission denied.'), get: done, getIds: none }],
+		['paymentManager', 'PaymentManager', { enableDelegations: done }],
+		['cookies', 'CookieStoreManager', { subscribe: done, unsubscribe: done, getSubscriptions: none }],
+		['index', 'ContentIndex', { add: done, delete: done, getAll: none }],
+	].filter(([, iface]) => win[iface]);
+	for (const [, iface, table] of managers) methods(win[iface].prototype, table);
+	const registration = (scope, updateViaCache) => {
+		const state = { scope, updateViaCache, installing: null, waiting: null, active: null };
+		for (const [prop, iface] of managers) states.set((state[prop] = Object.create(win[iface].prototype)), {});
+		return fake(win.ServiceWorkerRegistration, state);
+	};
+
+	const SW = win.ServiceWorker.prototype;
+	getters(SW, ['scriptURL', 'state']);
+	handlerAttrs(SW, ['statechange', 'error'], handlersOf);
+	methods(SW, { postMessage: () => {} });
+
+	const RP = win.ServiceWorkerRegistration.prototype;
+	getters(RP, ['scope', 'updateViaCache', 'installing', 'waiting', 'active', ...managers.map(([prop]) => prop)]);
+	handlerAttrs(RP, ['updatefound'], handlersOf);
+	methods(RP, {
+		update() {
+			return resolve(this);
+		},
+		unregister(s) {
+			return resolve(regs.get(s.scope) === this && regs.delete(s.scope));
+		},
+		showNotification: () =>
+			win.Notification?.permission === 'granted'
+				? resolve()
+				: win.Promise.reject(new win.TypeError("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': No notification permission has been granted for this origin.")),
+		getNotifications: none,
+	});
+
+	const CP = win.ServiceWorkerContainer.prototype;
+	const container = fake(win.ServiceWorkerContainer, { controller: null, ready });
+	getters(CP, ['controller', 'ready']);
+	handlerAttrs(CP, ['controllerchange', 'message', 'messageerror'], handlersOf);
+	methods(CP, {
+		register: (_, url, options) =>
+			// (the executor's throws reject)
+			new win.Promise((settled) => {
+				const script = sameOrigin(new URL(`${url}`, env.baseHref()));
+				const scope = sameOrigin(options?.scope === undefined ? new URL('./', script) : new URL(`${options.scope}`, env.baseHref())).href;
+				let r = regs.get(scope);
+				if (!r) regs.set(scope, (r = registration(scope, options?.updateViaCache ?? 'imports')));
+				const state = states.get(r);
+				if (state.active?.scriptURL !== script.href) state.active = fake(win.ServiceWorker, { scriptURL: script.href, state: 'activated' });
+				if (env.href().startsWith(scope)) settle(r);
+				settled(r);
+			}),
+		getRegistration: (_, url) => new win.Promise((settled) => settled(match(sameOrigin(new URL(url === undefined ? env.href() : `${url}`, env.baseHref())).href))),
+		getRegistrations: () => resolve([...regs.values()]),
+		startMessages: () => {},
+	});
+
+	const nSW = Object.getOwnPropertyDescriptor(NavP, 'serviceWorker').get;
+	Object.defineProperty(NavP, 'serviceWorker', {
+		get: h.disguise(function () {
+			// another realm's navigator gets the stand-in too, never the real
+			// container: the native getter only refuses what is no Navigator
+			if (this !== win.navigator) nSW.call(this);
+			return container;
+		}, nSW),
+		enumerable: true,
+		configurable: true,
+	});
+}
 
 export function installNet(env) {
 	const { win, h, codec, rw } = env;
 	const unwrap = env.unwrap;
+	// natives, before any of them is hooked
+	const NativeBC = win.BroadcastChannel;
+	const nativeCrypto = win.crypto;
+	const randomUUID = nativeCrypto?.randomUUID;
 	// a Request's URL as the browser has it, before the getter below unwraps it
 	const nReqUrl = win.Request && Object.getOwnPropertyDescriptor(win.Request.prototype, 'url').get;
 
@@ -57,16 +188,30 @@ export function installNet(env) {
 			if (m === 'GET' || m === 'HEAD' || req.body === null) return new win.Request(to, init);
 			return req.arrayBuffer().then((body) => new win.Request(to, { ...init, body }));
 		};
+		// Firefox sends fetch(x, { keepalive: true }) past the service worker,
+		// to the server as it is: no cookies, none of the page's headers, and
+		// only a subresource's response headers. A request made with keepalive
+		// goes through the worker, so that is what is fetched.
+		const send = (self, input, init) => {
+			if (!init?.keepalive || !win.Request) return nFetch.call(self, input, init);
+			let req;
+			try {
+				req = new win.Request(input, init);
+			} catch (e) {
+				return win.Promise.reject(e);
+			}
+			return nFetch.call(self, req);
+		};
 		replace(win, 'fetch', h.disguise(
 			function fetch(input, init) {
 				if (win.Request && input instanceof win.Request) {
 					const was = nReqUrl.call(input);
 					const to = env.sub(was);
-					if (to === was) return nFetch.call(this, input, init);
+					if (to === was) return send(this, input, init);
 					const req = retarget(input, to);
-					return req instanceof win.Request ? nFetch.call(this, req, init) : req.then((r) => nFetch.call(this, r, init));
+					return req instanceof win.Request ? send(this, req, init) : req.then((r) => send(this, r, init));
 				}
-				return nFetch.call(this, typeof input === 'string' || input instanceof win.URL ? env.sub(input) : input, init);
+				return send(this, typeof input === 'string' || input instanceof win.URL ? env.sub(input) : input, init);
 			},
 			nFetch,
 		));
@@ -131,16 +276,44 @@ export function installNet(env) {
 		});
 	}
 
-	// a synchronous question to the service worker
-	const ask = (op, params) => {
-		try {
-			const r = env.get(`${codec.full}!/${op}?${new URLSearchParams(params)}`);
-			return r.ok ? r.text : '';
-		} catch {
-			return '';
-		}
+	// on<type> attributes of objects that only wear a native prototype (conduit
+	// sockets, the service worker stand-ins): the native ones refuse them
+	const handlerAttrs = (proto, types, handlersOf) => {
+		for (const type of types)
+			accessor(
+				h,
+				proto,
+				`on${type}`,
+				function (g) {
+					const handlers = handlersOf(this);
+					return handlers ? (handlers[type]?.fn ?? null) : g.call(this);
+				},
+				function (set, v) {
+					const handlers = handlersOf(this);
+					if (!handlers) return set.call(this, v);
+					let slot = handlers[type];
+					if (!slot) {
+						slot = handlers[type] = { fn: null };
+						this.addEventListener(type, (e) => slot.fn?.call(this, e));
+					}
+					slot.fn = typeof v === 'function' ? v : null;
+				},
+			);
 	};
-	env.ask = ask;
+
+	// --- a WebSocket's cookies -------------------------------------------------
+	// They go on its handshake where no page script can read them, HttpOnly
+	// ones among them: in the server (a relayed socket) or the SharedWorker (a
+	// conduit one). All a realm does is tell the service worker of the socket
+	// under a ticket, which the handshake waits for; whose it is, the worker
+	// reads off who told it
+	/** '' where the socket gets no cookies: an opaque origin, no way to the worker */
+	const ticket = (url, o, conduit) => {
+		if (o === 'null' || !randomUUID) return '';
+		const t = randomUUID.call(nativeCrypto);
+		// (x: framed by another site, only SameSite=None cookies go; env.partition is storage.js's)
+		return env.send({ dy: 'ws', url, o, x: !!env.partition?.().endsWith('!'), t, c: conduit }) ? t : '';
+	};
 
 	// --- WebSocket: to the relay, which splices the socket to the real server --
 	const NWS = win.WebSocket;
@@ -171,20 +344,11 @@ export function installNet(env) {
 				urls.set(ws, u.href);
 				return ws;
 			}
-			const cookieFor = (u) => {
-				const co = env.origin();
-				if (co === 'null') return '';
-				try {
-					const hu = new URL(u.href);
-					hu.protocol = hu.protocol === 'wss:' ? 'https:' : 'http:';
-					return env.cookieHeader(hu);
-				} catch { return ''; }
-			};
-			if (env.conduit) return conduitSocket(nt.prototype, u, protocols, cookieFor(u));
+			if (env.conduit) return conduitSocket(nt.prototype, u, protocols);
 			const o = env.origin();
-			const cookie = cookieFor(u);
 			const q = new URLSearchParams({ u: u.href, o });
-			if (cookie) q.set('c', cookie);
+			const t = ticket(u.href, o);
+			if (t) q.set('t', t);
 			const ws = protocols === undefined ? Reflect.construct(NWS, [wsBase + q], nt) : Reflect.construct(NWS, [wsBase + q, protocols], nt);
 			urls.set(ws, u.href);
 			return ws;
@@ -198,7 +362,17 @@ export function installNet(env) {
 		// members answer for it: instanceof, the prototype chain and the absence
 		// of own properties are a WebSocket's.
 		const sockets = new WeakMap(); // socket -> state
-		const conduitSocket = (prototype, u, protocols, cookie) => {
+		// Conduit's sockets live in the SharedWorker, which outlives this
+		// document: it has to close them as it goes, as the browser would.
+		// (Into the back/forward cache they go with it.)
+		const open = new Set(); // the states whose wire is not closed yet
+		if (env.conduit)
+			win.addEventListener('pagehide', (e) => {
+				if (e.persisted) return;
+				for (const s of open) s.wire.close(1001, '');
+				open.clear();
+			});
+		const conduitSocket = (prototype, u, protocols) => {
 			const list = protocols === undefined ? [] : (Array.isArray(protocols) ? protocols : [protocols]).map(String);
 			// (throws: an invalid or repeated subprotocol)
 			if (list.some((p, i) => !/^[!#$%&'*+\-.^_`|~\dA-Za-z]+$/.test(p) || list.indexOf(p) !== i)) new NWS('wss://cross.invalid/', list);
@@ -207,14 +381,14 @@ export function installNet(env) {
 			const s = { url: u.href, state: 0, binaryType: 'blob', protocol: '', handlers: {}, tail: null, wire: null };
 			sockets.set(ws, s);
 			urls.set(ws, u.href);
-			const headers = { 'User-Agent': win.navigator.userAgent, Origin: env.origin() };
-			if (cookie) headers.Cookie = cookie;
-			s.wire = env.conduit.open(u.href, list, headers, ({ event, data, code, reason }) => {
+			const o = env.origin();
+			const headers = { 'User-Agent': win.navigator.userAgent, Origin: o };
+			s.wire = env.conduit.open(u.href, list, headers, ticket(u.href, o, true), ({ event, data, code, reason, protocol }) => {
 				if (event === 'open') {
 					if (s.state !== 0) return;
 					s.state = 1;
-					// Epoxy does not report the server's pick; it takes the first
-					s.protocol = list[0] ?? '';
+					// libcurl.js does not report the server's pick: the first, then
+					s.protocol = protocol ?? list[0] ?? '';
 					ws.dispatchEvent(new win.Event('open'));
 				} else if (event === 'message') {
 					if (s.state !== 1) return;
@@ -223,10 +397,12 @@ export function installNet(env) {
 				} else if (event === 'error') {
 					ws.dispatchEvent(new win.Event('error'));
 				} else if (event === 'close') {
+					open.delete(s);
 					s.state = 3;
 					ws.dispatchEvent(new win.CloseEvent('close', { code, reason, wasClean: code !== 1006 }));
 				}
 			});
+			open.add(s);
 			return ws;
 		};
 		for (const [prop, read] of [
@@ -253,26 +429,7 @@ export function installNet(env) {
 				else if (v === 'blob' || v === 'arraybuffer') s.binaryType = v;
 			},
 		);
-		for (const type of ['open', 'error', 'close', 'message'])
-			accessor(
-				h,
-				NWS.prototype,
-				`on${type}`,
-				function (g) {
-					const s = sockets.get(this);
-					return s ? (s.handlers[type]?.fn ?? null) : g.call(this);
-				},
-				function (set, v) {
-					const s = sockets.get(this);
-					if (!s) return set.call(this, v);
-					let slot = s.handlers[type];
-					if (!slot) {
-						slot = s.handlers[type] = { fn: null };
-						this.addEventListener(type, (e) => slot.fn?.call(this, e));
-					}
-					slot.fn = typeof v === 'function' ? v : null;
-				},
-			);
+		handlerAttrs(NWS.prototype, ['open', 'error', 'close', 'message'], (ws) => sockets.get(ws)?.handlers);
 		method(h, NWS.prototype, 'send', function (native, data) {
 			const s = sockets.get(this);
 			if (!s) return native.call(this, data);
@@ -321,12 +478,15 @@ export function installNet(env) {
 		if (u.protocol === 'blob:' || u.protocol === 'data:') {
 			// code the service worker never sees: wrap it here
 			const code = syncText(u.href);
-			const cfg = { ...env.cfg, u: env.blobOut(u.href), w: 1, c: '', ck: env.cookies?.jar.dump() ?? [], o: u.protocol === 'data:' ? 'null' : env.origin(), base: env.baseHref() };
+			const cfg = { ...env.cfg, u: env.blobOut(u.href), w: 1, c: '', o: u.protocol === 'data:' ? 'null' : env.origin(), base: env.baseHref() };
 			const runtime = syncText(env.cfg.s ?? `${env.nativeOrigin}${env.base}client.js`);
 			// rl: the lines the runtime takes, to tell its frames from the code's
 			cfg.rl = runtime.split('\n').length;
 			const blob = new win.Blob([`self.$dy$cfg=${JSON.stringify(cfg)};${runtime}\n${rw.js(code)}`], { type: 'text/javascript' });
 			const made = env.blobIn(win.URL.createObjectURL(blob));
+			// (the service worker does not control it: what it has to say, of
+			// its sockets, goes through here)
+			if (NativeBC) new NativeBC(`dynamo-send:${made}`).onmessage = ({ data }) => env.peer.send(data);
 			// all the service worker sees of what this worker fetches is that
 			// URL: whose it is (a page's worker starting one can not say). Its
 			// referrer is the origin in Gecko, nothing in Chrome
@@ -341,12 +501,22 @@ export function installNet(env) {
 		}
 		return codec.encode(u);
 	};
+	// a partitioned document's workers are partitioned as it is: their name
+	// tells them how (storage.js takes it back off)
+	const named = (kind, opts, part) => {
+		const o = kind === 'SharedWorker' && opts !== undefined && typeof opts !== 'object' && typeof opts !== 'function' ? { name: `${opts}` } : opts;
+		// (what is no dictionary: the native refuses it)
+		if (o !== undefined && typeof o !== 'object' && typeof o !== 'function') return o;
+		return { ...o, name: `${o?.name ?? ''}${PARTITION}${part}` };
+	};
 	for (const kind of ['Worker', 'SharedWorker']) {
 		const NW = win[kind];
 		if (!NW) continue;
 		construct(h, win, kind, ([url, opts], nt) => {
 			const args = [workerUrl(url, kind)];
-			if (opts !== undefined) args.push(opts);
+			const part = env.partition();
+			if (part) args.push(named(kind, opts, part));
+			else if (opts !== undefined) args.push(opts);
 			return Reflect.construct(NW, args, nt);
 		});
 	}
@@ -395,62 +565,8 @@ export function installNet(env) {
 	})();
 	env.secure = secure;
 	if (Object.getOwnPropertyDescriptor(NavP, 'serviceWorker')) {
-		if (!secure || env.origin() === 'null') {
-			delete NavP.serviceWorker;
-		} else {
-			const regs = new Map();
-			const SWC = win.ServiceWorkerContainer?.prototype ?? Object.prototype;
-			const container = Object.create(SWC);
-			const never = new Promise(() => {});
-			const fake = (scope, scriptURL) => {
-				const r = Object.create(win.ServiceWorkerRegistration?.prototype ?? Object.prototype);
-				Object.defineProperties(r, {
-					scope: { value: scope, enumerable: true },
-					active: { value: null, enumerable: true },
-					installing: { value: null, enumerable: true },
-					waiting: { value: null, enumerable: true },
-					navigationPreload: { value: { enable: async () => {}, disable: async () => {}, setHeaderValue: async () => {}, getState: async () => ({ enabled: false, headerValue: 'true' }) } },
-					updateViaCache: { value: 'imports', enumerable: true },
-					update: { value: async () => r },
-					unregister: { value: async () => regs.delete(scope) },
-					addEventListener: { value: () => {} },
-					removeEventListener: { value: () => {} },
-					showNotification: { value: async () => {} },
-					getNotifications: { value: async () => [] },
-				});
-				void scriptURL;
-				return r;
-			};
-			Object.defineProperties(container, {
-				controller: { get: () => null, enumerable: true },
-				ready: { get: () => never, enumerable: true },
-				oncontrollerchange: { value: null, writable: true },
-				onmessage: { value: null, writable: true },
-				register: {
-					value: async (url, o = {}) => {
-						const s = new URL(String(url), env.baseHref());
-						if (s.origin !== env.origin()) throw domException(win, "Failed to register a ServiceWorker: The origin of the provided scriptURL does not match the current origin.", 'SecurityError');
-						const scope = new URL(o.scope ?? './', s).href;
-						let r = regs.get(scope);
-						if (!r) regs.set(scope, (r = fake(scope, s.href)));
-						return r;
-					},
-				},
-				getRegistration: { value: async (u) => regs.get(new URL(u ?? './', env.href()).href) ?? [...regs.values()][0] },
-				getRegistrations: { value: async () => [...regs.values()] },
-				startMessages: { value: () => {} },
-				addEventListener: { value: () => {} },
-				removeEventListener: { value: () => {} },
-			});
-			const nSW = Object.getOwnPropertyDescriptor(NavP, 'serviceWorker').get;
-			Object.defineProperty(NavP, 'serviceWorker', {
-				get: h.disguise(function () {
-					return this instanceof win.Navigator ? container : nSW.call(this);
-				}, nSW),
-				enumerable: true,
-				configurable: true,
-			});
-		}
+		if (!secure || env.origin() === 'null') delete NavP.serviceWorker;
+		else installServiceWorker(env, NavP, handlerAttrs);
 	}
 	if (!secure) {
 		try {
