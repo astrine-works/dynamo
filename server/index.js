@@ -25,7 +25,8 @@ import { request as httpRequest, Agent as HttpAgent } from 'node:http';
 import { request as httpsRequest, Agent as HttpsAgent } from 'node:https';
 import dns from 'node:dns';
 import { BlockList, isIP } from 'node:net';
-import { brotliCompressSync, brotliDecompressSync, gunzipSync, gzipSync, inflateSync, zstdDecompressSync, constants as zc } from 'node:zlib';
+import { brotliCompress, brotliCompressSync, brotliDecompress, gunzip, gzip, gzipSync, inflate, zstdDecompress, constants as zc } from 'node:zlib';
+import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { join, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -82,6 +83,24 @@ const PASS = new Set([
 	'content-language',
 	'pragma',
 ]);
+// (async: these run in libuv's thread pool, off the event loop)
+const DECODE = Object.fromEntries(Object.entries({ gzip: gunzip, br: brotliDecompress, deflate: inflate, zstd: zstdDecompress }).map(([k, f]) => [k, promisify(f)]));
+// for what is compressed while its request waits: fast levels
+const ENCODE = {
+	br: (body) => promisify(brotliCompress)(body, { params: { [zc.BROTLI_PARAM_QUALITY]: 4 } }),
+	gzip: (body) => promisify(gzip)(body, { level: 6 }),
+};
+/** the coding to answer in, br or gzip, or null: the higher q wins, br a tie */
+function pickCoding(header) {
+	const q = (name) => {
+		const m = new RegExp(`(?:^|,)\\s*${name}\\s*(?:;\\s*q=([\\d.]+))?\\s*(?:,|$)`, 'i').exec(header);
+		return m ? Number(m[1] ?? 1) : 0;
+	};
+	const [br, gz] = [q('br'), q('gzip')];
+	if (br > 0 && br >= gz) return 'br';
+	return gz > 0 ? 'gzip' : null;
+}
+
 const MIME = {
 	'.js': 'text/javascript; charset=utf-8',
 	'.mjs': 'text/javascript; charset=utf-8',
@@ -344,22 +363,28 @@ export function dynamo(opts = {}) {
 		const chunks = [];
 		r.on('data', (c) => chunks.push(c));
 		r.on('error', () => res.destroy());
-		r.on('end', () => {
+		r.on('end', async () => {
 			let body = Buffer.concat(chunks);
+			let encoding = null;
 			try {
 				// (identity was asked for; not every server listens)
 				const coding = (r.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
-				if (coding !== 'identity') body = { gzip: gunzipSync, br: brotliDecompressSync, deflate: inflateSync, zstd: zstdDecompressSync }[coding](body);
+				if (coding !== 'identity') body = await DECODE[coding](body);
 				const rw = createRewriter(codecFor(codec), { full: true });
 				const type = headers['content-type'] ?? '';
 				const source = dest === 'style' ? readStyle(body, type) : readScript(body, type);
 				const out = dest === 'style' ? css(source.text, (u) => rw.nav(u, url.href, 'sub'), (sel) => rw.select(sel, url.href)) : rw.js(source.text, url.href);
 				// (URLs come out on the codec's stand-in origin: path form is the proxy's)
 				body = source.write(out.replace(/(?:http:)?\/\/dynamo\.invalid(?=\/)/g, '')) ?? body;
+				encoding = body.length > 512 ? pickCoding(String(res.req.headers['accept-encoding'] ?? '')) : null;
+				if (encoding) body = await ENCODE[encoding](body);
 			} catch {
 				return fail(res, 502, 'could not rewrite the response');
 			}
+			if (res.destroyed) return;
 			delete headers['content-encoding'];
+			if (encoding) headers['content-encoding'] = encoding;
+			headers.vary = `${headers.vary}, accept-encoding`;
 			headers['content-length'] = body.length;
 			try {
 				res.writeHead(r.statusCode, headers);

@@ -6,7 +6,7 @@ import { createSecureServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { gzipSync } from 'node:zlib';
+import { brotliDecompressSync, gunzipSync, gzipSync } from 'node:zlib';
 import { dynamo, isPrivate } from '../server/index.js';
 import { createUpstream } from '../server/upstream.js';
 import { createCodec } from '../src/shared/url.js';
@@ -492,4 +492,38 @@ test('a script or stylesheet asked for without the worker is rewritten', async (
 	assert.match(style.body.toString(), /url\(["']?\/dynamo\/~\/https:cdn\.example\/a\.png/);
 	// data is data, whatever it looks like
 	assert.equal((await fetched('plain', '/data', 'empty')).body.toString(), '{"top":1}');
+});
+
+test('a rewritten script or stylesheet is compressed as the browser asks', async (t) => {
+	const bodies = { '/s.js': 'if (w === window.top) done();\n'.repeat(200), '/s.css': 'a{background:url(https://cdn.example/a.png)}\n'.repeat(200), '/tiny.js': 't = window.top' };
+	const p = await proxied(t, (req, res) => res.writeHead(200, { 'content-type': req.url.endsWith('.css') ? 'text/css' : 'text/javascript' }).end(bodies[req.url]));
+	const fetched = (path, dest, ae) =>
+		new Promise((resolve, reject) => {
+			const headers = { 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': dest, ...(ae && { 'accept-encoding': ae }) };
+			httpGet({ host: '127.0.0.1', port: p.port, path: `/dynamo/~/http:127.0.0.1:${p.up}${path}`, headers }, (res) => {
+				const chunks = [];
+				res.on('data', (d) => chunks.push(d)).on('end', () => resolve({ headers: res.headers, body: Buffer.concat(chunks) }));
+			}).on('error', reject);
+		});
+	const plain = await fetched('/s.js', 'script');
+	assert.equal(plain.headers['content-encoding'], undefined);
+	assert.match(plain.headers.vary, /accept-encoding/);
+	assert.match(plain.body.toString(), /\$dy\$top/);
+	for (const [ae, coding, decode] of [
+		['gzip, deflate, br', 'br', brotliDecompressSync],
+		['gzip, deflate', 'gzip', gunzipSync],
+		['br;q=0, gzip', 'gzip', gunzipSync],
+		['br;q=0.1, gzip;q=0.9', 'gzip', gunzipSync],
+	]) {
+		const r = await fetched('/s.js', 'script', ae);
+		assert.equal(r.headers['content-encoding'], coding, ae);
+		assert.equal(Number(r.headers['content-length']), r.body.length);
+		assert.ok(r.body.length < plain.body.length / 4);
+		assert.deepEqual(decode(r.body), plain.body);
+	}
+	assert.equal((await fetched('/s.js', 'script', 'gzip;q=0, br;q=0')).headers['content-encoding'], undefined);
+	assert.equal((await fetched('/tiny.js', 'script', 'br')).headers['content-encoding'], undefined);
+	const style = await fetched('/s.css', 'style', 'br');
+	assert.equal(style.headers['content-encoding'], 'br');
+	assert.match(brotliDecompressSync(style.body).toString(), /\/dynamo\/~\/https:cdn\.example\/a\.png/);
 });

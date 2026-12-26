@@ -5,6 +5,11 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ## [Unreleased]
 
+### Changed
+
+- Scripts and stylesheets the server rewrites (those the service worker never sees) are now sent
+  compressed, at well under half the size for a typical script.
+
 ## [0.6.0] - 2026-12-26
 
 Rebuild (`npm run build`) and restart the server together: relayed WebSockets use a new route.
