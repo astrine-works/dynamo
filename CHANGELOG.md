@@ -5,6 +5,11 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ## [Unreleased]
 
+### Changed
+
+- A page whose `Content-Type` names its charset starts to show as soon as its first bytes arrive.
+  The service worker used to wait for 1 KB, or for the whole page if it was smaller.
+
 ## [0.6.0] - 2026-12-26
 
 Rebuild (`npm run build`) and restart the server together: relayed WebSockets use a new route.

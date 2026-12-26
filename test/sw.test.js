@@ -321,3 +321,61 @@ test('a Shift_JIS trail byte that reads as a backslash does not hide what follow
 	await (await sw.fetch(at('https://jp.test/'), { mode: 'navigate', destination: 'iframe', clientId: '' })).text();
 	check(await script());
 });
+
+/** a document navigation whose upstream body the test feeds by hand */
+async function streamed(contentType) {
+	let feed;
+	const body = new ReadableStream({ start: (c) => void (feed = c) });
+	const { fetch } = start({ upstream: () => ({ headers: [['content-type', contentType]], body }) });
+	const res = await fetch(at('https://a.test/'), { mode: 'navigate', destination: 'document', clientId: '' });
+	return { res, feed };
+}
+
+/** the whole page as it comes out, for the given upstream chunks */
+async function rewritten(contentType, chunks) {
+	const { res, feed } = await streamed(contentType);
+	const whole = res.arrayBuffer();
+	for (const c of chunks) feed.enqueue(c);
+	feed.close();
+	// (the runtime's tag carries a fresh key and a time; a UTF-16 one has NULs between)
+	return Buffer.from(await whole).toString('latin1').replace(/(?:[0-9a-f-]\0?){36}/g, 'key').replace(/1(?:\0?[0-9]){12}/g, 'time');
+}
+
+const bytes = (s) => new TextEncoder().encode(s);
+const utf16le = (s) => new Uint8Array(Buffer.from(s, 'utf16le'));
+
+test('a page that declares its charset paints before the upstream body ends', async () => {
+	const { res, feed } = await streamed('text/html; charset=utf-8');
+	const reader = res.body.getReader();
+	feed.enqueue(bytes('<!doctype html><title>shell</title><p>loading</p>'));
+	let timer;
+	const first = await Promise.race([reader.read(), new Promise((r) => (timer = setTimeout(r, 1000, null)))]);
+	clearTimeout(timer);
+	assert.ok(first, 'output while the upstream body is still open');
+	assert.match(new TextDecoder().decode(first.value), /<!doctype html>/);
+	feed.close();
+});
+
+test('where the upstream chunks split never changes a page', async () => {
+	const page = '<!doctype html><title>h\u00e9 \u20ac \ud83d\ude00</title><a href="/x">\u65e5\u672c</a>';
+	const bom = [0xff, 0xfe];
+	const cases = [
+		['text/html; charset=utf-8', bytes(page)],
+		['text/html; charset=utf-8', bytes(`\ufeff${page}`)],
+		['text/html; charset=shift_jis', new Uint8Array([...bytes('<p title="'), 0x95, 0x5c, ...bytes('"><a href="/x">x</a>')])],
+		['text/html; charset=utf-16le', utf16le(page)],
+		// a byte order mark beats the header, even one that arrives byte by byte
+		['text/html; charset=utf-8', new Uint8Array([...bom, ...utf16le(page)])],
+		['text/html', bytes(page)],
+		['text/html; charset=utf-8', new Uint8Array(0)],
+		['text/html; charset=utf-8', bytes('x')],
+	];
+	for (const [type, input] of cases) {
+		const whole = await rewritten(type, input.length ? [input] : []);
+		assert.equal(await rewritten(type, Array.from(input, (b) => Uint8Array.of(b))), whole, `${type}, byte by byte`);
+		for (const at of [1, 2, 3, 11]) {
+			if (at >= input.length) continue;
+			assert.equal(await rewritten(type, [input.subarray(0, at), input.subarray(at)]), whole, `${type}, split at ${at}`);
+		}
+	}
+});
