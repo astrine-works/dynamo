@@ -1,4 +1,5 @@
 import { createConnection, isIP } from 'node:net';
+import { createGuard } from './guard.js';
 
 // Packet types
 export const CONNECT = 0x01;
@@ -15,10 +16,17 @@ const UNREACHABLE = 0x42;
 const NO_RESPONSE = 0x43;
 const REFUSED = 0x44;
 const BLOCKED = 0x48;
+const THROTTLED = 0x49;
 
 const STREAM_TCP = 0x01;
 const INITIAL_WINDOW = 128;
 const MAX_STREAMS = 2048;
+// What a client sent and a server has not taken yet, for one stream and for
+// all: the window counts packets, of any size, and nothing makes a client heed it
+const MAX_STREAM_PENDING = 16 << 20;
+const MAX_PENDING = 64 << 20;
+// what a packet takes besides its payload, roughly
+const PACKET_COST = 64;
 const HOSTNAME_RE = /^[a-zA-Z0-9._\-:\[\]]+$/;
 
 export function parsePacket(buf) {
@@ -62,61 +70,82 @@ export function parseConnect(payload) {
 	};
 }
 
-function validHostname(h) {
-	if (!h || h.length > 255) return false;
-	if (!HOSTNAME_RE.test(h)) return false;
-	if (/^0x/i.test(h) || /^\d+$/.test(h)) return false;
-	return true;
+/**
+ * a CONNECT's host as an http: URL has it (lower case, 127.1 as 127.0.0.1), so
+ * that a filter's rules hold however it is written; null for what is no host
+ */
+function canonicalHost(h) {
+	if (!h || h.length > 255 || !HOSTNAME_RE.test(h) || /^0x/i.test(h) || /^\d+$/.test(h)) return null;
+	const v6 = isIP(h.replace(/^\[|\]$/g, '')) === 6;
+	if (!v6 && /[:[\]]/.test(h)) return null;
+	try {
+		return new URL(`http://${v6 && !h.startsWith('[') ? `[${h}]` : h}/`).hostname;
+	} catch {
+		return null;
+	}
 }
 
-export function serveWisp(ws, opts = {}) {
-	const { lookup: dnsLookup, filter, allowPrivate = false, timeout = 30000, isPrivate } = opts;
+/**
+ * @param {object} ws  see acceptWebSocket
+ * @param {{ guard?: ReturnType<typeof createGuard>, timeout?: number }} [opts]
+ */
+export function serveWisp(ws, { guard = createGuard(), timeout = 30000 } = {}) {
 	const streams = new Map();
 	let handshakeDone = false;
+	// bytes (and packets' cost) no server has taken yet
+	let pending = 0;
+	// sockets not read from until the client has read what it was sent
+	const stalled = new Set();
+	let draining = false;
+	const drained = () => {
+		draining = false;
+		for (const sock of stalled) sock.resume();
+		stalled.clear();
+	};
 
 	ws.send(buildInfo());
 
-	const send = (buf) => { if (!ws.closed) ws.send(buf); };
+	const send = (buf) => (ws.closed ? undefined : ws.send(buf));
 
-	const closeStream = (id, reason) => {
+	const forget = (id) => {
 		const s = streams.get(id);
-		if (!s) return;
+		if (!s) return false;
 		streams.delete(id);
-		s.socket?.destroy();
-		send(buildClose(id, reason));
+		s.socket.destroy();
+		stalled.delete(s.socket);
+		// (what was written is counted off as the socket lets go of it)
+		if (s.buffer) pending -= s.pending;
+		return true;
+	};
+	const closeStream = (id, reason) => {
+		if (forget(id)) send(buildClose(id, reason));
+	};
+
+	const write = (id, s, chunk) => {
+		const cost = chunk.length + PACKET_COST;
+		s.socket.write(chunk, () => {
+			pending -= cost;
+			s.pending -= cost;
+			s.queued--;
+			// room is made as the server takes what there is, not as it arrives
+			if (++s.taken < INITIAL_WINDOW / 2 || streams.get(id) !== s) return;
+			s.taken = 0;
+			send(buildContinue(id, Math.max(0, INITIAL_WINDOW - s.queued)));
+		});
 	};
 
 	const connectStream = (id, info) => {
 		if (streams.has(id)) return send(buildClose(id, INVALID_INFO));
 		if (streams.size >= MAX_STREAMS) return send(buildClose(id, BLOCKED));
-		if (info.streamType !== STREAM_TCP || info.port === 0 || !validHostname(info.hostname))
-			return send(buildClose(id, INVALID_INFO));
+		const host = info.streamType === STREAM_TCP && info.port !== 0 ? canonicalHost(info.hostname) : null;
+		if (host === null) return send(buildClose(id, INVALID_INFO));
+		if (guard.refusal(new URL(`tcp://${host}:${info.port}`))) return send(buildClose(id, BLOCKED));
 
-		if (filter) {
-			try {
-				if (filter(new URL(`tcp://${info.hostname}:${info.port}`)) === false)
-					return send(buildClose(id, BLOCKED));
-			} catch {
-				return send(buildClose(id, BLOCKED));
-			}
-		}
-
-		// IP literals skip the custom lookup, so check them here (fail closed without isPrivate)
-		const bare = info.hostname.replace(/^\[|\]$/g, '');
-		if (!allowPrivate && isIP(bare) && (!isPrivate || isPrivate(bare))) return send(buildClose(id, BLOCKED));
-
-		const stream = { socket: null, buffer: [], connected: false, packets: 0 };
+		const sock = createConnection({ host: host.replace(/^\[|\]$/g, ''), port: info.port, timeout, lookup: guard.lookup });
+		// buffer: what arrived before the connection did; pending: bytes not
+		// taken yet, queued: in how many packets, taken: packets since the last CONTINUE
+		const stream = { socket: sock, buffer: [], pending: 0, queued: 0, taken: 0 };
 		streams.set(id, stream);
-
-		const connectOpts = {
-			host: info.hostname,
-			port: info.port,
-			timeout,
-		};
-		if (dnsLookup) connectOpts.lookup = dnsLookup;
-
-		const sock = createConnection(connectOpts);
-		stream.socket = sock;
 		sock.setNoDelay(true);
 
 		sock.on('connect', () => {
@@ -124,13 +153,20 @@ export function serveWisp(ws, opts = {}) {
 			// WebSocket between pings, a long poll)
 			sock.setTimeout(0);
 			if (ws.closed) return sock.destroy();
-			stream.connected = true;
 			send(buildContinue(id, INITIAL_WINDOW));
-			for (const chunk of stream.buffer) sock.write(chunk);
+			const early = stream.buffer;
 			stream.buffer = null;
+			for (const chunk of early) write(id, stream, chunk);
 		});
 
-		sock.on('data', (chunk) => send(buildPacket(DATA, id, chunk)));
+		sock.on('data', (chunk) => {
+			if (send(buildPacket(DATA, id, chunk)) !== false) return;
+			// (one full socket to the client is all the streams')
+			if (!draining) ws.socket.once('drain', drained);
+			draining = true;
+			stalled.add(sock);
+			sock.pause();
+		});
 		sock.on('end', () => closeStream(id, VOLUNTARY));
 		sock.on('timeout', () => { sock.destroy(); closeStream(id, NO_RESPONSE); });
 		sock.on('error', (err) => {
@@ -166,21 +202,19 @@ export function serveWisp(ws, opts = {}) {
 		} else if (pkt.type === DATA) {
 			const s = streams.get(pkt.streamId);
 			if (!s) return;
-			if (s.connected) s.socket.write(Buffer.from(pkt.payload));
-			else s.buffer.push(Buffer.from(pkt.payload));
-			s.packets++;
-			if (s.packets >= INITIAL_WINDOW / 2) {
-				send(buildContinue(pkt.streamId, s.packets));
-				s.packets = 0;
-			}
-		} else if (pkt.type === CLOSE) {
-			const s = streams.get(pkt.streamId);
-			if (s) { streams.delete(pkt.streamId); s.socket?.destroy(); }
-		}
+			const cost = pkt.payload.length + PACKET_COST;
+			if (s.pending + cost > MAX_STREAM_PENDING || pending + cost > MAX_PENDING) return closeStream(pkt.streamId, THROTTLED);
+			pending += cost;
+			s.pending += cost;
+			s.queued++;
+			if (s.buffer) s.buffer.push(pkt.payload);
+			else write(pkt.streamId, s, pkt.payload);
+		} else if (pkt.type === CLOSE) forget(pkt.streamId);
 	};
 
 	ws.onclose = () => {
-		for (const s of streams.values()) s.socket?.destroy();
+		for (const s of streams.values()) s.socket.destroy();
 		streams.clear();
+		stalled.clear();
 	};
 }

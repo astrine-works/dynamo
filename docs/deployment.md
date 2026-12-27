@@ -21,9 +21,13 @@ rewriting and by hooking the DOM, not with the browser's own origin boundary. So
 - Do not keep your application's session in `localStorage` or in script-readable cookies there.
 - Make your authentication cookie `HttpOnly` and `Secure`.
 
+What this does not protect against is listed under
+[known limitations](troubleshooting.md#known-limitations).
+
 ## Behind a reverse proxy
 
-The proxy in front must forward WebSocket upgrades, keep the `Host` header, not buffer responses, and
+The proxy in front must forward WebSocket upgrades, keep the `Host` header (WebSockets are refused
+[without it](server.md#websockets-from-other-origins)), not buffer responses, and
 accept long request headers (in relay mode, a request's headers, cookies included, travel to your
 server inside one header).
 
@@ -87,7 +91,10 @@ They work for HTTP and WebSockets. Two exceptions:
 
 - The server does no rewriting for normal page loads; that happens in the visitor's browser.
 - Under conduit it only moves bytes. Under the relay it also parses and forwards HTTP.
-- curl-impersonate starts a process per request (24 at once), which is the most expensive mode.
+- curl-impersonate starts a process per request (24 waiting for an answer at once, 256 in all; beyond
+  that Node makes the request), which is the most expensive mode.
+- A request body is held in memory until it is sent on, up to [`maxBody`](server.md#options). Set a
+  lower limit there or in the reverse proxy if strangers can reach the server.
 - Bandwidth is the real cost: every byte of every proxied site, video included, crosses your server.
 - One Wisp connection carries at most 2048 streams.
 
@@ -104,3 +111,16 @@ npm update dynamo-proxy   # then restart the server
 `sw.js` is never cached without revalidation, and a new worker takes over immediately (in-flight
 requests of the old one get five seconds). Open proxied pages keep their old in-page runtime until
 they are reloaded. Visitors keep their cookies and storage.
+
+### To 0.7
+
+- Node 22 or newer is required.
+- A reverse proxy has to pass on `Host` or `X-Forwarded-Host`, or WebSockets are answered `403`. Pages
+  on other sites that use your server need [`origins`](server.md#websockets-from-other-origins).
+- Sites on the same machine as dynamo are refused unless
+  [`allowPrivate`](server.md#private-addresses) is set, which allows every other private address too.
+- Request bodies are limited to 256 MB: raise or lower it with [`maxBody`](server.md#options).
+- Ports that browsers block, such as 25, are refused.
+- A [`filter`](server.md#access-control) that returns a promise now refuses everything. It used to
+  allow everything.
+- The demo and the examples listen on 127.0.0.1 unless `HOST` is set.

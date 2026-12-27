@@ -4,6 +4,24 @@ import { CookieJar, site } from '../src/shared/cookie.js';
 
 const names = (jar, url, opts) => jar.list(url, opts).map((c) => c.name).sort();
 
+test('a cookie can not pass for a prefixed one, nor a plain origin’s for a Secure one', () => {
+	const jar = new CookieJar();
+	const secure = 'https://app.example.com/';
+	for (const line of ['__HOST-sid=x', '__Host-sid=x; Secure; Path=/; Domain=example.com', '__secure-sid=x', '=__Host-sid=x', '__Secure-sid=x']) assert.equal(jar.set(line, secure), false, line);
+	assert.equal(jar.header(secure), '');
+	assert.equal(jar.set('__Host-sid=real; Secure; Path=/', secure), true);
+
+	jar.set('login=real; Secure; Path=/', secure);
+	// from the network between, over http:, for a wider domain or a longer path
+	assert.equal(jar.set('login=fake; Domain=example.com', 'http://evil.example.com/'), false);
+	assert.equal(jar.set('login=fake; Path=/account', 'http://app.example.com/'), false);
+	assert.equal(jar.set('login=gone; Max-Age=0; Path=/', 'http://app.example.com/'), false);
+	assert.equal(jar.header('https://app.example.com/account'), '__Host-sid=real; login=real');
+	// (another site's, or another name, is no business of it)
+	assert.equal(jar.set('other=1', 'http://app.example.com/'), true);
+	assert.equal(jar.set('login=1', 'http://example.org/'), true);
+});
+
 test('site() is the registrable domain', () => {
 	const cases = {
 		'example.com': 'example.com',

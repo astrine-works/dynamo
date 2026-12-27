@@ -7,6 +7,7 @@
 // create at run time (eval, Function, inline handlers, injected markup).
 import { createCodec } from '../shared/url.js';
 import { createRewriter } from '../shared/rewrite.js';
+import { mayFrame } from '../shared/csp.js';
 import { SANDBOX_MARK } from '../shared/html.js';
 import { KEY, useKey, realm, accessor, method, hidden, domException, trustedScript } from './core.js';
 import { createLocation, createWorkerLocation, installGlobals } from './location.js';
@@ -33,6 +34,30 @@ function boot() {
 		} catch {}
 		throw e;
 	}
+}
+
+/** the origins of the documents `win` is framed by, the nearest first */
+function ancestorsOf(win) {
+	const list = [];
+	let w = win;
+	for (let i = 0; i < 64; i++) {
+		const e = w[KEY];
+		if (!e || e.isTop()) break;
+		w = e.realParent();
+		list.push(w[KEY].origin());
+	}
+	return list;
+}
+
+/**
+ * A document framed by a page its headers do not let frame it (the browser
+ * sees neither): nothing more of it is parsed, or runs
+ */
+function refuseFraming(g, cfg) {
+	if (mayFrame(cfg.fa, ancestorsOf(g), g[KEY].origin())) return;
+	g.stop();
+	g.document.documentElement.replaceChildren();
+	g.console.error(`[dynamo] ${cfg.u} refused to be framed (X-Frame-Options or frame-ancestors)`);
 }
 
 function start(g) {
@@ -63,6 +88,7 @@ function start(g) {
 			// navigates to a same-origin document (every proxied URL is): the
 			// hooks are still in place, only the document is new
 			g[KEY].reboot(cfg);
+			refuseFraming(g, cfg);
 			return;
 		}
 	} else {
@@ -75,6 +101,7 @@ function start(g) {
 		if (g[KEY]) return;
 	}
 	install(g, cfg, null);
+	if (isWindow) refuseFraming(g, cfg);
 }
 
 /**
@@ -121,7 +148,7 @@ function peerOf(env) {
 	const { win, h } = env;
 	const peer = {
 		win,
-		h: Object.freeze({ disguise: h.disguise, disguised: h.disguised, decorated: h.decorated, proxied: h.proxied, areas: h.areas }),
+		h: Object.freeze({ disguise: h.disguise, disguised: h.disguised, decorated: h.decorated, proxied: h.proxied, areas: h.areas, made: h.made }),
 		codec: env.codec,
 		rw: env.rw,
 		conduit: env.conduit,
@@ -227,7 +254,10 @@ export function install(win, cfg, parentEnv) {
 		}
 		if (r.protocol !== 'http:' && r.protocol !== 'https:') return u;
 		if (r.origin === proxyOrigin) {
-			if (r.pathname.startsWith(cfg.b)) return r.href;
+			// (proxied already. The rest of dynamo's directory, the relay and
+			// the worker's own routes among it, answers no page: a path there is
+			// the site's, as any other)
+			if (r.href.startsWith(codec.full) && !r.href.startsWith(`${codec.full}!/`)) return r.href;
 			const o = env.origin();
 			if (o === 'null') return u;
 			// (the rest of the href as it is: an empty `?` or `#` with it)
@@ -334,7 +364,7 @@ export function install(win, cfg, parentEnv) {
 		if (u.protocol === 'javascript:') target = `javascript:${rw.js(decodeURIComponent(u.href.slice(11)))}`;
 		else if (u.protocol === 'http:' || u.protocol === 'https:') target = codec.encode(u);
 		else if (u.protocol === 'data:') target = `${codec.full}!/data?u=${encodeURIComponent(u.href)}`;
-		else target = env.blobIn ? env.blobIn(u.href) : u.href;
+		else target = env.blobDocument ? env.blobDocument(u.href) : u.href;
 		if (replace) nativeLocation.replace(target);
 		else nativeLocation.assign(target);
 	};
@@ -370,14 +400,7 @@ export function install(win, cfg, parentEnv) {
 	};
 	env.top = () => env.view(env.topWin(), env);
 	env.ancestorOrigins = () => {
-		const list = [];
-		let w = win;
-		for (let i = 0; i < 64; i++) {
-			const e = w[KEY];
-			if (!e || e.isTop()) break;
-			w = e.realParent();
-			list.push(w[KEY].origin());
-		}
+		const list = ancestorsOf(win);
 		const o = Object.create(win.DOMStringList?.prototype ?? Object.prototype);
 		Object.defineProperties(o, {
 			length: { value: list.length },
@@ -481,7 +504,7 @@ export function install(win, cfg, parentEnv) {
 		} catch {
 			throw domException(win, `Failed to set the 'href' property on 'Location': '${to}' is not a valid URL.`, 'SyntaxError');
 		}
-		const target = u.protocol === 'http:' || u.protocol === 'https:' ? codec.encode(u) : u.href;
+		const target = u.protocol === 'http:' || u.protocol === 'https:' ? codec.encode(u) : env.blobDocument(u.href);
 		const L = w.location;
 		if (replace) L.replace(target);
 		else L.assign(target);

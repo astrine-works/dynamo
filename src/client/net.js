@@ -688,7 +688,7 @@ export function installNet(env) {
 			if (to !== '') {
 				const u = env.resolve(to);
 				if (u.protocol === 'http:' || u.protocol === 'https:') to = codec.encode(u);
-				else if (u.protocol === 'blob:') to = env.blobIn(u.href);
+				else if (u.protocol === 'blob:') to = env.blobDocument(u.href);
 				else if (u.protocol === 'javascript:') to = `javascript:${rw.js(decodeURIComponent(u.href.slice(11)))}`;
 				else to = u.href;
 			}

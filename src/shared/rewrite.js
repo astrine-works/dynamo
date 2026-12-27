@@ -33,8 +33,28 @@ const safeDecode = (s) => {
 export function createRewriter(codec, opts = {}) {
 	const { prefix, origin, host } = codec;
 	const protoRel = `//${host}${prefix}`;
+	const dir = prefix.slice(0, prefix.lastIndexOf('/', prefix.length - 2) + 1);
 	// an absolute URL on the proxy's own origin (not merely starting like it)
 	const ours = (u) => u.startsWith(origin) && /^(?:$|[/\\?#])/.test(u.slice(origin.length, origin.length + 1));
+
+	/**
+	 * the real URL that one written in a page at `base` names; null when it is
+	 * no http(s) URL, or in dynamo's directory already. The rest of the proxy's
+	 * origin is the operator's, not the page's to send a request (or a form,
+	 * with the visitor's session) to: such a path is one on the page's own site.
+	 */
+	function target(v, base) {
+		let u;
+		try {
+			u = new URL(v, v.startsWith(prefix) || v.startsWith(protoRel) ? origin : base);
+		} catch {
+			return null;
+		}
+		if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+		if (u.origin !== origin) return u;
+		if (u.pathname.startsWith(dir)) return null;
+		return /^https?:/.test(base) ? new URL(new URL(base).origin + u.href.slice(origin.length)) : u;
+	}
 
 	/** does this relative URL climb above the root of `base`? */
 	function climbs(v, base) {
@@ -111,24 +131,14 @@ export function createRewriter(codec, opts = {}) {
 				return `${codec.full}!/data?u=${encodeURIComponent(v)}`;
 			}
 			if (scheme !== 'http' && scheme !== 'https') return null;
-			if (ours(v)) return null; // already ours
-			try {
-				return codec.encode(new URL(v, base));
-			} catch {
-				return null;
-			}
+			const u = target(v, base);
+			return u && codec.encode(u);
 		}
 		const c0 = v.charCodeAt(0);
 		const c1 = v.charCodeAt(1);
 		if (c0 === 47 || c0 === 92) {
-			if (v.startsWith(prefix) || v.startsWith(protoRel)) return null;
-			let u;
-			try {
-				u = new URL(v, base);
-			} catch {
-				return null;
-			}
-			if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+			const u = target(v, base);
+			if (u === null) return null;
 			const p = codec.path(u);
 			return c1 === 47 || c1 === 92 ? protoRel + p.slice(prefix.length) : p;
 		}

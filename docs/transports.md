@@ -52,6 +52,9 @@ To use a Wisp server or an Epoxy build of your own:
 new Dynamo({ conduit: { wisp: 'wss://wisp.example.com/', module: '/vendor/epoxy-bundled.js' } });
 ```
 
+If that Wisp server is another dynamo, it has to [name this page's
+origin](server.md#websockets-from-other-origins).
+
 ### libcurl.js
 
 Conduit's TLS and HTTP can come from [libcurl.js](https://github.com/ading2210/libcurl.js) instead of
@@ -100,9 +103,9 @@ browsers).
    server's `PATH`.
 3. Restart the server. Profiles are detected at startup.
 
-Costs and limits: one `curl` process per request, at most 24 at a time; responses reach the browser
-uncompressed; WebSocket handshakes are not impersonated; Safari has no profile. Turn it off with
-`dynamo({ impersonate: false })`.
+Costs and limits: one `curl` process per request, at most 24 at a time until they are answered;
+responses reach the browser uncompressed; WebSocket handshakes are not impersonated; Safari has no
+profile. Turn it off with `dynamo({ impersonate: false })`.
 
 ## WebSockets
 

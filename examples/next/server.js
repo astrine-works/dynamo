@@ -12,4 +12,4 @@ const dy = dynamo();
 
 createServer((req, res) => dy.handle(req, res) || handle(req, res))
 	.on('upgrade', (req, socket, head) => dy.upgrade(req, socket, head) || upgrade(req, socket, head))
-	.listen(port, () => console.log(`http://localhost:${port}/`));
+	.listen(port, process.env.HOST || '127.0.0.1', () => console.log(`http://localhost:${port}/`));

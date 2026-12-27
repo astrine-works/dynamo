@@ -35,7 +35,8 @@ Each folder is its own project: `cd examples/react && npm install && npm run dev
 
 ## Servers
 
-Run with `node examples/<file>` (port 8080, or `PORT`).
+Run with `node examples/<file>` (port 8080, or `PORT`). They listen for this machine only: set
+`HOST=0.0.0.0` to let others in.
 
 | File | What it shows |
 |---|---|

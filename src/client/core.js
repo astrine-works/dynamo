@@ -39,6 +39,9 @@ export function realm(win) {
 	// the partitioned localStorage/sessionStorage wrappers (storage.js), shared
 	// for the same reason: any realm's Storage.prototype is called on any's
 	let areas;
+	// the blob: documents made from the pages' own (dom.js), shared too: one
+	// realm's click navigates another's frame
+	let made;
 	for (const other of ['parent', 'opener']) {
 		try {
 			const w = win[other];
@@ -47,12 +50,14 @@ export function realm(win) {
 				disguised = theirs.disguised;
 				decorated = theirs.decorated;
 				proxied = theirs.proxied;
-				areas = w[KEY].h.areas;
+				areas = theirs.areas;
+				made = theirs.made;
 			}
 		} catch {}
 	}
 	disguised ??= new WeakMap();
 	areas ??= new WeakMap();
+	made ??= new Set();
 	// The runtime's own script, as its stack frames name it. Natively nothing
 	// stands between a page and a native function: a page that makes one throw
 	// reads the error's stack to see whether something does.
@@ -70,6 +75,7 @@ export function realm(win) {
 		decorated,
 		proxied,
 		areas,
+		made,
 		/** a blob: worker's runtime is the first lines of the worker's script: how many */
 		lines: Infinity,
 		/** whether a frame, or a script name, is the runtime's */

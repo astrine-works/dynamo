@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import { dynamo } from '../server/index.js';
 
 const port = Number(process.argv[2] || process.env.PORT || 8080);
+// (this machine only: anyone who reaches an open proxy can use it)
+const host = process.env.HOST || '127.0.0.1';
 const dy = dynamo({ allowPrivate: !!process.env.DY_ALLOW_PRIVATE, watch: true, impersonate: process.env.DY_IMPERSONATE !== '0' });
 const page = new URL('./index.html', import.meta.url);
 
@@ -17,4 +19,4 @@ createServer((req, res) => {
 	res.writeHead(404).end('not found');
 })
 	.on('upgrade', (req, socket, head) => dy.upgrade(req, socket, head) || socket.destroy())
-	.listen(port, () => console.log(`dynamo demo on http://localhost:${port}/`));
+	.listen(port, host, () => console.log(`dynamo demo on http://localhost:${port}/`));

@@ -110,6 +110,53 @@ test('turn: allocate, permission, and data both ways through the relay', async (
 	turn.close();
 });
 
+test('turn: a client’s share holds however fast it asks, and is given back', async () => {
+	const turn = await startTurn({ port: 0, bindHost: '127.0.0.1', isPrivate: loopback, allowPrivate: true });
+	cleanup.push(() => turn.close());
+	const creds = turn.credentials('127.0.0.1');
+	const key = createHash('md5').update(`${creds.username}:${wire.REALM}:${creds.credential}`).digest();
+	const ask = async (n) => {
+		const clients = Array.from({ length: n }, client);
+		const nonces = await Promise.all(
+			clients.map(async (c) => {
+				c.send(message(M.ALLOCATE | C.REQ, randomBytes(12), []), turn.port);
+				return attrOf(parse(await c.next()), A.NONCE);
+			}),
+		);
+		// all at once: no relay socket is open yet when the last one asks
+		const types = clients.map((c, i) => {
+			c.send(signed(M.ALLOCATE | C.REQ, randomBytes(12), [attr(A.REQUESTED_TRANSPORT, Buffer.from([17, 0, 0, 0])), attr(A.USERNAME, Buffer.from(creds.username)), attr(A.REALM, Buffer.from(wire.REALM)), attr(A.NONCE, nonces[i])], key), turn.port);
+			return c.next().then((b) => parse(b).type);
+		});
+		const got = (await Promise.all(types)).map((t) => t === (M.ALLOCATE | C.OK));
+		return clients.filter((_, i) => got[i]);
+	};
+	const held = await ask(20);
+	assert.equal(held.length, 8);
+	for (const c of held) await request(c, turn.port, creds, M.REFRESH, [attr(A.LIFETIME, u32(0))]);
+	assert.equal((await ask(20)).length, 8);
+	turn.close();
+});
+
+test('turn: on this machine only another relay is a peer', async () => {
+	// (loopback stands in for the machine's public address)
+	const turn = await startTurn({ port: 0, bindHost: '127.0.0.1', isPrivate: () => false, isOwn: loopback });
+	cleanup.push(() => turn.close());
+	const creds = turn.credentials('127.0.0.1');
+	const [a, b, service] = [client(), client(), client()];
+	const relayed = [];
+	for (const c of [a, b]) relayed.push(unxorAddr(attrOf((await request(c, turn.port, creds, M.ALLOCATE, [attr(A.REQUESTED_TRANSPORT, Buffer.from([17, 0, 0, 0]))])).res, A.XOR_RELAYED)));
+	const to = (c, port, text) => c.send(message(M.SEND | C.IND, randomBytes(12), [attr(A.XOR_PEER, xorAddr('127.0.0.1', port)), attr(A.DATA, Buffer.from(text))]), turn.port);
+	for (const c of [a, b]) assert.equal((await request(c, turn.port, creds, M.CREATE_PERMISSION, [attr(A.XOR_PEER, xorAddr('127.0.0.1', 0))])).res.type, M.CREATE_PERMISSION | C.OK);
+	to(a, service.s.address().port, 'psst');
+	await assert.rejects(service.next(300), /timeout/);
+	const bind = await request(a, turn.port, creds, M.CHANNEL_BIND, [attr(A.CHANNEL_NUMBER, Buffer.from([0x40, 0x01, 0, 0])), attr(A.XOR_PEER, xorAddr('127.0.0.1', service.s.address().port))]);
+	assert.equal(bind.code(), 403);
+	to(a, relayed[1].port, 'hello');
+	assert.equal(attrOf(parse(await b.next()), A.DATA).toString(), 'hello');
+	turn.close();
+});
+
 test('turn: private and loopback peers are refused unless allowed; bad credentials fail', async () => {
 	const turn = await startTurn({ port: 0, bindHost: '127.0.0.1', isPrivate: loopback, allowPrivate: false });
 	cleanup.push(() => turn.close());

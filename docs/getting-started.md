@@ -27,10 +27,11 @@ npm run demo      # http://localhost:8080/
 
 The demo is a small browser UI around the whole engine. `demo/server.js` takes a port as its first
 argument (or `PORT`). Open it with `?client=libcurl` to use [libcurl.js](transports.md#libcurljs)
-instead of Epoxy. It also reads two environment variables:
+instead of Epoxy. It also reads these environment variables:
 
 | Variable | Effect |
 |---|---|
+| `HOST=0.0.0.0` | listen on every interface, not only for this machine. It is an open proxy: mind who can reach it |
 | `DY_ALLOW_PRIVATE=1` | let pages reach localhost and your LAN |
 | `DY_IMPERSONATE=0` | do not use curl-impersonate even if it is installed |
 

@@ -68,6 +68,16 @@ test('an empty query or fragment is part of the URL', () => {
 		assert.equal(rw.nav(value, 'https://ex.com/', 'a'), want);
 });
 
+test('a page can not name the rest of the proxy’s origin', () => {
+	const rw = createRewriter(codec);
+	const want = { a: '/dynamo/~/https:ex.com/admin?x', b: 'http://localhost:8080/dynamo/~/https:ex.com/admin?x' };
+	for (const v of ['/dynamo/~/../../admin?x', '/dynamo/~/%2e%2e/%2E./admin?x', '/dynamo/~/..\\..\\admin?x']) assert.equal(rw.nav(v, 'https://ex.com/d/', 'form'), want.a, v);
+	for (const v of ['http://localhost:8080/admin?x', 'HTTP://LocalHost:8080/admin?x', 'http://localhost:8080\\dynamo/../admin?x']) assert.equal(rw.nav(v, 'https://ex.com/d/', 'form'), want.b, v);
+	assert.equal(rw.nav('//localhost:8080/dynamo/~/../../admin?x', 'https://ex.com/d/', 'form'), '//localhost:8080/dynamo/~/https:ex.com/admin?x');
+	// what is proxied already stays
+	for (const v of ['/dynamo/~/https:a.com/b', 'http://localhost:8080/dynamo/~/https:a.com/b', '//localhost:8080/dynamo/~/https:a.com/b']) assert.equal(rw.nav(v, 'https://ex.com/', 'a'), null, v);
+});
+
 test('a token prefix covers every origin that begins so', () => {
 	for (const kind of ['plain', 'xor']) {
 		const c = createCodec({ prefix: '/p/', origin: 'http://h', codec: kind });

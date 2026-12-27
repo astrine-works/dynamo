@@ -31,7 +31,9 @@ const dy = dynamo({
 |---|---|---|
 | [`base`](#base) | `'/dynamo/'` | URL directory everything is served under. |
 | [`filter`](#access-control) | allow all | `(url, req) => boolean`; return `false` to refuse a destination. |
-| [`allowPrivate`](#private-addresses) | `false` | Allow loopback, private and link-local destinations. |
+| [`allowPrivate`](#private-addresses) | `false` | Allow loopback, private and link-local destinations, and the machine's own addresses. |
+| [`origins`](#websockets-from-other-origins) | `[]` | Other origins whose pages may open WebSockets here. |
+| `maxBody` | 256 MB | Largest request body, in bytes. Bodies are held in memory. |
 | `timeout` | `30000` | Upstream connect/response timeout, in ms. |
 | [`impersonate`](transports.md#tls-fingerprints) | `true` | Use curl-impersonate, when installed, so HTTPS requests look like the visitor's browser. |
 | `impersonateProfiles` | from `PATH` | `{ firefox: [[133, '/path/curl_firefox133']], chrome: [...] }`, oldest first. |
@@ -88,16 +90,38 @@ What `filter` receives depends on the route:
 | Relay, multiplexed relay, WebSockets | the full URL | the incoming request |
 | Conduit (Wisp), the default transport | `tcp://host:port` | **not passed** |
 
+Host names arrive in lower case and without a trailing dot, and addresses in their usual form. The
+answer has to come at once: a filter that returns a promise, or throws, refuses the destination.
+
 Under conduit the TLS connection belongs to the browser, so the server only ever learns the host and
 port. Write filters that decide on `url.hostname`, do not assume `req` is there, and if you need
 per-user or per-path rules, use `transport: 'auto'` or authenticate in front.
 
+### WebSockets from other origins
+
+Browsers let any page open a WebSocket to any server, so dynamo answers only those whose `Origin` is
+its own host. If you use one server's Wisp endpoint from another site's page, name that site:
+
+```js
+const dy = dynamo({ origins: ['https://app.example.com'] });
+```
+
+Behind a reverse proxy, `Host` or `X-Forwarded-Host` has to carry the name visitors use.
+
 ## Private addresses
 
 Unless `allowPrivate` is set, dynamo refuses to connect to loopback, private and link-local
-addresses, on every route, checking the **resolved** address (so a public name that points at
+addresses, and to the machine's own public ones (such a connection would pass inside your firewall),
+on every route, checking the **resolved** address (so a public name that points at
 `127.0.0.1` is refused too). This is what stops visitors from reaching your database, your router or
 a cloud metadata service through the proxy. Leave it off outside local development.
+
+A site hosted on the same machine as dynamo is therefore not reachable through it when its name
+resolves to an address of that machine. Other machines on your network with public addresses (IPv6,
+often) are not recognised as yours: keep those behind their own firewall.
+
+Ports that browsers refuse to connect to (25, 6667 and [the rest of the
+list](https://fetch.spec.whatwg.org/#port-blocking)) are refused in any case.
 
 ## Routes
 

@@ -291,7 +291,7 @@ export function installMisc(env) {
 	if (NP) {
 		method(h, NP, 'navigate', function (n, url, opts) {
 			const u = env.resolve(String(url));
-			return n.call(this, u.protocol.startsWith('http') ? codec.encode(u) : u.href, opts);
+			return n.call(this, u.protocol.startsWith('http') ? codec.encode(u) : env.blobDocument(u.href), opts);
 		});
 	}
 	const HCE = win.HashChangeEvent?.prototype;
@@ -323,6 +323,14 @@ export function installMisc(env) {
 			let real;
 			try {
 				const u = new URL(dest);
+				if (u.protocol === 'blob:') {
+					// (not one the runtime can live in as it is)
+					const doc = env.blobDocument(dest);
+					if (doc === dest || e.downloadRequest !== null) return;
+					e.preventDefault();
+					env.nativeLocation.replace(doc);
+					return;
+				}
 				if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
 				if (u.origin === env.nativeOrigin) {
 					if (u.pathname.startsWith(env.base)) return; // ours

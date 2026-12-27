@@ -99,16 +99,21 @@ const STATUS = /^HTTP\/[\d.]+\s+(\d{3})\s*(.*)$/;
 const DECODED = new Set(['gzip', 'x-gzip', 'deflate', 'br', 'zstd']);
 const decodedByCurl = (encoding) => encoding.split(',').every((e) => DECODED.has(e.trim().toLowerCase()));
 
+// the most of a response's head that is held while its end is waited for
+const MAX_HEAD = 1 << 20;
+
 /**
  * @param {object} o
  * @param {(host: string, opts: object, cb: Function) => void} o.lookup  the relay's own (it refuses private addresses)
  * @param {number} o.timeout  ms until the response starts
  * @param {number} [o.concurrency]  curl processes still waiting for their response, at once
+ * @param {number} [o.processes]  curl processes in all, those with a response under way too: beyond it the plain upstream answers
  * @param {Record<string, [number, string][]>} [o.profiles]
  */
-export function createImpersonating({ lookup, timeout, concurrency = 24, profiles = findProfiles() }) {
+export function createImpersonating({ lookup, timeout, concurrency = 24, processes = 256, profiles = findProfiles() }) {
 	const available = Object.values(profiles).some((l) => l.length);
 	let running = 0;
+	let alive = 0;
 	const queue = [];
 	const slot = (fn) => {
 		const go = () => {
@@ -169,10 +174,11 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 			const args = ['-sS', '-N', '-g', '--path-as-is', '--connect-timeout', String(Math.max(1, Math.ceil(timeout / 1000))), '-i'];
 			if (!isIP(host)) {
 				// the relay's own lookup decides what a name may resolve to, and
-				// curl connects to exactly that
+				// curl connects to exactly that, whatever the name. (--resolve
+				// goes by name, and takes a leading - or + for an order of its
+				// own: curl would look -a.example.com up again by itself)
 				const addr = await addressOf(host);
-				const port = url.port || (url.protocol === 'https:' ? '443' : '80');
-				args.push('--resolve', `${host}:${port}:${addr.includes(':') ? `[${addr}]` : addr}`);
+				args.push('--connect-to', `::${addr.includes(':') ? `[${addr}]` : addr}:`);
 			}
 			if (method === 'HEAD') args.push('-I');
 			else if (method !== 'GET') args.push('-X', method);
@@ -204,12 +210,15 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 
 			if (destroyed) return release();
 			proc = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+			alive++;
 			const timer = setTimeout(() => fail(new Error('upstream timeout')), timeout);
 			let err = '';
 			proc.stderr.on('data', (d) => (err += d));
 			proc.stdin.on('error', () => {});
 			proc.stdin.end(sends ? body : undefined);
 			proc.on('error', (e) => {
+				// (never started: it will not close either)
+				if (proc.pid === undefined) alive--;
 				clearTimeout(timer);
 				fail(e);
 			});
@@ -220,7 +229,10 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 				head = Buffer.concat([head, chunk]);
 				for (;;) {
 					const end = head.indexOf('\r\n\r\n');
-					if (end === -1) return;
+					if (end === -1) {
+						if (head.length > MAX_HEAD) fail(new Error('impersonate: response head too large'));
+						return;
+					}
 					const lines = head.subarray(0, end).toString('latin1').split('\r\n');
 					head = head.subarray(end + 4);
 					const status = STATUS.exec(lines[0]);
@@ -260,6 +272,7 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 			};
 			proc.stdout.on('data', onData);
 			proc.on('close', (code) => {
+				if (proc.pid !== undefined) alive--;
 				clearTimeout(timer);
 				release();
 				if (destroyed) return;
@@ -310,7 +323,7 @@ export function createImpersonating({ lookup, timeout, concurrency = 24, profile
 		request,
 		/** a request through the profile matching `headers['user-agent']`, or null when curl cannot make it */
 		for(url, method, headers) {
-			if (url.protocol !== 'https:' || !Object.values(headers).every((v) => argvSafe(String(v)))) return null;
+			if (url.protocol !== 'https:' || alive >= processes || !Object.values(headers).every((v) => argvSafe(String(v)))) return null;
 			const bin = pickProfile(profiles, headers['user-agent']);
 			return bin ? request(bin, url, method, headers) : null;
 		},

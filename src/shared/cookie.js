@@ -128,6 +128,8 @@ export class CookieJar {
 		}
 		if (!name && !value) return false;
 		if (/[\x00-\x08\x0a-\x1f\x7f]/.test(name + value)) return false;
+		// (sent, it would read as the cookie its value names)
+		if (!name && /^__(?:secure|host)-/i.test(value)) return false;
 		if (longer(name + value, MAX_PAIR)) return false;
 		const now = Date.now();
 		let expires = null;
@@ -198,15 +200,17 @@ export class CookieJar {
 		if (httpOnly && !http) return false;
 		// a cross-site context may only set SameSite=None cookies
 		if (opts.sameSiteContext === 'none' && sameSite !== 'none') return false;
-		if (name.startsWith('__Secure-') && !secure) return false;
-		if (name.startsWith('__Host-') && (!secure || !hostOnly || path !== '/')) return false;
+		// (in any case: some servers read the names so)
+		if (/^__secure-/i.test(name) && !secure) return false;
+		if (/^__host-/i.test(name) && (!secure || !hostOnly || path !== '/')) return false;
+		// a non-secure origin may not put a cookie in the place of a Secure one,
+		// under another domain or path either
+		if (!secureUrl)
+			for (const c of this.map.values())
+				if (c.secure && c.name === name && (domainMatch(c.domain, domain) || domainMatch(domain, c.domain)) && pathMatch(path, c.path) && !(c.expires !== null && c.expires <= now)) return false;
 		const key = `${domain};${path};${name}`;
 		const old = this.map.get(key);
-		if (old) {
-			if (old.httpOnly && !http) return false;
-			// a non-secure origin may not overwrite a Secure cookie
-			if (old.secure && !secureUrl) return false;
-		}
+		if (old?.httpOnly && !http) return false;
 		if (expires !== null && expires <= now) {
 			if (old) {
 				this.map.delete(key);

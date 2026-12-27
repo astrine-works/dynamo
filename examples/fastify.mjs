@@ -13,4 +13,4 @@ const app = Fastify({
 });
 
 app.get('/', (req, reply) => reply.type('text/html').send(page()));
-await app.listen({ port: Number(process.env.PORT || 8080) });
+await app.listen({ port: Number(process.env.PORT || 8080), host: process.env.HOST || '127.0.0.1' });

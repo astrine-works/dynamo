@@ -23,8 +23,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import { request as httpRequest, Agent as HttpAgent } from 'node:http';
 import { request as httpsRequest, Agent as HttpsAgent } from 'node:https';
-import dns from 'node:dns';
-import { BlockList, isIP } from 'node:net';
+import { isIP } from 'node:net';
 import zlib, { brotliCompress, brotliCompressSync, brotliDecompress, gunzip, gzip, gzipSync, inflate, constants as zc } from 'node:zlib';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -33,15 +32,15 @@ import { join, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { site } from '../src/shared/cookie.js';
 import { createCodec } from '../src/shared/url.js';
-import { createRewriter } from '../src/shared/rewrite.js';
-import { readScript, readStyle } from '../src/shared/charset.js';
-import { css } from '../src/shared/html.js';
+import { createGuard, isOwn, isPrivate } from './guard.js';
 import { acceptWebSocket, serveMux } from './mux.js';
+import { createRewriting } from './rewriting.js';
 import { createUpstream, requestPath, MAX_HEADER_SIZE } from './upstream.js';
 import { createImpersonating } from './impersonate.js';
 import { serveWisp } from './wisp.js';
 import { startTurn } from './turn.js';
 
+export { isPrivate };
 export const distPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
 
 const HOP = new Set([
@@ -84,10 +83,19 @@ const PASS = new Set([
 	'content-language',
 	'pragma',
 ]);
+// the most of a response that is rewritten here, compressed or not: a few KB
+// can decompress to more than there is memory
+const MAX_REWRITE = 32 << 20;
 // (async: these run in libuv's thread pool, off the event loop)
-const DECODE = { gzip: promisify(gunzip), br: promisify(brotliDecompress), deflate: promisify(inflate) };
+const DECODE = { __proto__: null, gzip: gunzip, br: brotliDecompress, deflate: inflate };
 // (Node 22.15 on; a named import of it would fail to load before that)
-if (zlib.zstdDecompress) DECODE.zstd = promisify(zlib.zstdDecompress);
+if (zlib.zstdDecompress) DECODE.zstd = zlib.zstdDecompress;
+const decode = (coding, body) => promisify(DECODE[coding])(body, { maxOutputLength: MAX_REWRITE });
+// request bodies are held whole before they go on
+const MAX_BODY = 256 << 20;
+// tickets for WebSockets: how many are held, and how large one may be
+const MAX_TICKETS = 1024;
+const MAX_TICKET = 256 << 10;
 // for what is compressed while its request waits: fast levels
 const ENCODE = {
 	br: (body) => promisify(brotliCompress)(body, { params: { [zc.BROTLI_PARAM_QUALITY]: 4 } }),
@@ -113,59 +121,6 @@ const MIME = {
 	'.css': 'text/css',
 	'.wasm': 'application/wasm',
 };
-
-// Everything that is not public unicast. A BlockList holds IPv4 rules against
-// IPv4-mapped IPv6 too, however it is written. Each IPv4 range is listed again
-// under NAT64's prefix: a DNS64 network resolves every IPv4-only site into
-// that prefix, so it cannot be refused whole.
-const PRIVATE = new BlockList();
-for (const [net, bits] of [
-	['0.0.0.0', 8],
-	['10.0.0.0', 8],
-	['100.64.0.0', 10], // carrier-grade NAT
-	['127.0.0.0', 8],
-	['169.254.0.0', 16],
-	['172.16.0.0', 12],
-	['192.0.0.0', 24],
-	['192.0.2.0', 24], // documentation
-	['192.88.99.0', 24], // 6to4 anycast
-	['192.168.0.0', 16],
-	['198.18.0.0', 15], // benchmarking
-	['198.51.100.0', 24],
-	['203.0.113.0', 24],
-	['224.0.0.0', 3], // multicast, reserved, broadcast
-]) {
-	PRIVATE.addSubnet(net, bits, 'ipv4');
-	PRIVATE.addSubnet(`64:ff9b::${net}`, 96 + bits, 'ipv6');
-}
-for (const [net, bits] of [
-	['::', 96], // unspecified, loopback, IPv4-compatible
-	['::ffff:0:0:0', 96], // IPv4-translated
-	['64:ff9b:1::', 48], // local-use NAT64
-	['100::', 64], // discard
-	['2001::', 23], // IETF protocols, Teredo among them
-	['2001:db8::', 32],
-	['2002::', 16], // 6to4: an IPv4 address in disguise
-	['3fff::', 20],
-	['5f00::', 16],
-	['fc00::', 7],
-	['fe80::', 10],
-	['fec0::', 10],
-	['ff00::', 8],
-])
-	PRIVATE.addSubnet(net, bits, 'ipv6');
-
-/** is this address one a page may not reach? (true for what is no address) */
-export function isPrivate(ip) {
-	const family = isIP(ip);
-	return !family || PRIVATE.check(ip.split('%', 1)[0], family === 6 ? 'ipv6' : 'ipv4');
-}
-
-/** a URL naming a private address outright: no DNS lookup will see it */
-function privateLiteral(url) {
-	const host = url.hostname.replace(/^\[|\]$/g, '');
-	return isIP(host) !== 0 && isPrivate(host);
-}
 
 const TOKEN = /^[\w!#$%&'*+.^`|~-]+$/;
 
@@ -207,16 +162,23 @@ const UNSANDBOXED = /^(?:(?:text|application)\/(?:x-)?(?:java|ecma)script|applic
  *   fingerprint of the requesting browser, through curl-impersonate (on by
  *   default where its curl_firefoxNN / curl_chromeNN commands are in PATH)
  * @param {(url: URL, req: import('node:http').IncomingMessage) => boolean} [opts.filter]
- *   return false to refuse a destination
+ *   return false to refuse a destination (at once: a promise refuses it)
+ * @param {string[]} [opts.origins] other origins whose pages may open WebSockets here ('https://app.example.com'): a page of the server's own always may
+ * @param {number} [opts.maxBody] bytes a request body may have (256 MB): it is held in memory
  */
 export function dynamo(opts = {}) {
 	const base = opts.base ?? '/dynamo/';
 	const allowPrivate = !!opts.allowPrivate;
 	/** the TURN server, started by the first page that wants WebRTC */
 	let turnStart = null;
-	const turn = () => (turnStart ??= opts.turn === false ? Promise.resolve(null) : startTurn({ ...opts.turn, isPrivate, allowPrivate }).catch(() => null));
+	const turn = () => (turnStart ??= opts.turn === false ? Promise.resolve(null) : startTurn({ ...opts.turn, isPrivate, isOwn, allowPrivate }).catch(() => null));
 	const dist = opts.dist ?? distPath;
 	const timeout = opts.timeout ?? 30000;
+	const maxBody = opts.maxBody ?? MAX_BODY;
+	const origins = new Set(opts.origins);
+	const guard = createGuard({ allowPrivate, filter: opts.filter });
+	const { lookup } = guard;
+	const rewriting = createRewriting();
 	const prefix = `${base}~/`;
 	const codecs = new Map();
 	const codecFor = (codec) => {
@@ -225,17 +187,6 @@ export function dynamo(opts = {}) {
 		return c;
 	};
 	const agentOpts = { keepAlive: true, maxSockets: 256, keepAliveMsecs: 15000, scheduling: 'lifo' };
-	const lookup = (host, o, cb) =>
-		dns.lookup(host, o, (err, addr, family) => {
-			if (err) return cb(err);
-			const list = Array.isArray(addr) ? addr : [{ address: addr, family }];
-			if (!allowPrivate && list.some((x) => isPrivate(x.address))) {
-				const e = new Error(`refusing private address for ${host}`);
-				e.code = 'EDYPRIVATE';
-				return cb(e);
-			}
-			cb(null, addr, family);
-		});
 	const http = new HttpAgent({ ...agentOpts, lookup });
 	// these connections speak HTTP/1.1, and say so in the TLS handshake
 	const https = new HttpsAgent({ ...agentOpts, lookup, ALPNProtocols: ['http/1.1'] });
@@ -369,52 +320,37 @@ export function dynamo(opts = {}) {
 	// requests, so no runtime can stand guard in them. Its URLs are rewritten
 	// here, and nothing in it may run or load from anywhere but the proxy.
 	const INERT_CSP = "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline' data:; script-src 'none'";
-	function inertDocument(r, res, url, type, headers) {
-		let decoder;
-		try {
-			decoder = new TextDecoder(/;\s*charset=["']?([^;"'\s]+)/i.exec(type)?.[1] ?? 'utf-8');
-		} catch {
-			decoder = new TextDecoder();
-		}
-		const rw = createRewriter(codecFor('plain'), { full: true });
-		const doc = rw.document(url.href, { inject: '', full: true, xml: /xml/i.test(type) });
-		// (URLs come out on the codec's stand-in origin: path form is the proxy's)
-		const put = (s) => s && res.write(s.replace(/(?:http:)?\/\/dynamo\.invalid(?=\/)/g, ''));
-		delete headers['content-length'];
-		headers['content-type'] = `${type.split(';', 1)[0]}; charset=utf-8`;
-		headers['content-security-policy'] = INERT_CSP;
-		try {
-			res.writeHead(r.statusCode, headers);
-		} catch {
-			r.resume();
-			return fail(res, 502, 'bad upstream headers');
-		}
-		r.on('data', (chunk) => put(doc.write(decoder.decode(chunk, { stream: true }))));
-		r.on('end', () => {
-			put(doc.write(decoder.decode()) + doc.end());
-			res.end();
+
+	/**
+	 * a response for a context no worker controls, rewritten as the worker would
+	 * have: a script, a stylesheet or (inert) a document
+	 */
+	function rewritten(up, r, res, url, codec, kind, headers) {
+		const chunks = [];
+		let size = 0;
+		r.on('data', (c) => {
+			if (size > MAX_REWRITE) return;
+			chunks.push(c);
+			if ((size += c.length) <= MAX_REWRITE) return;
+			chunks.length = 0;
+			res.once('finish', () => up.destroy());
+			fail(res, 502, 'too large to rewrite');
 		});
 		r.on('error', () => res.destroy());
-	}
-
-	/** a script or stylesheet for a context no worker controls, rewritten as the worker would have */
-	function rewritten(r, res, url, codec, dest, headers) {
-		const chunks = [];
-		r.on('data', (c) => chunks.push(c));
-		r.on('error', () => res.destroy());
 		r.on('end', async () => {
+			if (size > MAX_REWRITE || res.destroyed) return;
 			let body = Buffer.concat(chunks);
 			let encoding = null;
 			try {
 				// (identity was asked for; not every server listens)
 				const coding = (r.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
-				if (coding !== 'identity') body = await DECODE[coding](body);
-				const rw = createRewriter(codecFor(codec), { full: true });
+				if (coding !== 'identity') body = await decode(coding, body);
 				const type = headers['content-type'] ?? '';
-				const source = dest === 'style' ? readStyle(body, type) : readScript(body, type);
-				const out = dest === 'style' ? css(source.text, (u) => rw.nav(u, url.href, 'sub'), (sel) => rw.select(sel, url.href)) : rw.js(source.text, url.href);
-				// (URLs come out on the codec's stand-in origin: path form is the proxy's)
-				body = source.write(out.replace(/(?:http:)?\/\/dynamo\.invalid(?=\/)/g, '')) ?? body;
+				body = await rewriting.rewrite({ kind, body, type, url: url.href, prefix, codec });
+				if (kind === 'document') {
+					headers['content-type'] = `${type.split(';', 1)[0]}; charset=utf-8`;
+					headers['content-security-policy'] = INERT_CSP;
+				}
 				encoding = body.length > 512 ? pickCoding(String(res.req.headers['accept-encoding'] ?? '')) : null;
 				if (encoding) body = await ENCODE[encoding](body);
 			} catch {
@@ -439,6 +375,8 @@ export function dynamo(opts = {}) {
 		const direct = uncontrolled !== null;
 		// what such a context runs or applies has to be rewritten here
 		const source = direct && /^(?:script|style)$/.test(req.headers['sec-fetch-dest']) ? req.headers['sec-fetch-dest'] : null;
+		const sends = req.method !== 'GET' && req.method !== 'HEAD';
+		if (sends && Number(req.headers['content-length']) > maxBody) return fail(res, 413, 'request body too large');
 		let url;
 		try {
 			url = new URL(target);
@@ -446,8 +384,8 @@ export function dynamo(opts = {}) {
 			return fail(res, 400, 'bad url');
 		}
 		if (url.protocol !== 'http:' && url.protocol !== 'https:') return fail(res, 400, 'bad scheme');
-		if (opts.filter && opts.filter(url, req) === false) return fail(res, 403, 'refused');
-		if (!allowPrivate && privateLiteral(url)) return fail(res, 403, 'refusing private address');
+		const refusal = guard.refusal(url, req);
+		if (refusal) return fail(res, 403, refusal);
 
 		const headers = {};
 		if (direct) {
@@ -472,7 +410,7 @@ export function dynamo(opts = {}) {
 		const browserConditional = !!(req.headers['if-none-match'] || req.headers['if-modified-since']);
 		if (req.headers['if-none-match']) headers['if-none-match'] = req.headers['if-none-match'];
 		if (req.headers['if-modified-since']) headers['if-modified-since'] = req.headers['if-modified-since'];
-		if (req.headers['content-length'] && req.method !== 'GET' && req.method !== 'HEAD') headers['content-length'] = req.headers['content-length'];
+		if (req.headers['content-length'] && sends) headers['content-length'] = req.headers['content-length'];
 		if (req.headers['content-type'] && !headers['content-type']) headers['content-type'] = req.headers['content-type'];
 		headers.host = url.host;
 
@@ -526,8 +464,8 @@ export function dynamo(opts = {}) {
 			// opaque origin. (A 304 leaves the cached response's headers alone.)
 			if (status !== 304 && !(direct && UNSANDBOXED.test(out['content-type'] ?? ''))) out['content-security-policy'] = 'sandbox';
 			const type = r.headers['content-type'] ?? '';
-			if (inert && code === 200 && req.method === 'GET' && /(?:html|xml)/i.test(type)) return inertDocument(r, res, url, type, out);
-			if (source && code === 200 && req.method === 'GET') return rewritten(r, res, url, uncontrolled, source, out);
+			if (inert && code === 200 && req.method === 'GET' && /(?:html|xml)/i.test(type)) return rewritten(up, r, res, url, 'plain', 'document', out);
+			if (source && code === 200 && req.method === 'GET') return rewritten(up, r, res, url, uncontrolled, source, out);
 			// a HEAD's or a 204/304's body is empty; keep content-length honest
 			try {
 				res.writeHead(code, out);
@@ -538,10 +476,15 @@ export function dynamo(opts = {}) {
 			r.on('error', () => res.destroy());
 		});
 		// (bodies are small enough to hand over whole, which HTTP/2 prefers)
-		if (req.method === 'GET' || req.method === 'HEAD') up.end();
+		if (!sends) up.end();
 		else {
 			const chunks = [];
-			req.on('data', (c) => chunks.push(c));
+			let size = 0;
+			req.on('data', (c) => {
+				chunks.push(c);
+				// (one that did not say how long it is)
+				if ((size += c.length) > maxBody) req.destroy();
+			});
 			req.on('end', () => up.end(Buffer.concat(chunks)));
 		}
 		res.on('close', () => {
@@ -558,8 +501,8 @@ export function dynamo(opts = {}) {
 			return out.error('bad url');
 		}
 		if (url.protocol !== 'http:' && url.protocol !== 'https:') return out.error('bad scheme');
-		if (opts.filter && opts.filter(url, req) === false) return out.error('refused');
-		if (!allowPrivate && privateLiteral(url)) return out.error('refusing private address');
+		const refusal = guard.refusal(url, req);
+		if (refusal) return out.error(refusal);
 		const method = meta.m || 'GET';
 		const list = headerList(meta.h || []);
 		if (!list || typeof method !== 'string' || !TOKEN.test(method) || method.toUpperCase() === 'CONNECT') return out.error('bad request');
@@ -601,17 +544,30 @@ export function dynamo(opts = {}) {
 			return socket.destroy();
 		}
 		if (url.protocol !== 'ws:' && url.protocol !== 'wss:') return socket.destroy();
-		if (opts.filter && opts.filter(url, req) === false) return socket.destroy();
-		if (!allowPrivate && privateLiteral(url)) return socket.destroy();
+		if (guard.refusal(url, req)) return socket.destroy();
 		if (!req.headers['sec-websocket-key']) return socket.destroy();
 		const secure = url.protocol === 'wss:';
+		// read from now on, or its end would go unseen until the site answers. (A
+		// browser says nothing before that)
+		const early = head?.length ? [head] : [];
+		let size = 0;
+		const hold = (chunk) => {
+			early.push(chunk);
+			if ((size += chunk.length) > 65536) socket.destroy();
+		};
+		const left = () => socket.destroy();
+		socket.on('data', hold).on('end', left);
+		const release = () => {
+			socket.off('data', hold).off('end', left);
+			return early;
+		};
 		const connect = (grant) => {
 			if (socket.destroyed) return;
 			// the cookies are for the URL the worker named, sent with the origin
 			// it found the page to have
 			const granted = grant?.url === params.get('u') ? grant : null;
 			const origin = String(granted?.origin || (params.get('o') ?? ''));
-			splice(url, secure, wsHeaders(req, url, origin, String(granted?.cookie || '')), socket, head);
+			splice(url, secure, wsHeaders(req, url, origin, String(granted?.cookie || '')), socket, release);
 		};
 		const ticket = params.get('t');
 		if (ticket) redeem(ticket, connect);
@@ -649,12 +605,13 @@ export function dynamo(opts = {}) {
 	// POSTed to <base>wt) and the upgrade naming it arrive in either order
 	const tickets = new Map(); // ticket -> the worker's word, or the upgrade waiting for it
 	function hold(ticket, value) {
+		if (tickets.size >= MAX_TICKETS) return;
 		tickets.set(ticket, value);
 		setTimeout(() => tickets.get(ticket) === value && tickets.delete(ticket), 30e3).unref();
 	}
 	function grantTicket(grant) {
 		const held = tickets.get(grant.t);
-		if (typeof held !== 'function') return hold(grant.t, grant);
+		if (typeof held !== 'function') return hold(grant.t, { url: grant.url, cookie: grant.cookie, origin: grant.origin });
 		tickets.delete(grant.t);
 		held(grant);
 	}
@@ -664,6 +621,7 @@ export function dynamo(opts = {}) {
 			tickets.delete(ticket);
 			return use(held);
 		}
+		if (tickets.size >= MAX_TICKETS) return use(null);
 		// (no word: the socket goes without cookies)
 		const late = setTimeout(() => {
 			tickets.delete(ticket);
@@ -679,7 +637,7 @@ export function dynamo(opts = {}) {
 		let size = 0;
 		req.on('data', (c) => {
 			chunks.push(c);
-			if ((size += c.length) > 1 << 20) req.destroy();
+			if ((size += c.length) > MAX_TICKET) req.destroy();
 		});
 		req.on('end', () => {
 			try {
@@ -690,7 +648,8 @@ export function dynamo(opts = {}) {
 		});
 	}
 
-	function splice(url, secure, headers, socket, head) {
+	/** `release`: gives back what the socket was read of, and its reading */
+	function splice(url, secure, headers, socket, release) {
 		const up = (secure ? httpsRequest : httpRequest)({
 			host: url.hostname.replace(/^\[|\]$/g, ''),
 			port: url.port || (secure ? 443 : 80),
@@ -706,6 +665,8 @@ export function dynamo(opts = {}) {
 		});
 		up.on('timeout', () => up.destroy());
 		up.on('error', () => socket.destroy());
+		// (the page may leave before the site answers)
+		socket.on('close', () => up.destroy());
 		up.on('response', (r) => {
 			socket.end(`HTTP/1.1 ${r.statusCode} ${r.statusMessage}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
 			r.resume();
@@ -719,7 +680,7 @@ export function dynamo(opts = {}) {
 			}
 			socket.write(`${lines}\r\n`);
 			if (upHead?.length) socket.write(upHead);
-			if (head?.length) upSocket.write(head);
+			for (const chunk of release()) upSocket.write(chunk);
 			// `timeout` was for the handshake: a socket may sit quiet
 			upSocket.setTimeout(0);
 			upSocket.setNoDelay(true);
@@ -736,6 +697,27 @@ export function dynamo(opts = {}) {
 			socket.on('close', done);
 		});
 		up.end();
+	}
+
+	/**
+	 * Is this WebSocket another site's page's? No same-origin policy keeps one
+	 * from opening it, with the visitor's cookies and from inside their network.
+	 * Browsers write these headers themselves; what sends no Origin is no page.
+	 */
+	function foreign(req) {
+		const { origin, host = '', 'x-forwarded-host': forwarded = '' } = req.headers;
+		if (origin === undefined || req.headers['sec-fetch-site'] === 'same-origin' || origins.has(origin)) return false;
+		let from;
+		try {
+			from = new URL(origin);
+		} catch {
+			return true;
+		}
+		// (a proxy in front may leave the port out of the Host it passes on)
+		return ![host, ...forwarded.split(',')].some((h) => {
+			h = h.trim().toLowerCase();
+			return h !== '' && (h === from.host || h === from.hostname);
+		});
 	}
 
 	/** handle a request under base; returns false when it is not ours */
@@ -774,6 +756,12 @@ export function dynamo(opts = {}) {
 			return true;
 		}
 		if (u.startsWith(prefix)) {
+			// a site's script is no service worker of this origin's: it would
+			// answer for the site in dynamo's place, from then on
+			if (req.headers['service-worker'] !== undefined || req.headers['sec-fetch-dest'] === 'serviceworker') {
+				fail(res, 403, 'not a service worker');
+				return true;
+			}
 			// a proxied URL the service worker did not answer: a document
 			// opened before the worker was installed, or a request from a
 			// context it does not control (about:blank, srcdoc, blob:)
@@ -807,19 +795,21 @@ export function dynamo(opts = {}) {
 	/** handle an upgrade under base; returns false when it is not ours */
 	function upgrade(req, socket, head) {
 		const u = req.url;
-		if (u === `${base}m` || u.startsWith(`${base}m?`)) {
-			const ws = acceptWebSocket(req, socket);
-			if (ws) serveMux(ws, (meta, body, out) => muxStart(req, meta, body, out));
-			return true;
-		}
+		if (!u.startsWith(base)) return false;
+		const name = u.slice(base.length).split('?', 1)[0];
 		// (libcurl.js wants a Wisp URL that ends in a slash)
-		if (u === `${base}c` || u === `${base}c/` || u.startsWith(`${base}c?`)) {
+		if (name !== 'm' && name !== 'c' && name !== 'c/' && name !== 'w') return false;
+		if (foreign(req)) {
+			socket.on('error', () => socket.destroy());
+			socket.end('HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
+		} else if (name === 'm') {
+			const ws = acceptWebSocket(req, socket);
+			if (ws) serveMux(ws, (meta, body, out) => muxStart(req, meta, body, out), { maxBody });
+		} else if (name === 'w') wsUpgrade(req, socket, head, new URLSearchParams(u.slice(base.length + 2)));
+		else {
 			const ws = acceptWebSocket(req, socket, ['wisp-v2', 'wisp-v1']);
-			if (ws) serveWisp(ws, { lookup, filter: opts.filter, allowPrivate, timeout, isPrivate });
-			return true;
+			if (ws) serveWisp(ws, { guard, timeout });
 		}
-		if (!u.startsWith(`${base}w?`)) return false;
-		wsUpgrade(req, socket, head, new URLSearchParams(u.slice(base.length + 2)));
 		return true;
 	}
 
@@ -832,6 +822,7 @@ export function dynamo(opts = {}) {
 		},
 		close() {
 			closed = true;
+			rewriting.close();
 			turnStart?.then((t) => t?.close());
 			http.destroy();
 			https.destroy();

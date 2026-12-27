@@ -421,7 +421,7 @@ async function conduitWorker(t, client, module, upstream) {
 		globalThis.self = globalThis;
 		${client === 'libcurl' ? BROWSER_WORKER : ''}
 		// epoxy wraps every chunk it writes in a Request with a relative URL
-		globalThis[Symbol.for('undici.globalOrigin.1')] = new URL('http://localhost/');
+		globalThis[Symbol.for('undici.globalOrigin.1')] = new URL('http://127.0.0.1:${proxyPort}/');
 		import(workerData).then(() => self.onconnect({ ports: [{ postMessage: (m, t) => parentPort.postMessage(m, t), set onmessage(f) { parentPort.on('message', (data) => f({ data })); }, start() {} }] }));`,
 		{ eval: true, workerData: new URL('../src/conduit/worker.js', import.meta.url).href },
 	);

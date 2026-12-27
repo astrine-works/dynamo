@@ -51,6 +51,8 @@ const PERMISSION_LIFETIME = 300;
 const CHANNEL_LIFETIME = 600;
 const PER_CLIENT = 8;
 const TOTAL = 2000;
+// addresses one allocation may send to at a time
+const PERMISSIONS = 256;
 const CRED_TTL = 24 * 3600;
 
 const pad4 = (n) => (n + 3) & ~3;
@@ -155,6 +157,7 @@ function defaultExternalIp() {
  * @param {string} [o.bindHost] where to listen ('0.0.0.0')
  * @param {string} [o.externalIp] the address peers reach the relay at (this machine's first non-loopback IPv4)
  * @param {(ip: string) => boolean} o.isPrivate
+ * @param {(ip: string) => boolean} [o.isOwn] is this an address of this machine?
  * @param {boolean} [o.allowPrivate] let peers be private/loopback addresses
  * @returns {Promise<{ port: number, credentials(host: string): { urls: string[], username: string, credential: string }, close(): void }>}
  */
@@ -182,10 +185,20 @@ export async function startTurn(o) {
 	sock.on('error', () => {});
 	const port = sock.address().port;
 	const external = o.externalIp ?? defaultExternalIp();
+	let closed = false;
 
 	/** @type {Map<string, any>} 5-tuple (client address) -> allocation */
 	const allocs = new Map();
 	const perClient = new Map();
+	/** 5-tuples whose relay socket is being opened: they count already */
+	const opening = new Set();
+	/** the relays' own ports */
+	const relayPorts = new Set();
+	const release = (ip) => {
+		const n = perClient.get(ip) - 1;
+		if (n > 0) perClient.set(ip, n);
+		else perClient.delete(ip);
+	};
 
 	const passwordFor = (username) => createHmac('sha1', secret).update(username).digest('base64');
 	const keyFor = (username) => createHash('md5').update(`${username}:${REALM}:${passwordFor(username)}`).digest();
@@ -194,7 +207,11 @@ export async function startTurn(o) {
 		const ts = Number(String(nonce).split('.')[0]);
 		return Number.isFinite(ts) && Date.now() - ts < 3600e3 && nonce === nonceFor(from, ts);
 	};
-	const blocked = (peer) => !peer || peer.v6 || !peer.port || (!o.allowPrivate && o.isPrivate(peer.ip));
+	const blockedIp = (ip) => !o.allowPrivate && o.isPrivate(ip);
+	// on this machine only another visitor's relay is a peer, not whatever
+	// else listens here behind the firewall
+	const blocked = (peer) =>
+		!peer || peer.v6 || !peer.port || blockedIp(peer.ip) || (!o.allowPrivate && (peer.ip === external || o.isOwn?.(peer.ip)) && !relayPorts.has(peer.port));
 
 	const send = (buf, rinfo) => sock.send(buf, rinfo.port, rinfo.address);
 	const reply = (m, rinfo, cls, attrs, key) => send(key ? signed(m.type & 0xf | cls, m.tid, attrs, key) : message(m.type & 0xf | cls, m.tid, attrs), rinfo);
@@ -202,8 +219,8 @@ export async function startTurn(o) {
 
 	const drop = (a) => {
 		if (!allocs.delete(a.from)) return;
-		const ip = a.from.slice(0, a.from.lastIndexOf(':'));
-		perClient.set(ip, (perClient.get(ip) ?? 1) - 1);
+		release(a.rinfo.address);
+		relayPorts.delete(a.port);
 		try {
 			a.sock.close();
 		} catch {}
@@ -238,6 +255,17 @@ export async function startTurn(o) {
 		const p = a.perms.get(peer.ip);
 		if (!p || p < Date.now()) return;
 		a.sock.send(data, peer.port, peer.ip);
+	};
+
+	/** let the peer at `ip` through for a while; false when the allocation has too many already */
+	const permit = (a, ip) => {
+		const now = Date.now();
+		if (!a.perms.has(ip) && a.perms.size >= PERMISSIONS) {
+			for (const [k, until] of a.perms) if (until < now) a.perms.delete(k);
+			if (a.perms.size >= PERMISSIONS) return false;
+		}
+		a.perms.set(ip, now + PERMISSION_LIFETIME * 1000);
+		return true;
 	};
 
 	const handle = (buf, rinfo) => {
@@ -276,19 +304,29 @@ export async function startTurn(o) {
 
 		if (method === ALLOCATE) {
 			if (a) return fail(m, rinfo, 437, 'Allocation Mismatch');
+			if (opening.has(from)) return; // sent again: the answer is on its way
 			const rt = attrOf(m, REQUESTED_TRANSPORT);
 			if (!rt || rt[0] !== 17) return fail(m, rinfo, 442, 'Unsupported Transport Protocol');
-			if (allocs.size >= TOTAL) return fail(m, rinfo, 508, 'Insufficient Capacity');
+			if (allocs.size + opening.size >= TOTAL) return fail(m, rinfo, 508, 'Insufficient Capacity');
 			if ((perClient.get(rinfo.address) ?? 0) >= PER_CLIENT) return fail(m, rinfo, 486, 'Allocation Quota Reached');
 			const want = attrOf(m, LIFETIME);
 			const life = Math.min(want ? want.readUInt32BE(0) || DEFAULT_LIFETIME : DEFAULT_LIFETIME, MAX_LIFETIME);
 			const relay = dgram.createSocket('udp4');
-			relay.on('error', () => {});
+			opening.add(from);
+			perClient.set(rinfo.address, (perClient.get(rinfo.address) ?? 0) + 1);
+			relay.on('error', () => {
+				if (!opening.delete(from)) return;
+				release(rinfo.address);
+				relay.close();
+				fail(m, rinfo, 508, 'Insufficient Capacity');
+			});
 			relay.bind(0, bindHost, () => {
-				if (allocs.has(from)) return relay.close();
-				const alloc = { from, rinfo, user: auth.name, sock: relay, exp: Date.now() + life * 1000, perms: new Map(), chan: new Map(), byPeer: new Map() };
+				opening.delete(from);
+				if (closed) return relay.close();
+				const { port } = relay.address();
+				relayPorts.add(port);
+				const alloc = { from, rinfo, port, user: auth.name, sock: relay, exp: Date.now() + life * 1000, perms: new Map(), chan: new Map(), byPeer: new Map() };
 				allocs.set(from, alloc);
-				perClient.set(rinfo.address, (perClient.get(rinfo.address) ?? 0) + 1);
 				relay.on('message', (data, peer) => {
 					// peers only reach a client that gave them a permission
 					const p = alloc.perms.get(peer.address);
@@ -304,7 +342,7 @@ export async function startTurn(o) {
 					} else send(message(DATA_M | IND, randomBytes(12), [attr(XOR_PEER, xorAddr(peer.address, peer.port)), attr(DATA_A, data)]), alloc.rinfo);
 				});
 				const relayIp = rinfo.address === '127.0.0.1' ? '127.0.0.1' : external;
-				ok([attr(XOR_RELAYED, xorAddr(relayIp, relay.address().port)), attr(LIFETIME, u32(life)), attr(XOR_MAPPED, xorAddr(rinfo.address, rinfo.port)), attr(SOFTWARE, Buffer.from('dynamo'))]);
+				ok([attr(XOR_RELAYED, xorAddr(relayIp, port)), attr(LIFETIME, u32(life)), attr(XOR_MAPPED, xorAddr(rinfo.address, rinfo.port)), attr(SOFTWARE, Buffer.from('dynamo'))]);
 			});
 			return;
 		}
@@ -323,8 +361,9 @@ export async function startTurn(o) {
 			const peers = m.attrs.filter((x) => x[0] === XOR_PEER).map((x) => unxorAddr(x[1]));
 			if (peers.length === 0) return fail(m, rinfo, 400, 'Bad Request');
 			if (peers.some((p) => p?.v6)) return fail(m, rinfo, 443, 'Peer Address Family Mismatch');
-			if (peers.some((p) => blocked(p ? { ...p, port: 1 } : null))) return fail(m, rinfo, 403, 'Forbidden');
-			for (const p of peers) a.perms.set(p.ip, Date.now() + PERMISSION_LIFETIME * 1000);
+			// (a permission is for an address: the port is looked at as it is used)
+			if (peers.some((p) => !p || blockedIp(p.ip))) return fail(m, rinfo, 403, 'Forbidden');
+			for (const p of peers) if (!permit(a, p.ip)) return fail(m, rinfo, 508, 'Insufficient Capacity');
 			return ok([]);
 		}
 		// CHANNEL_BIND
@@ -338,9 +377,9 @@ export async function startTurn(o) {
 		const key = `${peer.ip}:${peer.port}`;
 		const bound = a.chan.get(num);
 		if ((bound && `${bound.peer.ip}:${bound.peer.port}` !== key) || (a.byPeer.has(key) && a.byPeer.get(key) !== num)) return fail(m, rinfo, 400, 'Bad Request');
+		if (!permit(a, peer.ip)) return fail(m, rinfo, 508, 'Insufficient Capacity');
 		a.chan.set(num, { peer, exp: Date.now() + CHANNEL_LIFETIME * 1000 });
 		a.byPeer.set(key, num);
-		a.perms.set(peer.ip, Date.now() + PERMISSION_LIFETIME * 1000);
 		return ok([]);
 	};
 	sock.on('message', (buf, rinfo) => {
@@ -365,6 +404,7 @@ export async function startTurn(o) {
 			return { urls: [`turn:${isIP(h) === 6 ? `[${h}]` : h}:${port}?transport=udp`], username, credential: passwordFor(username) };
 		},
 		close() {
+			closed = true;
 			clearInterval(sweep);
 			for (const a of [...allocs.values()]) drop(a);
 			try {

@@ -11,6 +11,11 @@
 import { createHash } from 'node:crypto';
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+// the largest message taken: the clients cut what they send at 1 MB
+const MAX_MESSAGE = 16 << 20;
+// a client that does not read is not read from either, beyond this
+const MAX_UNSENT = 8 << 20;
+const MAX_STREAMS = 2048;
 
 /**
  * accept a WebSocket upgrade; returns { send(buf), onmessage, onclose, close() }
@@ -33,36 +38,40 @@ export function acceptWebSocket(req, socket, prefer = []) {
 	socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${chosen ? `Sec-WebSocket-Protocol: ${chosen}\r\n` : ''}\r\n`);
 	socket.setNoDelay(true);
 	const ws = { onmessage: null, onclose: null, closed: false };
-	let buf = Buffer.alloc(0);
+	// what has arrived of the next frame, and how much of it there has to be
+	let chunks = [];
+	let size = 0;
+	let need = 2;
+	// a fragmented message so far
 	let parts = [];
+	let partsSize = 0;
 	socket.on('data', (chunk) => {
-		buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
-		for (;;) {
-			if (buf.length < 2) return;
+		if (ws.closed) return;
+		chunks.push(chunk);
+		size += chunk.length;
+		if (size < need) return;
+		let buf = chunks.length === 1 ? chunk : Buffer.concat(chunks, size);
+		while (!ws.closed) {
+			need = 2;
+			if (buf.length < need) break;
 			const b0 = buf[0];
 			const b1 = buf[1];
-			const fin = (b0 & 0x80) !== 0;
 			const op = b0 & 0x0f;
-			const masked = (b1 & 0x80) !== 0;
 			let len = b1 & 0x7f;
 			let off = 2;
-			if (len === 126) {
-				if (buf.length < 4) return;
-				len = buf.readUInt16BE(2);
-				off = 4;
-			} else if (len === 127) {
-				if (buf.length < 10) return;
-				len = Number(buf.readBigUInt64BE(2));
-				off = 10;
+			if (len > 125) {
+				off = need = len === 126 ? 4 : 10;
+				if (buf.length < need) break;
+				len = len === 126 ? buf.readUInt16BE(2) : Number(buf.readBigUInt64BE(2));
 			}
-			const need = off + (masked ? 4 : 0) + len;
-			if (buf.length < need) return;
-			let payload = buf.subarray(off + (masked ? 4 : 0), need);
-			if (masked) {
-				const m = buf.subarray(off, off + 4);
-				payload = Buffer.from(payload);
-				for (let i = 0; i < payload.length; i++) payload[i] ^= m[i & 3];
-			}
+			// (a client masks its frames, and a control frame is small)
+			if (!(b1 & 0x80) || (op > 7 && len > 125)) return ws.close(1002);
+			if (partsSize + len > MAX_MESSAGE) return ws.close(1009);
+			need = off + 4 + len;
+			if (buf.length < need) break;
+			const m = buf.subarray(off, off + 4);
+			const payload = Buffer.from(buf.subarray(off + 4, need));
+			for (let i = 0; i < len; i++) payload[i] ^= m[i & 3];
 			buf = buf.subarray(need);
 			if (op === 8) return ws.close();
 			if (op === 9) {
@@ -70,12 +79,20 @@ export function acceptWebSocket(req, socket, prefer = []) {
 				continue;
 			}
 			if (op === 10) continue;
-			parts.push(payload);
-			if (fin) {
-				const msg = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+			if (len) parts.push(payload);
+			partsSize += len;
+			if (b0 & 0x80) {
+				const msg = parts.length === 1 ? parts[0] : Buffer.concat(parts, partsSize);
 				parts = [];
+				partsSize = 0;
 				ws.onmessage?.(msg);
 			}
+		}
+		chunks = buf.length ? [buf] : [];
+		size = buf.length;
+		if (socket.writableLength > MAX_UNSENT && !socket.isPaused()) {
+			socket.pause();
+			socket.once('drain', () => socket.resume());
 		}
 	});
 	const frame = (op, payload) => {
@@ -99,12 +116,17 @@ export function acceptWebSocket(req, socket, prefer = []) {
 	};
 	ws.send = (payload) => frame(2, payload);
 	ws.socket = socket;
-	ws.close = () => {
+	ws.close = (code) => {
 		if (ws.closed) return;
 		ws.closed = true;
+		chunks = parts = [];
+		// (what else the client sends is read and dropped, or its end would not be seen)
+		socket.resume();
 		try {
-			socket.end(Buffer.from([0x88, 0]));
+			socket.end(code === undefined ? Buffer.from([0x88, 0]) : Buffer.from([0x88, 2, code >> 8, code & 0xff]));
 		} catch {}
+		// (a client that keeps the connection open all the same)
+		setTimeout(() => socket.destroy(), 5000).unref();
 		ws.onclose?.();
 	};
 	socket.on('close', () => {
@@ -123,9 +145,11 @@ export function acceptWebSocket(req, socket, prefer = []) {
  * @param {(meta: object, body: Buffer | null, out: object) => void} start
  *   starts an upstream request; out has head(obj), data(buf), end(), error(msg)
  *   and onabort
+ * @param {{ maxBody?: number }} [o]  bytes of request bodies held at once, all streams together
  */
-export function serveMux(ws, start) {
+export function serveMux(ws, start, { maxBody = Infinity } = {}) {
 	const streams = new Map();
+	let held = 0;
 	const send = (type, id, payload) => {
 		const p = typeof payload === 'string' ? Buffer.from(payload) : (payload ?? Buffer.alloc(0));
 		const b = Buffer.allocUnsafe(5 + p.length);
@@ -134,49 +158,65 @@ export function serveMux(ws, start) {
 		p.copy(b, 5);
 		return ws.send(b);
 	};
+	const drop = (id) => {
+		const s = streams.get(id);
+		if (!s) return undefined;
+		streams.delete(id);
+		held -= s.size;
+		return s;
+	};
+	const refuse = (id, e) => {
+		drop(id);
+		send(7, id, JSON.stringify({ e }));
+	};
 	ws.onmessage = (msg) => {
 		if (msg.length < 5) return;
 		const type = msg[0];
 		const id = msg.readUInt32BE(1);
 		const payload = msg.subarray(5);
 		if (type === 1) {
+			// (an id in use is its first request's)
+			if (streams.has(id)) return;
+			if (streams.size >= MAX_STREAMS) return refuse(id, 'too many requests');
 			let meta;
 			try {
 				meta = JSON.parse(payload.toString('utf8'));
 			} catch {
-				return send(7, id, JSON.stringify({ e: 'bad request' }));
+				return refuse(id, 'bad request');
 			}
-			streams.set(id, { meta, chunks: [], out: null });
+			streams.set(id, { meta, chunks: [], size: 0, out: null });
 		} else if (type === 2) {
-			streams.get(id)?.chunks.push(Buffer.from(payload));
+			const s = streams.get(id);
+			if (!s || s.out) return;
+			// (kept as it is: each message has memory of its own)
+			s.chunks.push(payload);
+			s.size += msg.length;
+			held += msg.length;
+			if (held > maxBody) refuse(id, 'request body too large');
 		} else if (type === 3) {
 			const s = streams.get(id);
-			if (!s) return;
+			if (!s || s.out) return;
 			const out = {
 				head: (o) => send(4, id, JSON.stringify(o)),
 				data: (b) => send(5, id, b),
 				end: () => {
-					streams.delete(id);
+					drop(id);
 					send(6, id);
 				},
-				error: (e) => {
-					streams.delete(id);
-					send(7, id, JSON.stringify({ e: String(e) }));
-				},
+				error: (e) => refuse(id, String(e)),
 				onabort: null,
 				// backpressure: the socket's
 				drain: (fn) => ws.socket.once('drain', fn),
 			};
 			s.out = out;
-			start(s.meta, s.chunks.length ? Buffer.concat(s.chunks) : null, out);
-		} else if (type === 8) {
-			const s = streams.get(id);
-			streams.delete(id);
-			s?.out?.onabort?.();
-		}
+			const { meta, chunks } = s;
+			s.meta = s.chunks = null;
+			start(meta, chunks.length ? Buffer.concat(chunks) : null, out);
+		} else if (type === 8) drop(id)?.out?.onabort?.();
 	};
 	ws.onclose = () => {
 		for (const s of streams.values()) s.out?.onabort?.();
 		streams.clear();
+		held = 0;
 	};
 }

@@ -11,6 +11,7 @@
 // and only rewrites what has to be rewritten: HTML documents (streamed),
 // scripts and stylesheets. Everything else passes through as a stream.
 import { CookieJar, site } from '../shared/cookie.js';
+import { documentPolicy, mayFrame } from '../shared/csp.js';
 import { css, escapeAttr, refresh } from '../shared/html.js';
 import { rewriteJs } from '../shared/js.js';
 import { createRewriter } from '../shared/rewrite.js';
@@ -352,8 +353,13 @@ sw.addEventListener('fetch', (e) => {
 	const url = e.request.url;
 	if (url.startsWith(origin)) {
 		if (url.startsWith(`${origin}${prefix}!/`)) return e.respondWith(internal(e));
-		// dynamo's own files come from the network (and the HTTP cache)
-		if (url.startsWith(origin + base) && !url.startsWith(origin + prefix)) return;
+		if (url.startsWith(origin + base) && !url.startsWith(origin + prefix)) {
+			// the relay is this worker's, whose own requests do not come by here:
+			// a page asking it would read any site, CORS or not
+			if (/^(?:r|wt)(?:\?|$)/.test(url.slice(origin.length + base.length))) e.respondWith(notFound());
+			// dynamo's own files come from the network (and the HTTP cache)
+			return;
+		}
 	}
 	e.respondWith(route(e));
 });
@@ -778,36 +784,44 @@ async function proxy(e, real, cl) {
 	if (nullBody) return new Response(null, init);
 
 	const isDoc = nav || dest === 'iframe' || dest === 'frame' || dest === 'document';
-	const mime = contentType.split(';')[0].trim().toLowerCase();
+	let mime = contentType.split(';')[0].trim().toLowerCase();
 	let resBody = res.body;
-	let html = mime === 'text/html' || mime === 'application/xhtml+xml';
-	if (isDoc && mime === '' && nav && resBody) {
-		// no Content-Type: the browser sniffs, and only markup becomes HTML
-		const sniffed = await sniff(resBody);
-		resBody = sniffed.body;
-		html = sniffed.html;
+	if (isDoc && resBody) {
+		// what the browser is to take it for is settled here, and said: a
+		// document it found to be markup by itself would run as it came
+		({ mime, contentType } = documentType(raw));
+		if (mime === '') {
+			const sniffed = await sniff(resBody);
+			resBody = sniffed.body;
+			mime = contentType = sniffed.type;
+		}
+		if (mime === '') headers.delete('content-type');
+		else headers.set('content-type', contentType);
 	}
-	if (isDoc && html) {
-		if (mime === '') headers.set('content-type', 'text/html');
+	if (isDoc && (mime === 'text/html' || mime === 'application/xhtml+xml')) {
 		headers.delete('content-length');
+		const { framers, sandbox } = documentPolicy(raw);
+		if (sandbox && !sandbox.has('allow-scripts')) {
+			// nothing in it runs, the runtime either: as for an SVG. (Who frames
+			// it is then only known by who sent the frame there)
+			if (!topNav && initiator !== null && !mayFrame(framers, [initiator], target.origin)) throw new Error('The site does not let this page frame it.');
+			headers.set('content-security-policy', "script-src 'none'");
+			return new Response(htmlStream(resBody, target.href, contentType, { inject: '', xml: mime === 'application/xhtml+xml' }), init);
+		}
+		const opaque = sandbox !== null && !sandbox.has('allow-same-origin');
 		const extra = {
 			// (document.referrer: what the browser would send)
 			r: referer,
-			c: jar.header(target, { http: false, sameSite: 'strict' }),
+			c: opaque ? '' : jar.header(target, { http: false, sameSite: 'strict' }),
 			v: versionOf(site(target.hostname)),
+			...(opaque ? { o: 'null' } : {}),
+			...(framers ? { fa: framers } : {}),
 			t: topNav ? 1 : 0,
 			...(mime === 'application/xhtml+xml' ? { xml: true } : {}),
 		};
 		return new Response(htmlStream(resBody, target.href, contentType, extra), init);
 	}
-	// SVG opened as a page or in a frame: its links and references are
-	// rewritten; the runtime can not live in one (it wants an HTML document),
-	// so nothing in it runs
-	if (isDoc && nav && mime === 'image/svg+xml' && resBody) {
-		headers.delete('content-length');
-		headers.set('content-security-policy', "script-src 'none'");
-		return new Response(htmlStream(resBody, target.href, contentType, { inject: '', xml: true }), init);
-	}
+	if (isDoc && resBody) return new Response(stillDocument(resBody, target.href, mime, contentType, headers), init);
 	if (dest === 'script' || dest === 'worker' || dest === 'sharedworker') {
 		// a module worker's static imports ask as the worker does, but in cors
 		// mode: its own script is same-origin
@@ -834,6 +848,43 @@ async function proxy(e, real, cl) {
 		return new Response(out, init);
 	}
 	return new Response(resBody, init);
+}
+
+/**
+ * A document without the runtime, which wants an HTML one: nothing in it runs.
+ * SVG and other XML (any of it may hold an XHTML <script>) has its links and
+ * references rewritten. Sets what `headers` have to say.
+ */
+function stillDocument(body, url, mime, contentType, headers) {
+	// (the PDF viewer is not the document's to run)
+	if (mime !== 'application/pdf') headers.set('content-security-policy', "script-src 'none'");
+	// (each part would come with a type of its own)
+	if (mime.startsWith('multipart/')) headers.set('content-type', 'text/plain');
+	if (!XML.test(mime)) return body;
+	headers.delete('content-length');
+	return htmlStream(body, url, contentType, { inject: '', xml: true });
+}
+const XML = /^(?:(?:text|application)\/xml|text\/xsl|.*\+xml)$/;
+
+/**
+ * the type of a document, as the Fetch standard reads it off Content-Type
+ * (which may be a list, or several: the last that is a type counts) but for its
+ * parameters, of which the charset is kept; '' where the browser would sniff
+ */
+function documentType(raw) {
+	let mime = '';
+	let contentType = '';
+	for (const [k, v] of raw) {
+		if (k.toLowerCase() !== 'content-type') continue;
+		for (const part of v.match(/(?:"(?:[^"\\]|\\.)*"?|[^,"])+/g) ?? []) {
+			const m = /^\s*([\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+)\s*(?:;|$)/.exec(part);
+			if (!m || m[1] === '*/*') continue;
+			mime = m[1].toLowerCase();
+			const charset = charsetOf(part);
+			contentType = charset === null ? mime : `${mime}; charset=${charset}`;
+		}
+	}
+	return mime === 'unknown/unknown' || mime === 'application/unknown' ? { mime: '', contentType: '' } : { mime, contentType };
 }
 
 // the HTML signatures of the MIME sniffing standard, over a body's first
@@ -881,7 +932,7 @@ async function sniff(body) {
 			return reader.cancel(why);
 		},
 	});
-	return { html: HTML_SIGS.test(text), body: out };
+	return { type: HTML_SIGS.test(text) ? 'text/html' : text.startsWith('<?xml') ? 'text/xml' : '', body: out };
 }
 
 function header(raw, name) {
@@ -1065,13 +1116,20 @@ async function internal(e) {
 				return new Response(null, { status: 204 });
 			}
 			case 'log':
+				// (for a person to open: it tells of every site)
+				if (e.request.mode !== 'navigate' || e.request.destination !== 'document') return notFound();
 				return new Response(JSON.stringify(log), { headers: { 'content-type': 'application/json' } });
 			case 'data': {
 				// a data: document in a frame: served under the proxy, opaque origin
-				if (e.request.mode !== 'navigate') return notFound();
+				// (anything else would be fetched past the proxy, from the
+				// visitor's own address)
+				if (e.request.mode !== 'navigate' || !/^data:/i.test(target ?? '')) return notFound();
 				const r = await fetch(target);
-				const ct = r.headers.get('content-type') || 'text/html';
-				if (!/html/i.test(ct)) return new Response(r.body, { headers: { 'content-type': ct } });
+				const { mime, contentType: ct } = documentType([['content-type', r.headers.get('content-type') || 'text/html']]);
+				if (mime !== 'text/html' && mime !== 'application/xhtml+xml') {
+					const headers = new Headers({ 'content-type': ct || 'text/plain' });
+					return new Response(stillDocument(r.body, target, mime, ct, headers), { headers });
+				}
 				return new Response(htmlStream(r.body, target, ct, { o: 'null', c: '' }), {
 					headers: { 'content-type': ct },
 				});

@@ -3,7 +3,46 @@
 All notable changes to `dynamo-proxy`. Format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [semver](https://semver.org/) (0.x: minor releases may change behaviour).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-27
+
+Rebuild (`npm run build`) and restart the server together. Some setups need a change: see
+[upgrading to 0.7](docs/deployment.md#to-07). What is still open is under
+[known limitations](docs/troubleshooting.md#known-limitations).
+
+### Security
+
+On the server:
+
+- Any website could open WebSockets to a dynamo server its visitor can reach, and connect through it.
+  They are now refused unless they come from the server's own host. Name others with the new `origins`
+  option. A reverse proxy has to pass on `Host` or `X-Forwarded-Host`.
+- With curl-impersonate, a site under a name such as `-a.example.com` could make the server connect to
+  a private address.
+- The machine's own public addresses are refused, like private ones: connections to them passed inside
+  the firewall. A site on the same machine as dynamo now needs `allowPrivate`. Azure's internal
+  address 168.63.129.16 is refused too, and so are the ports browsers never connect to, such as 25.
+- `filter` could be got around under conduit by writing a host in capitals, or anywhere with a trailing
+  dot. A filter that throws no longer stops the server, and one that returns a promise (which let
+  everything through) refuses everything.
+- One client could exhaust the server's memory: by not reading a Wisp stream, by sending without end
+  over a WebSocket, or with a large request body (now 256 MB at most, see `maxBody`), or a small
+  script that decompresses to gigabytes. A crafted script could also stop the server for minutes.
+- TURN: the limit of 8 allocations per address did not hold for requests sent together, and the relay
+  could reach UDP services on its own machine.
+- A site's script is no longer served as a service worker.
+- The demo and the examples listen on 127.0.0.1 unless `HOST` is set, and a link to the demo can no
+  longer turn on direct WebRTC or WebSockets, which show the visitor's address.
+
+In the browser:
+
+- A site could run scripts on the proxy's own origin, where they could read every site's cookies, with
+  an XML document, a page of unknown type, or a link to a `blob:` page.
+- A page could read any site through the relay, regardless of CORS; make the browser load a URL
+  without the proxy, which showed the visitor's address; and submit forms to the site dynamo is part of.
+- `X-Frame-Options`, `frame-ancestors` and the CSP `sandbox` directive were ignored. They now apply.
+- Cookies: a site on `http:` could shadow another's `Secure` cookie under a wider domain or a longer
+  path, and `__Host-` cookies could be imitated with other capitals or without a name.
+- `frame.onnavigate` reports where the frame is, not what a message says.
 
 ### Changed
 

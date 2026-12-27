@@ -380,3 +380,74 @@ test('where the upstream chunks split never changes a page', async () => {
 		}
 	}
 });
+
+test('no document but a rewritten HTML one runs anything, whatever its Content-Type', async () => {
+	let type;
+	const evil = '<x:script xmlns:x="http://www.w3.org/1999/xhtml">steal()</x:script>';
+	let body = `<r>${evil}<a href="/p"/></r>`;
+	const sw = start({ upstream: () => ({ headers: type === undefined ? [] : [type].flat().map((v) => ['content-type', v]), body }) });
+	const open = async () => {
+		const res = await sw.fetch(at('https://a.test/d'), { mode: 'navigate', destination: 'iframe', clientId: '' });
+		return { type: res.headers.get('content-type'), csp: res.headers.get('content-security-policy'), text: await res.text() };
+	};
+	for (type of ['application/xml', 'text/xml; charset=utf-8', 'image/svg+xml', 'application/rss+xml', 'text/xsl', 'text/html, application/xml', ['text/html', 'text/xml']]) {
+		const d = await open();
+		assert.equal(d.csp, "script-src 'none'", String(type));
+		assert.ok(!d.type.includes(','), String(type));
+	}
+	type = 'image/svg+xml';
+	assert.match((await open()).text, /href="\/dynamo\/~\/https:a\.test\/p"/);
+	// a browser reads these as HTML: so does the worker
+	body = '<html><script>steal(location)</script>';
+	for (type of ['text/plain, text/html', ['text/plain', 'text/html;charset=utf-8'], 'unknown/unknown', '*/*', 'nonsense', undefined]) {
+		const d = await open();
+		assert.match(d.type, /^text\/html/, String(type));
+		assert.match(d.text, /client\.js.*steal\(\$dy\$loc\$\)/s, String(type));
+	}
+	type = undefined;
+	body = `<?xml version="1.0"?><r>${evil}</r>`;
+	assert.deepEqual([(await open()).type, (await open()).csp], ['text/xml', "script-src 'none'"]);
+	for (type of ['text/plain', 'image/png', 'multipart/x-mixed-replace; boundary=x']) assert.equal((await open()).csp, "script-src 'none'", type);
+	assert.equal((await open()).type, 'text/plain');
+	type = 'application/pdf';
+	assert.equal((await open()).csp, null);
+});
+
+test('a page’s framing and sandbox headers reach the runtime', async () => {
+	let headers;
+	const sw = start({ upstream: () => ({ headers: [['content-type', 'text/html'], ...headers], body: '<p><script>f()</script>' }) });
+	const open = async (o) => {
+		const res = await sw.fetch(at('https://a.test/d'), { mode: 'navigate', destination: 'iframe', clientId: '', referrer: at('https://evil.test/'), ...o });
+		const text = await res.text();
+		const cfg = /data-dy="([^"]*)"/.exec(text)?.[1].replaceAll('&quot;', '"').replaceAll('&amp;', '&');
+		return { status: res.status, csp: res.headers.get('content-security-policy'), text, cfg: cfg && JSON.parse(cfg) };
+	};
+	headers = [['x-frame-options', 'DENY']];
+	assert.deepEqual((await open()).cfg.fa, [[]]);
+	headers = [['content-security-policy', "frame-ancestors 'self' https://b.test"]];
+	assert.deepEqual((await open()).cfg.fa, [["'self'", 'https://b.test']]);
+	sw.cookie('seen=1', 'https://a.test/');
+	headers = [['content-security-policy', 'sandbox allow-scripts']];
+	const opaque = (await open()).cfg;
+	assert.deepEqual([opaque.o, opaque.c], ['null', '']);
+	headers = [['content-security-policy', 'sandbox allow-scripts allow-same-origin']];
+	const own = (await open()).cfg;
+	assert.deepEqual([own.o, own.c, own.fa], [undefined, 'seen=1', undefined]);
+	headers = [['content-security-policy', 'sandbox']];
+	const still = await open();
+	assert.deepEqual([still.csp, still.cfg, still.status], ["script-src 'none'", undefined, 200]);
+	headers.push(['x-frame-options', 'DENY']);
+	sw.message({ dy: 'frame', u: 'https://a.test/d' });
+	assert.equal((await open()).status, 502);
+});
+
+test('the relay and the worker’s own routes are no way around it for a page', async () => {
+	const sw = start();
+	for (const route of ['r?u=https%3A%2F%2Fbank.test', 'wt']) assert.equal((await sw.fetch(`${ORIGIN}/dynamo/${route}`, { headers: { 'x-dy': '%5B%5D' }, referrer: at('https://evil.test/') })).status, 404, route);
+	assert.equal(sw.fetch(`${ORIGIN}/dynamo/client.js`), undefined);
+	const data = (u) => sw.fetch(`${P}!/data?u=${encodeURIComponent(u)}`, { mode: 'navigate', destination: 'iframe', clientId: '' });
+	for (const u of ['https://evil.test/ip', '/dynamo/r', 'blob:https://proxy.test/x']) assert.equal((await data(u)).status, 404, u);
+	assert.equal((await data('data:text/html,x')).status, 200);
+	assert.equal((await sw.fetch(`${P}!/log`)).status, 404);
+	assert.equal((await sw.fetch(`${P}!/log`, { mode: 'navigate', destination: 'document' })).status, 200);
+});

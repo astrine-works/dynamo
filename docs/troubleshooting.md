@@ -28,10 +28,13 @@ Before reporting a site bug, try these, in order:
 |---|---|
 | `dynamo needs service workers (and a secure context)` | Served over plain HTTP from something other than `localhost`, or a private-browsing mode without service workers. |
 | Pages load partly, then hang | The `upgrade` event is not wired up, or a reverse proxy drops WebSocket upgrades. |
+| WebSockets are answered `403` | The page's origin is not the server's host: a reverse proxy changes `Host`, or the page is on another site. See [`origins`](server.md#websockets-from-other-origins). |
 | Proxied `POST`s arrive empty (Express) | A body parser runs before `dy.middleware`. |
 | `conduit is unavailable here` in the console | The client (Epoxy or libcurl.js) is not installed, or the browser has no SharedWorker. The relay is in use. |
 | "Access denied", 403, or endless bot checks | The site rejects the connection's fingerprint. Use `transport: 'auto'` with [curl-impersonate](transports.md#tls-fingerprints). Some still refuse data-centre addresses, whatever you do. |
-| `refusing private address` | The destination resolves to a private address. For local testing only: `allowPrivate: true`. |
+| `refusing private address` | The destination resolves to a private address, or to one of the server's own. For local testing only: `allowPrivate: true`. |
+| `refusing port` | A port browsers connect to for no page, such as 25. |
+| A frame stays empty, and the console says it `refused to be framed` | The site forbids it (`X-Frame-Options`, `frame-ancestors`), as it does without a proxy. |
 | `431 Request Header Fields Too Large` | See [reverse proxies](deployment.md#behind-a-reverse-proxy). |
 | Calls fail to connect | UDP to the TURN server is blocked, or `turn.externalIp` is wrong. |
 | A chat or game socket is refused | The service blocks server addresses: see [`directWebSockets`](transports.md#websockets). |
@@ -59,15 +62,27 @@ itself. Code that looks very closely can notice:
 - `Symbol.unscopables in Object.prototype`.
 - A local function you name `eval` and call is treated as the real `eval`.
 
+**Security.**
+
+- **Sites are not isolated from a hostile page.** All proxied sites share one real origin. The runtime
+  keeps cookies and storage apart, but a page written to attack the proxy itself, not merely a buggy
+  one, can reach other sites' data. For one, it can read another site's frame through `window[0]` or
+  `frames[0]`, which browsers do not let a script hook. Do not sign in to anything sensitive through a
+  proxy that also loads untrusted pages.
+- A page's script can read the pixels of other sites' images, and the rules of their style sheets.
+- Of a site's Content-Security-Policy only `frame-ancestors` and `sandbox` are kept. The rest is
+  dropped, script rules included, so a policy that would have stopped an injected script does not.
+- A script crafted to be slow to rewrite can hold up the service worker, and with it every proxied
+  page in that visitor's browser. On the server, rewriting has a time limit.
+- Other machines on the server's network that have public addresses are not recognised as private. See
+  [private addresses](server.md#private-addresses).
+
 **Platform features.**
 
 - Service workers registered by proxied sites report as registered but never run, so offline mode
   and push notifications do not work.
-- All proxied sites share one real origin. The runtime keeps cookies and storage apart, but a page
-  written to attack the proxy itself, not merely a buggy one, can reach other sites' data. Do not
-  sign in to anything sensitive through a proxy that also loads untrusted pages.
-- Scripts do not run in SVG opened as a page or in a frame, or in documents loaded by `<object>` or
-  `<embed>`.
+- Scripts do not run in SVG or other XML opened as a page or in a frame, or in documents loaded by
+  `<object>` or `<embed>`.
 - WebRTC is relay-only through TURN unless you opt into [direct mode](transports.md#webrtc).
   WebTransport is disabled.
 - `element.style.someProperty = 'url(blob:…)'` is not mapped in Chrome. `setProperty`, `cssText`,

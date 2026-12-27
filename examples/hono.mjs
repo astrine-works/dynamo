@@ -13,4 +13,4 @@ const hono = getRequestListener(app.fetch);
 
 createServer((req, res) => dy.handle(req, res) || hono(req, res))
 	.on('upgrade', (req, socket, head) => dy.upgrade(req, socket, head) || socket.destroy())
-	.listen(process.env.PORT || 8080);
+	.listen(process.env.PORT || 8080, process.env.HOST || '127.0.0.1');

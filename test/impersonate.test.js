@@ -206,6 +206,41 @@ test('a name the relay refuses is not fetched', { skip }, async () => {
 	await assert.rejects(fetchVia(imp, new URL('http://internal.test/'), 'GET'), { code: 'EDYPRIVATE' });
 });
 
+// (given a name that starts with a dash, --resolve forgets one instead of
+// setting one, and curl asked the DNS by itself: whatever it said was used)
+test('curl connects to the address that was checked, whatever the name', { skip }, async () => {
+	await withServer(
+		(req, res) => res.end(req.headers.host),
+		async (url, imp) => {
+			for (const name of ['-a.dynamo.invalid', 'a_b.dynamo.invalid', 'dynamo.invalid.']) {
+				const { body } = await fetchVia(imp, new URL(`http://${name}:${url.port}/`), 'GET');
+				assert.equal(body.toString(), `${name}:${url.port}`);
+			}
+		},
+	);
+});
+
+test('beyond so many processes the plain upstream is left to answer', { skip }, async () => {
+	await withServer(
+		(req, res) => res.write('open'),
+		async (url) => {
+			const imp = createImpersonating({ lookup: (h, o, cb) => cb(null, '127.0.0.1', 4), timeout: 5000, processes: 1 });
+			const page = new URL('https://a.test/');
+			const headers = { 'user-agent': real.firefox.length ? FF(161) : CH(150) };
+			const up = imp.request(bin, url, 'GET', {});
+			await new Promise((resolve, reject) => {
+				up.on('error', reject);
+				up.on('response', resolve);
+				up.end();
+			});
+			assert.equal(imp.for(page, 'GET', headers), null);
+			up.destroy();
+			await new Promise((r) => setTimeout(r, 300));
+			assert.ok(imp.for(page, 'GET', headers));
+		},
+	);
+});
+
 test('more requests than slots all finish, one batch after another', { skip }, async () => {
 	await withServer(
 		(req, res) => setTimeout(() => res.end('ok'), 50),

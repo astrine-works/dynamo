@@ -120,7 +120,10 @@ export class Dynamo {
 			if (u) for (const fn of listeners) fn(u);
 		});
 		window.addEventListener('message', (e) => {
-			if (e.source === iframe.contentWindow && e.data?.dynamo === 'url') for (const fn of listeners) fn(e.data.url);
+			if (e.source !== iframe.contentWindow || e.data?.dynamo !== 'url') return;
+			// (where the frame is, not where a message says: a page may have sent it)
+			const u = f.url;
+			if (u) for (const fn of listeners) fn(u);
 		});
 		// a proxied page that navigates its "top" sends the host here: keep it
 		// in the frame, a POST form with its body

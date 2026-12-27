@@ -101,18 +101,35 @@ export function installDom(env) {
 	const blobDocument = (url) => {
 		const known = blobs.get(url);
 		if (known) return known;
+		if (h.made.has(url)) return url;
 		try {
 			const { type, text } = env.get(env.blobIn(url));
-			if (!/html|xml/i.test(type)) return url;
+			const markup = /^[\s\ufeff]*</.test(text);
+			if (!/html/i.test(type) && (/xml|xsl/i.test(type) || (!type && markup))) {
+				// (the runtime can not live in one: the worker serves it with
+				// nothing in it running. Without a type, or too long for a URL,
+				// it is text)
+				const out =
+					type && text.length < 1 << 20
+						? `${codec.full}!/data?u=${encodeURIComponent(`data:${type.split(';')[0]};charset=utf-8,${encodeURIComponent(text)}`)}`
+						: env.blobIn(win.URL.createObjectURL(new win.Blob([text], { type: 'text/plain;charset=utf-8' })));
+				h.made.add(out);
+				blobs.set(url, out);
+				return out;
+			}
+			if (!/html/i.test(type)) return url;
 			const r = rw.document(url, { inject: injectTag({ u: 'about:blank', base: env.baseHref(), r: env.href() }), full: true });
 			const html = r.write(text) + r.end();
 			const out = env.blobIn(win.URL.createObjectURL(new win.Blob([html], { type })));
+			h.made.add(out);
 			blobs.set(url, out);
 			return out;
 		} catch {
 			return url;
 		}
 	};
+	/** where a navigation to `url` goes instead, when that is a blob: */
+	env.blobDocument = (url) => (/^blob:/i.test(url) ? blobDocument(env.blobIn(url)) : url);
 	const injectTag = (extra) => {
 		const cfg = JSON.stringify({ ...env.cfg, c: undefined, ...extra });
 		return `<script src="${env.cfg.s ?? `${env.nativeOrigin}${env.base}client.js`}" data-dy="${cfg.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"></script>`;
@@ -1050,6 +1067,14 @@ export function installDom(env) {
 	const follow = (link) => {
 		fix(link, 'href');
 		retarget(link);
+		// (a blob: document is swapped in for the click only: a download, or a
+		// page reading its link back, wants its own)
+		const href = nGetAttr.call(link, 'href')?.trim() ?? '';
+		if (!/^blob:/i.test(href) || nGetAttr.call(link, 'download') !== null) return;
+		const doc = env.blobDocument(href);
+		if (doc === href) return;
+		nSetAttr.call(link, 'href', doc);
+		nTimeout.call(win, () => nSetAttr.call(link, 'href', href));
 	};
 	// a link or form opening another window fires no `navigate` here: the
 	// worker is told who started it

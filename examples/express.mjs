@@ -23,4 +23,4 @@ app.get('/', (req, res) =>
 
 createServer(app)
 	.on('upgrade', (req, socket, head) => dy.upgrade(req, socket, head) || socket.destroy())
-	.listen(8080, () => console.log('http://localhost:8080/'));
+	.listen(8080, process.env.HOST || '127.0.0.1', () => console.log('http://localhost:8080/'));

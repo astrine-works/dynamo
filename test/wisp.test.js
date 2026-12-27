@@ -56,7 +56,8 @@ import { createServer } from 'node:net';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { serveWisp } from '../server/wisp.js';
-import { dynamo, isPrivate } from '../server/index.js';
+import { createGuard } from '../server/guard.js';
+import { dynamo } from '../server/index.js';
 
 const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', () => r(server.address().port)));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -86,7 +87,7 @@ function connectPkt(id, host, port) {
 
 test('serveWisp: v2 handshake sends INFO then CONTINUE after client INFO', () => {
 	const ws = mockWs();
-	serveWisp(ws, { allowPrivate: true, timeout: 5000 });
+	serveWisp(ws, { guard: createGuard({ allowPrivate: true }), timeout: 5000 });
 	assert.equal(ws.sent.length, 1);
 	const info = parsePacket(ws.sent[0]);
 	assert.equal(info.type, 0x05);
@@ -105,7 +106,7 @@ test('serveWisp: CONNECT to local echo server relays DATA', async () => {
 	const echo = createServer((sock) => sock.pipe(sock));
 	const echoPort = await listen(echo);
 	const ws = mockWs();
-	serveWisp(ws, { allowPrivate: true, timeout: 5000 });
+	serveWisp(ws, { guard: createGuard({ allowPrivate: true }), timeout: 5000 });
 	ws.onmessage(buildInfo());
 	ws.sent.length = 0;
 
@@ -132,7 +133,7 @@ test('serveWisp: the timeout is for connecting, not for a quiet open stream', as
 	const echo = createServer((sock) => sock.pipe(sock));
 	const echoPort = await listen(echo);
 	const ws = mockWs();
-	serveWisp(ws, { allowPrivate: true, timeout: 100 });
+	serveWisp(ws, { guard: createGuard({ allowPrivate: true }), timeout: 100 });
 	ws.onmessage(buildInfo());
 	ws.onmessage(connectPkt(1, '127.0.0.1', echoPort));
 	await sleep(300);
@@ -144,7 +145,7 @@ test('serveWisp: the timeout is for connecting, not for a quiet open stream', as
 
 test('serveWisp: CONNECT with invalid hostname sends CLOSE 0x41', () => {
 	const ws = mockWs();
-	serveWisp(ws, { allowPrivate: true, timeout: 5000 });
+	serveWisp(ws, { guard: createGuard({ allowPrivate: true }), timeout: 5000 });
 	ws.onmessage(buildInfo());
 	ws.sent.length = 0;
 
@@ -161,7 +162,7 @@ test('serveWisp: CONNECT with invalid hostname sends CLOSE 0x41', () => {
 
 test('serveWisp: private IP blocked when allowPrivate is false', async () => {
 	const ws = mockWs();
-	serveWisp(ws, { allowPrivate: false, timeout: 5000 });
+	serveWisp(ws, { guard: createGuard({ allowPrivate: false }), timeout: 5000 });
 	ws.onmessage(buildInfo());
 	ws.sent.length = 0;
 
@@ -175,7 +176,7 @@ test('serveWisp: private IP blocked when allowPrivate is false', async () => {
 
 test('serveWisp: filter can block a stream', () => {
 	const ws = mockWs();
-	serveWisp(ws, { allowPrivate: true, filter: (u) => u.hostname !== 'blocked.test', timeout: 5000 });
+	serveWisp(ws, { guard: createGuard({ allowPrivate: true, filter: (u) => u.hostname !== 'blocked.test' }), timeout: 5000 });
 	ws.onmessage(buildInfo());
 	ws.sent.length = 0;
 	ws.onmessage(connectPkt(1, 'blocked.test', 443));
@@ -187,7 +188,7 @@ test('serveWisp: filter can block a stream', () => {
 test('serveWisp: max streams enforced', () => {
 	const ws = mockWs();
 	// a lookup that never answers keeps sockets pending without touching the network
-	serveWisp(ws, { allowPrivate: true, lookup: () => {}, timeout: 5000 });
+	serveWisp(ws, { guard: { ...createGuard({ allowPrivate: true }), lookup: () => {} }, timeout: 5000 });
 	ws.onmessage(buildInfo());
 	ws.sent.length = 0;
 
@@ -255,7 +256,7 @@ test('wisp endpoint selects the subprotocol the client offers (browsers fail the
 
 test('serveWisp: IPv6 and mapped private literals blocked when allowPrivate is false', () => {
 	const ws = mockWs();
-	serveWisp(ws, { allowPrivate: false, isPrivate: (ip) => ip === '::1' || ip === '::ffff:127.0.0.1' || ip.startsWith('fd'), timeout: 5000 });
+	serveWisp(ws, { timeout: 5000 });
 	ws.onmessage(buildInfo());
 	ws.sent.length = 0;
 	['::1', '::ffff:127.0.0.1', 'fd00::1', '[::1]'].forEach((h, i) => ws.onmessage(connectPkt(i + 1, h, 80)));
@@ -266,16 +267,97 @@ test('serveWisp: IPv6 and mapped private literals blocked when allowPrivate is f
 
 test('serveWisp: throwing filter blocks the stream', () => {
 	const ws = mockWs();
-	serveWisp(ws, { allowPrivate: true, filter: () => { throw new Error('x'); }, timeout: 5000 });
+	serveWisp(ws, { guard: createGuard({ allowPrivate: true, filter: () => { throw new Error('x'); } }), timeout: 5000 });
 	ws.onmessage(buildInfo());
 	ws.sent.length = 0;
 	ws.onmessage(connectPkt(1, 'example.com', 80));
 	assert.equal(parsePacket(ws.sent[0]).payload[0], 0x48);
 });
 
+test('serveWisp: a filter sees one spelling of a host', () => {
+	const ws = mockWs();
+	const seen = [];
+	serveWisp(ws, { guard: createGuard({ allowPrivate: true, filter: (u) => (seen.push(u.hostname), false) }) });
+	ws.onmessage(buildInfo());
+	['DB.Internal', 'db.internal.', '127.1', '0177.0.0.1', '[::1]', '0:0::1'].forEach((h, i) => ws.onmessage(connectPkt(i + 1, h, 80)));
+	assert.deepEqual(seen, ['db.internal', 'db.internal', '127.0.0.1', '127.0.0.1', '[::1]', '[::1]']);
+	// ports a browser connects to for no page
+	ws.sent.length = 0;
+	ws.onmessage(connectPkt(20, 'mail.test', 25));
+	assert.equal(parsePacket(ws.sent[0]).payload[0], 0x48);
+	assert.equal(seen.length, 6);
+});
+
+test('serveWisp: a client that does not read stops the server being read', async () => {
+	let written = 0;
+	const flood = createServer((sock) => {
+		const chunk = Buffer.alloc(1 << 16);
+		const more = () => {
+			while (sock.write(chunk)) written += chunk.length;
+			written += chunk.length;
+		};
+		sock.on('drain', more).on('error', () => {});
+		more();
+	});
+	const port = await listen(flood);
+	const ws = mockWs();
+	let drain;
+	ws.socket = { once: (type, fn) => (drain = fn) };
+	let got = 0;
+	ws.send = (b) => {
+		got += b.length;
+		return b[0] !== 0x02;
+	};
+	serveWisp(ws, { guard: createGuard({ allowPrivate: true }) });
+	ws.onmessage(buildInfo());
+	ws.onmessage(connectPkt(1, '127.0.0.1', port));
+	await sleep(200);
+	const before = got;
+	assert.ok(before < 1 << 20, `${before} bytes taken for a client that reads nothing`);
+	await sleep(100);
+	assert.equal(got, before);
+	drain();
+	await sleep(100);
+	assert.ok(got > before);
+	ws.close();
+	flood.close();
+});
+
+test('serveWisp: room is given as the server takes data, and one that takes none is given up on', async () => {
+	let taking = false;
+	const slow = createServer({ pauseOnConnect: true }, (sock) => {
+		sock.on('error', () => {});
+		if (taking) sock.resume();
+	});
+	const port = await listen(slow);
+	const ws = mockWs();
+	serveWisp(ws, { guard: createGuard({ allowPrivate: true }) });
+	ws.onmessage(buildInfo());
+	const of = (id, type) => ws.sent.map(parsePacket).filter((p) => p.streamId === id && p.type === type);
+	const chunk = Buffer.alloc(1 << 20);
+	const push = async (id, n) => {
+		ws.onmessage(connectPkt(id, '127.0.0.1', port));
+		await sleep(100);
+		for (let i = 0; i < n; i++) ws.onmessage(buildPacket(0x02, id, chunk));
+		await sleep(200);
+	};
+	await push(1, 100);
+	assert.equal(of(1, 0x03).length, 1, 'only the CONTINUE of the connection');
+	assert.deepEqual(of(1, 0x04).map((p) => p.payload[0]), [0x49]);
+	taking = true;
+	ws.onmessage(connectPkt(2, '127.0.0.1', port));
+	await sleep(100);
+	for (let i = 0; i < 128; i++) ws.onmessage(buildPacket(0x02, 2, Buffer.alloc(1000)));
+	await sleep(200);
+	assert.deepEqual(of(2, 0x03).slice(1).at(-1).payload.readUInt32LE(0), 128);
+	assert.equal(of(2, 0x04).length, 0);
+	ws.close();
+	slow.close();
+});
+
 test('serveWisp: duplicate CONNECT on a live stream id is rejected', () => {
 	const ws = mockWs();
-	serveWisp(ws, { allowPrivate: true, lookup: () => {}, timeout: 5000 });
+	serveWisp(ws, { guard: { ...createGuard({ allowPrivate: true }), lookup: () => {} }, timeout: 5000 });
 	ws.onmessage(buildInfo());
 	ws.sent.length = 0;
 	ws.onmessage(connectPkt(1, 'example.com', 80));
@@ -287,7 +369,7 @@ test('serveWisp: duplicate CONNECT on a live stream id is rejected', () => {
 
 test('serveWisp: a private address is blocked however it is written', () => {
 	const ws = mockWs();
-	serveWisp(ws, { isPrivate, timeout: 100 });
+	serveWisp(ws, { timeout: 100 });
 	ws.onmessage(buildInfo());
 	const hosts = ['::ffff:127.0.0.1', '::ffff:7f00:1', '[::ffff:a00:1]', '64:ff9b::a9fe:a9fe', '2002:7f00:1::', '100.64.0.1'];
 	hosts.forEach((host, i) => ws.onmessage(connectPkt(i + 1, host, 80)));

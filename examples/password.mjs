@@ -28,8 +28,10 @@ createServer((req, res) => {
 	});
 	req.on('end', () => {
 		if (!timingSafeEqual(hash(new URLSearchParams(body).get('p') ?? ''), password)) return res.writeHead(401, { 'content-type': 'text/html' }).end(login);
-		res.writeHead(303, { location: '/', 'set-cookie': `session=${session}; Path=/; HttpOnly; SameSite=Lax` }).end();
+		// (the proxy in front says whether the browser came over HTTPS)
+		const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+		res.writeHead(303, { location: '/', 'set-cookie': `session=${session}; Path=/; HttpOnly; SameSite=Lax${secure}` }).end();
 	});
 })
 	.on('upgrade', (req, socket, head) => (allowed(req) && dy.upgrade(req, socket, head)) || socket.destroy())
-	.listen(process.env.PORT || 8080);
+	.listen(process.env.PORT || 8080, process.env.HOST || '127.0.0.1');

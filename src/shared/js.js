@@ -471,6 +471,9 @@ export function rewriteJs(src, spec, origin) {
 		push(p, j + 1, R_VALUE);
 		return j + 1;
 	};
+	// where on a line no `]` is left to end a character class
+	let unendedFrom = 0;
+	let unendedTo = 0;
 	// a `/` at p: a comment or a regex literal is recorded and stepped over,
 	// a division is just stepped over
 	const slash = (p) => {
@@ -485,6 +488,7 @@ export function rewriteJs(src, spec, origin) {
 		if (!regexAt(p)) return p + 1;
 		let j = p + 1;
 		let cls = false;
+		let opened = 0;
 		while (j < n) {
 			const e = s.charCodeAt(j);
 			if (e === 92) j += 2;
@@ -493,7 +497,9 @@ export function rewriteJs(src, spec, origin) {
 				if (e === 93) cls = false;
 				j++;
 			} else if (e === 91) {
+				if (j >= unendedFrom && j < unendedTo) return p + 1;
 				cls = true;
+				opened = j;
 				j++;
 			} else if (e === 47) {
 				j++;
@@ -501,6 +507,10 @@ export function rewriteJs(src, spec, origin) {
 				push(p, j, R_VALUE);
 				return j;
 			} else j++;
+		}
+		if (cls) {
+			unendedFrom = opened;
+			unendedTo = j;
 		}
 		return p + 1; // a division after all
 	};
@@ -580,6 +590,9 @@ export function rewriteJs(src, spec, origin) {
 			} else if (html && d === 60 && s.startsWith('<!--', j)) j = comment(j);
 			else j++;
 		}
+		// (nothing closes the brackets left open either: they are not to be
+		// looked for again, one by one, to the end of the script)
+		if (found === -1) for (const b of open) if (b >= 0) closers.set(b, -1);
 		closers.set(o, found);
 		rn = saved;
 		if (keepS) {
@@ -591,6 +604,7 @@ export function rewriteJs(src, spec, origin) {
 	};
 
 	// --- the scan -----------------------------------------------------------
+	let escapedTo = 0; // where escaped() last got to
 	let i = 0;
 	if (s.charCodeAt(0) === 35 && s.charCodeAt(1) === 33) {
 		const nl = lineEnd(s, 0);
@@ -731,7 +745,7 @@ export function rewriteJs(src, spec, origin) {
 	// is location. Returns where the identifier ends.
 	function escaped(p) {
 		let a = p;
-		while (a > 0 && isId(s.charCodeAt(a - 1))) a--;
+		while (a > escapedTo && isId(s.charCodeAt(a - 1))) a--;
 		let b = a;
 		let name = '';
 		while (b < n) {
@@ -754,7 +768,7 @@ export function rewriteJs(src, spec, origin) {
 			word(a, b, w);
 			spelled = false;
 		}
-		return Math.max(b, p + 1);
+		return (escapedTo = Math.max(b, p + 1));
 	}
 
 	// the string at [p, q) is a pattern's key, naming what is renamed

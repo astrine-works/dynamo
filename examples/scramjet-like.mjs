@@ -22,4 +22,4 @@ createServer((req, res) => {
 	res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(page({ conduit: { client: 'libcurl' } }));
 })
 	.on('upgrade', (req, socket, head) => dy.upgrade(req, socket, head) || socket.destroy())
-	.listen(process.env.PORT || 8080);
+	.listen(process.env.PORT || 8080, process.env.HOST || '127.0.0.1');

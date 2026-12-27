@@ -608,3 +608,13 @@ test('root-relative module specifiers go to the module\'s own origin', () => {
 	])
 		assert.equal(rewriteJs(src, spec), want, src);
 });
+
+// (each took minutes at this length: every opening looked for its end again)
+test('unclosed brackets, classes and escapes take no longer than their length asks', () => {
+	for (const unit of ['a[', 'a[b][', 'import(', 'eval(', '({top', '/[', '\\']) {
+		const t0 = performance.now();
+		rewriteJs(unit.repeat(400000 / unit.length));
+		assert.ok(performance.now() - t0 < 5000, unit);
+	}
+	assert.equal(rewriteJs('/[a/]/.test(x) || (w[k] = [top'), '/[a/]/.test(x) || (w[$dy$k(k)/*$dy$k*/] = [$dy$top');
+});
