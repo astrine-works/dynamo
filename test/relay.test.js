@@ -437,6 +437,72 @@ test('the same over HTTP/2: a quiet stream outlives the timeout', { skip: openss
 	assert.equal(body, 'one\ntwo\n');
 });
 
+/** a local HTTP/2 origin with a throwaway certificate, gone when the test is */
+async function h2Origin(t, onStream) {
+	const dir = mkdtempSync(join(tmpdir(), 'dy-'));
+	t.after(() => rmSync(dir, { recursive: true }));
+	const [key, cert] = [join(dir, 'key.pem'), join(dir, 'cert.pem')];
+	execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1', '-keyout', key, '-out', cert], { stdio: 'ignore' });
+	const server = createSecureServer({ key: readFileSync(key), cert: readFileSync(cert), maxSessionMemory: 1000 });
+	server.on('stream', onStream);
+	const sessions = new Set();
+	server.on('session', (s) => sessions.add(s));
+	const before = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+	process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+	t.after(() => {
+		if (before === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+		else process.env.NODE_TLS_REJECT_UNAUTHORIZED = before;
+		for (const s of sessions) s.destroy();
+		server.close();
+	});
+	return listen(server);
+}
+
+// Node's default windows (64 KB) cap a response at 64 KB per round trip
+test('HTTP/2 upstream sessions offer windows larger than the 64 KB default', { skip: openssl ? false : 'no openssl for a certificate' }, async (t) => {
+	const seen = new Promise((resolve) => {
+		h2Origin(t, (stream) => {
+			const { session } = stream;
+			// (the window update for the connection may still be on its way)
+			setTimeout(() => {
+				resolve({ stream: session.remoteSettings.initialWindowSize, session: session.state.remoteWindowSize });
+				stream.respond({ ':status': 200 });
+				stream.end();
+			}, 100);
+		}).then((port) => {
+			const up = createUpstream({ timeout: 2000 })(new URL(`https://127.0.0.1:${port}/`), 'GET', {});
+			up.on('response', (r) => r.resume());
+			up.end();
+		});
+	});
+	const windows = await seen;
+	assert.ok(windows.stream >= 1024 * 1024, `stream window ${windows.stream}`);
+	assert.ok(windows.session >= 4 * 1024 * 1024, `connection window ${windows.session}`);
+});
+
+// what waits unread counts against Node's session memory, 10 MB by default
+test('HTTP/2 responses nobody reads do not stall the next request to the origin', { skip: openssl ? false : 'no openssl for a certificate' }, async (t) => {
+	const big = Buffer.alloc(4 * 1024 * 1024);
+	const port = await h2Origin(t, (stream, headers) => {
+		stream.on('error', () => {});
+		stream.respond({ ':status': 200 });
+		stream.end(headers[':path'] === '/big' ? big : 'ok');
+	});
+	const upstream = createUpstream({ timeout: 2000 });
+	const get = (path) =>
+		new Promise((resolve, reject) => {
+			const up = upstream(new URL(`https://127.0.0.1:${port}${path}`), 'GET', {});
+			up.on('error', reject);
+			up.on('response', resolve);
+			up.end();
+		});
+	for (let i = 0; i < 12; i++) await get('/big');
+	const r = await get('/small');
+	let body = '';
+	for await (const chunk of r) body += chunk;
+	assert.equal(body, 'ok');
+});
+
 // the page a navigation gets when no worker answered it, run as the browser would
 test('the Loading page keeps the host page’s worker, and registers one only when there is none', async (t) => {
 	const p = await proxied(t, (req, res) => res.end());
