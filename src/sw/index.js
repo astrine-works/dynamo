@@ -993,7 +993,9 @@ function htmlStream(body, url, contentType, extra) {
 			transform(chunk, ctrl) {
 				if (mode === null) {
 					pending = pending ? concat(pending, chunk) : chunk;
-					if (pending.length < 1024) return;
+					// a declared charset leaves only the UTF-16 mark to look for, so a
+					// small first chunk goes on at once; else a <meta> may be to come
+					if (pending.length < (headerCs === null ? 1024 : 2)) return;
 					decide(pending);
 					const p = pending;
 					pending = null;
