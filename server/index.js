@@ -28,6 +28,7 @@ import { BlockList, isIP } from 'node:net';
 import { brotliCompress, brotliCompressSync, brotliDecompress, gunzip, gzip, gzipSync, inflate, zstdDecompress, constants as zc } from 'node:zlib';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
+import { readdir } from 'node:fs/promises';
 import { join, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { site } from '../src/shared/cookie.js';
@@ -281,17 +282,36 @@ export function dynamo(opts = {}) {
 		const body = readFileSync(path);
 		f = {
 			body,
-			// (the 1.7 MB Epoxy takes two seconds at 11, in a request: 6 is 50x quicker for 10% more bytes)
-			br: body.length > 512 ? brotliCompressSync(body, { params: { [zc.BROTLI_PARAM_QUALITY]: body.length > 262144 ? 6 : 11 } }) : null,
-			gz: body.length > 512 ? gzipSync(body, { level: 9 }) : null,
+			br: opts.watch && body.length > 512 ? brotliCompressSync(body, brotliOptions(body)) : null,
+			gz: opts.watch && body.length > 512 ? gzipSync(body, { level: 9 }) : null,
 			type: MIME[extname(name)] ?? 'application/octet-stream',
 			etag: `"${createHash('sha1').update(body).digest('base64url').slice(0, 16)}"`,
 			mtimeMs: st.mtimeMs,
 			size: st.size,
 		};
 		files.set(name, f);
+		if (!opts.watch && body.length > 512) f.pending = compress(f);
 		return f;
 	}
+	// (the 1.7 MB Epoxy takes two seconds at 11: 6 is 50x quicker for 10% more bytes)
+	const brotliOptions = (body) => ({ params: { [zc.BROTLI_PARAM_QUALITY]: body.length > 262144 ? 6 : 11 } });
+	/** fills in f.br and f.gz off the event loop; a coding that fails stays null */
+	async function compress(f) {
+		const [br, gz] = await Promise.allSettled([promisify(brotliCompress)(f.body, brotliOptions(f.body)), promisify(gzip)(f.body, { level: 9 })]);
+		f.br = br.value ?? null;
+		f.gz = gz.value ?? null;
+		f.pending = null;
+	}
+	// the built files are compressed now, not in the first request for each: one
+	// at a time, to leave the thread pool to DNS lookups
+	let closed = false;
+	if (!opts.watch)
+		(async () => {
+			for (const name of await readdir(dist)) {
+				if (closed) return;
+				if (name.endsWith('.js')) await file(name)?.pending;
+			}
+		})().catch(() => {}); // (no dist, or an unreadable file: left to the request for it)
 	function serveFile(req, res, name, versioned) {
 		const f = file(name);
 		if (!f) return false;
@@ -309,6 +329,11 @@ export function dynamo(opts = {}) {
 			res.end();
 			return true;
 		}
+		if (f.pending) f.pending.then(() => sendFile(req, res, f));
+		else sendFile(req, res, f);
+		return true;
+	}
+	function sendFile(req, res, f) {
 		const ae = String(req.headers['accept-encoding'] ?? '');
 		let body = f.body;
 		if (f.br && /\bbr\b/.test(ae)) {
@@ -320,7 +345,6 @@ export function dynamo(opts = {}) {
 		}
 		res.setHeader('content-length', body.length);
 		res.end(req.method === 'HEAD' ? undefined : body);
-		return true;
 	}
 
 	// --- the relay ---------------------------------------------------------
@@ -805,6 +829,7 @@ export function dynamo(opts = {}) {
 			if (!handle(req, res)) next();
 		},
 		close() {
+			closed = true;
 			turnStart?.then((t) => t?.close());
 			http.destroy();
 			https.destroy();
