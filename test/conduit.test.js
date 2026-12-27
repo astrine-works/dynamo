@@ -402,6 +402,8 @@ try {
 
 // what libcurl.js (built for browsers only) looks for, in place of Node's own
 const BROWSER_WORKER = `globalThis.importScripts = () => {};
+	// (Node 23 on)
+	globalThis.CloseEvent ??= class extends Event { constructor(type, init) { super(type); Object.assign(this, init); } };
 	globalThis.location = new URL('file:///worker.js');
 	Object.defineProperty(globalThis, 'process', { value: undefined });`;
 

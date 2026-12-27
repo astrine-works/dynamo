@@ -44,7 +44,22 @@ export function unmaskTrail(text) {
 export const charsetOf = (contentType) => /charset\s*=\s*["']?([^;"'\s]+)/i.exec(contentType)?.[1].toLowerCase() ?? null;
 export const isUtf8 = (cs) => cs === 'utf-8' || cs === 'utf8' || cs === 'unicode-1-1-utf-8';
 /** a byte to a character and back: 0x80+n is U+F780+n */
-export const bytesDecoder = /* @__PURE__ */ new TextDecoder('x-user-defined');
+export const bytesDecoder = /* @__PURE__ */ userDefined();
+function userDefined() {
+	try {
+		return new TextDecoder('x-user-defined');
+	} catch {
+		// (Node before 24 has no such encoding; every browser does)
+		const utf16 = new TextDecoder('utf-16le', { ignoreBOM: true });
+		return {
+			decode(bytes) {
+				const units = new Uint16Array(bytes.length);
+				for (let i = 0; i < bytes.length; i++) units[i] = bytes[i] < 0x80 ? bytes[i] : 0xf700 + bytes[i];
+				return utf16.decode(units);
+			},
+		};
+	}
+}
 export function encodeBytes(s) {
 	const n = s.length;
 	const out = new Uint8Array(n);

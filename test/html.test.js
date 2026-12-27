@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { bytesDecoder } from '../src/shared/charset.js';
 import { createRewriter } from '../src/shared/rewrite.js';
 import { createCodec } from '../src/shared/url.js';
 
@@ -234,7 +235,7 @@ test('an XHTML document closes elements with "/>"', () => {
 
 // a page in a legacy (or undeclared) charset is decoded byte for byte, its
 // non-ASCII bytes standing in U+F780-U+F7FF
-const bytes = (s) => new TextDecoder('x-user-defined').decode(new TextEncoder().encode(s));
+const bytes = (s) => bytesDecoder.decode(new TextEncoder().encode(s));
 
 test('a rewritten URL keeps the bytes of a byte-for-byte document', () => {
 	const e = bytes('é');
@@ -298,7 +299,7 @@ test('a raw text chunk boundary does not split a surrogate pair', () => {
 });
 
 // bytes as the worker reads and writes a legacy charset
-const fromBytes = (bytes) => new TextDecoder('x-user-defined').decode(Uint8Array.from(bytes));
+const fromBytes = (bytes) => bytesDecoder.decode(Uint8Array.from(bytes));
 const toBytes = (s) => Uint8Array.from(s, (c) => (c.charCodeAt(0) < 0x80 ? c.charCodeAt(0) : c.charCodeAt(0) >= 0xf780 ? c.charCodeAt(0) - 0xf700 : 0x3f));
 // pairs whose second byte is ASCII
 const TRAILS = {

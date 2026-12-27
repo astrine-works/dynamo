@@ -18,7 +18,8 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ### Fixed
 
-- The server failed to start on Node 20 and other releases without zstd in `node:zlib`.
+- The server failed to start on Node 22 and older: they lack the `x-user-defined` text encoding, and
+  Node 20 also lacks zstd in `node:zlib`.
 - The first request for each client file no longer freezes the server while it is compressed: the
   built files are compressed in the background at startup.
 - Destroying an impersonated request now stops the curl process behind the
