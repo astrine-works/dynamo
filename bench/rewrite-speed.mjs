@@ -1,11 +1,12 @@
 // Offline rewriter throughput over powerMouse's pinned script corpus.
 //   node bench/rewrite-speed.mjs <corpus-cache-dir> [path/to/powerMouse/bench/lib/scripts.mjs]
 import { readFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { rewriteJs, unrewriteJs } from '../src/shared/js.js';
 
 const [cache, scriptsLib] = process.argv.slice(2);
-const { ensureScripts } = await import(scriptsLib);
+const { ensureScripts } = await import(pathToFileURL(scriptsLib));
 const list = await ensureScripts(cache);
 const compiles = (text, module) => {
 	try {

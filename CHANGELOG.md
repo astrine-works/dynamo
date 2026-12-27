@@ -5,6 +5,11 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ## [Unreleased]
 
+### Fixed
+
+- The tests and bench scripts run on Windows. Four test files failed there before running a single
+  test, because file URLs were used as paths.
+
 ## [0.6.0] - 2026-12-26
 
 Rebuild (`npm run build`) and restart the server together: relayed WebSockets use a new route.

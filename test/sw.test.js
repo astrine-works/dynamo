@@ -4,10 +4,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { fileURLToPath } from 'node:url';
 
 const code = (
 	await build({
-		entryPoints: [new URL('../src/sw/index.js', import.meta.url).pathname],
+		entryPoints: [fileURLToPath(new URL('../src/sw/index.js', import.meta.url))],
 		bundle: true,
 		write: false,
 		format: 'iife',

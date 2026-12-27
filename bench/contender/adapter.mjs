@@ -5,7 +5,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(realpathSync(fileURLToPath(import.meta.url)));
 const REPO = process.env.DYNAMO_REPO || join(HERE, '..', '..');
@@ -42,7 +42,7 @@ export async function assets() {
 }
 
 export async function start(ctx) {
-	const { startProcess, waitForHttp } = await import(NET);
+	const { startProcess, waitForHttp } = await import(pathToFileURL(NET));
 	const logFile = join(ctx.logDir, `dynamo-${ctx.port}.log`);
 	const proc = startProcess(ctx.node, ['--require', ctx.nodeDnsShim, join(HERE, 'server.mjs'), String(ctx.port), REPO], { logFile });
 	const origin = `http://127.0.0.1:${ctx.port}`;
