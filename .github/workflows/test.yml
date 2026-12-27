@@ -13,7 +13,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # the tests need the WebSocket global, which Node 20 has not
         node: [22, 24]
     steps:
       - uses: actions/checkout@v4

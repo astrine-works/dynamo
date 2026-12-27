@@ -20,7 +20,7 @@ flowchart LR
 | HTTP cache | dynamo's own, in CacheStorage (256 MB) | the browser's |
 | Server CPU | a byte pipe | parses and forwards HTTP |
 | `filter` sees | host and port | full URL and request |
-| Requires | Epoxy or libcurl.js, SharedWorker, Node 20.6 | nothing |
+| Requires | Epoxy or libcurl.js, SharedWorker | nothing |
 
 **Choose conduit** when visitors should not have to trust the server with page contents.
 **Choose the relay** when sites you care about reject the proxy (bot protection), when you want to

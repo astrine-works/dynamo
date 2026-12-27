@@ -23,7 +23,7 @@
 		"demo": "node demo/server.js"
 	},
 	"engines": {
-		"node": ">=18"
+		"node": ">=22"
 	},
 	"devDependencies": {
 		"esbuild": "^0.28.2",

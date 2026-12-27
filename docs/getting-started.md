@@ -2,8 +2,7 @@
 
 ## Requirements
 
-- **Node 18 or newer** for the server. The default [conduit](transports.md) transport needs
-  **Node 20.6 or newer**; on older versions requests go through the relay.
+- **Node 22 or newer** for the server.
 - **A browser with service workers**: the build targets Chrome 110, Firefox 115 and Safari 16.
 - **A secure context**: `https://`, or `http://localhost` while developing. Browsers refuse to
   register a service worker anywhere else, so `http://192.168.1.20:8080` will not work.

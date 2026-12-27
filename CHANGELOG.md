@@ -7,6 +7,7 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ### Changed
 
+- Node 22 or newer is required (was 18).
 - Downloads from HTTP/2 sites far from the server are much faster: the relay no longer takes them
   64 KB per round trip. In exchange, a download the browser has stopped reading can hold up to 2 MB
   on the server.
@@ -18,8 +19,7 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ### Fixed
 
-- The server failed to start on Node 22 and older: they lack the `x-user-defined` text encoding, and
-  Node 20 also lacks zstd in `node:zlib`.
+- The server failed to start on Node 22, which lacks the `x-user-defined` text encoding.
 - The first request for each client file no longer freezes the server while it is compressed: the
   built files are compressed in the background at startup.
 - Destroying an impersonated request now stops the curl process behind the
