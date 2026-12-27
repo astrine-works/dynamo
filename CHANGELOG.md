@@ -5,8 +5,25 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ## [Unreleased]
 
+### Changed
+
+- Downloads from HTTP/2 sites far from the server are much faster: the relay no longer takes them
+  64 KB per round trip. In exchange, a download the browser has stopped reading can hold up to 2 MB
+  on the server.
+- A page whose `Content-Type` names its charset starts to show as soon as its first bytes arrive.
+  The service worker used to wait for 1 KB, or for the whole page if it was smaller.
+- Scripts and stylesheets the server rewrites (those the service worker never sees) are now sent
+  compressed, at well under half the size for a typical script.
+- With `watch` on, unchanged files are no longer recompressed on every request.
+
 ### Fixed
 
+- The server failed to start on Node 20 and other releases without zstd in `node:zlib`.
+- The first request for each client file no longer freezes the server while it is compressed: the
+  built files are compressed in the background at startup.
+- Destroying an impersonated request now stops the curl process behind the
+  `curl_firefoxNN` / `curl_chromeNN` wrapper scripts instead of leaving it
+  holding the upstream connection open.
 - The tests and bench scripts run on Windows. Four test files failed there before running a single
   test, because file URLs were used as paths.
 

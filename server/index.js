@@ -25,7 +25,7 @@ import { request as httpRequest, Agent as HttpAgent } from 'node:http';
 import { request as httpsRequest, Agent as HttpsAgent } from 'node:https';
 import dns from 'node:dns';
 import { BlockList, isIP } from 'node:net';
-import { brotliCompress, brotliCompressSync, brotliDecompress, gunzip, gzip, gzipSync, inflate, zstdDecompress, constants as zc } from 'node:zlib';
+import zlib, { brotliCompress, brotliCompressSync, brotliDecompress, gunzip, gzip, gzipSync, inflate, constants as zc } from 'node:zlib';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
@@ -85,7 +85,9 @@ const PASS = new Set([
 	'pragma',
 ]);
 // (async: these run in libuv's thread pool, off the event loop)
-const DECODE = Object.fromEntries(Object.entries({ gzip: gunzip, br: brotliDecompress, deflate: inflate, zstd: zstdDecompress }).map(([k, f]) => [k, promisify(f)]));
+const DECODE = { gzip: promisify(gunzip), br: promisify(brotliDecompress), deflate: promisify(inflate) };
+// (Node 22.15 on; a named import of it would fail to load before that)
+if (zlib.zstdDecompress) DECODE.zstd = promisify(zlib.zstdDecompress);
 // for what is compressed while its request waits: fast levels
 const ENCODE = {
 	br: (body) => promisify(brotliCompress)(body, { params: { [zc.BROTLI_PARAM_QUALITY]: 4 } }),
