@@ -32,8 +32,9 @@ const dy = dynamo({
 | [`base`](#base) | `'/dynamo/'` | URL directory everything is served under. |
 | [`filter`](#access-control) | allow all | `(url, req) => boolean`; return `false` to refuse a destination. |
 | [`allowPrivate`](#private-addresses) | `false` | Allow loopback, private and link-local destinations, and the machine's own addresses. |
-| [`origins`](#websockets-from-other-origins) | `[]` | Other origins whose pages may open WebSockets here. |
+| [`origins`](#websockets-from-other-origins) | `[]` | Other origins whose pages may open WebSockets here, and load proxied URLs. |
 | `maxBody` | 256 MB | Largest request body, in bytes. Bodies are held in memory. |
+| `secret` | random | What the [sealed relay](transports.md#what-the-relay-hides)'s key comes from. Give servers behind one load balancer the same long random string. |
 | `timeout` | `30000` | Upstream connect/response timeout, in ms. |
 | [`impersonate`](transports.md#tls-fingerprints) | `true` | Use curl-impersonate, when installed, so HTTPS requests look like the visitor's browser. |
 | `impersonateProfiles` | from `PATH` | `{ firefox: [[133, '/path/curl_firefox133']], chrome: [...] }`, oldest first. |
@@ -108,6 +109,10 @@ const dy = dynamo({ origins: ['https://app.example.com'] });
 
 Behind a reverse proxy, `Host` or `X-Forwarded-Host` has to carry the name visitors use.
 
+The same goes for images, scripts and other files that another site's page loads by a proxied URL
+(`<img src="https://proxy.example/dynamo/~/…">`): they are refused unless that site is in `origins`.
+Such a site has to send a `Referer`, which browsers do unless its page says not to.
+
 ## Private addresses
 
 Unless `allowPrivate` is set, dynamo refuses to connect to loopback, private and link-local
@@ -134,6 +139,7 @@ Everything lives under `base`:
 | `epoxy.js`, `libcurl.js` | static | Conduit's clients, each only if its optional dependency is installed. |
 | `~/…` | HTTP | Proxied URLs. Normally answered by the service worker before they reach you. |
 | `r` | HTTP | The relay. |
+| `k` | HTTP | The public key the worker seals relay traffic to. |
 | `m` | WebSocket | The multiplexed relay. |
 | `w` | WebSocket | Relay for proxied pages' WebSockets. |
 | `c` | WebSocket | Wisp, for conduit. |

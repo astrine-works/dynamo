@@ -3,6 +3,38 @@
 All notable changes to `dynamo-proxy`. Format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [semver](https://semver.org/) (0.x: minor releases may change behaviour).
 
+## [Unreleased]
+
+## [0.8.0] - 2027-01-01
+
+Rebuild (`npm run build`) and restart the server together. Several servers behind one load balancer
+now need the same `secret` option: see [upgrading to 0.8](docs/deployment.md#to-08).
+
+### Security
+
+- The relay is sealed: URLs, headers, cookies and bodies are encrypted between the service worker and
+  the server, so a CDN or reverse proxy that ends TLS in front of dynamo cannot read them. The server
+  itself still can, and proxied pages' relayed WebSockets are not covered: see
+  [what the relay hides](docs/transports.md#what-the-relay-hides). It costs speed on pages with very
+  many requests.
+- New `conduit: { fallback: false }`: never use the relay, so the server reads nothing conduit carries.
+- Any website could load images, scripts and other files through a dynamo server its visitor can
+  reach, by naming a proxied URL. This is now refused unless the page is on the server's own host or
+  on one named in [`origins`](docs/server.md#websockets-from-other-origins).
+
+### Added
+
+- `secret` server option.
+
+### Fixed
+
+- Markup inside a `<script>` or `<style>` of SVG or MathML was taken for its text and not rewritten,
+  though the browser makes elements of it: an `onerror` handler there ran with the real `location`.
+  The same went for `innerHTML` and the other markup methods on SVG and MathML elements. A script
+  there with elements between its text is now emptied.
+- A page with an element named like an object property, such as `<constructor>`, failed to load.
+- The JavaScript, HTML and CSS rewriters are faster, with unchanged output.
+
 ## [0.7.0] - 2026-12-27
 
 Rebuild (`npm run build`) and restart the server together. Some setups need a change: see

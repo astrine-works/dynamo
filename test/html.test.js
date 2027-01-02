@@ -336,3 +336,30 @@ test('private-use characters of a UTF-8 script are not taken for trail bytes', (
 	const out = r.write('<meta charset="shift_jis"><script>location.href = "\uf75c"</script>') + r.end();
 	assert.match(out, /\$dy\$loc\$\.href = "\uf75c"/);
 });
+
+// (each checked against Chrome's parser: an <img> there is a real one)
+test('a <script> or <style> in SVG or MathML hides no markup', () => {
+	for (const open of ['<svg><style>', '<svg><script>', '<math><style>', '<svg><style><![CDATA[</style>]]>', '<svg><script><!--</script>-->', '<svg><script><g>']) {
+		const html = `${open}<img src=x onerror="location.href=1">`;
+		for (const out of [doc(html), trickle(html)]) assert.match(out, /onerror="\$dy\$loc\$\.href=1"/, open);
+	}
+});
+
+test('script text in SVG is rewritten as the browser joins it, and gone where elements split it', () => {
+	const joined = '<svg><script>top.loc<!---->ati<![CDATA[on]]>.href</script></svg>';
+	for (const out of [doc(joined), trickle(joined)]) assert.match(out, /<script>\$dy\$top\.\$dy\$loc\$\.href<\/script>/);
+	const split = '<svg><script>top.loc<g></g>ation.href</script></svg>';
+	for (const out of [doc(split), trickle(split)]) assert.match(out, /<script><g><\/g><\/script><\/svg>/);
+	// (an element's own text is not the script's)
+	assert.match(doc('<svg><script><g>location</g></script></svg>'), /<g>location<\/g>/);
+});
+
+test('a fragment for an SVG or MathML element is read as its content', () => {
+	for (const context of ['svg', 'math']) {
+		// (an end tag there closes nothing around it)
+		for (const html of ['<style><img onerror="location.href=1">', `</${context}><style><img onerror="location.href=1">`, '<br><style><img onerror="location.href=1">'])
+			assert.match(rw.fragment(html, 'https://ex.com/', true, context), /\$dy\$loc\$/, `${context} ${html}`);
+		// (a CDATA section that opens one is a bogus comment in Chrome)
+		assert.match(rw.fragment('<![CDATA[><img onerror="location.href=1">', 'https://ex.com/', true, context), /\$dy\$loc\$/, context);
+	}
+});

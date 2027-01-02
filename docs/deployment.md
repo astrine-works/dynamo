@@ -98,8 +98,9 @@ They work for HTTP and WebSockets. Two exceptions:
 - Bandwidth is the real cost: every byte of every proxied site, video included, crosses your server.
 - One Wisp connection carries at most 2048 streams.
 
-State lives in the process only for the TURN secret and open connections, so you can run several
-instances behind a load balancer for HTTP and WebSockets. TURN credentials are only valid on the
+State lives in the process only for the sealed relay's key, the TURN secret and open connections, so
+you can run several instances behind a load balancer for HTTP and WebSockets: give them all the same
+[`secret`](server.md#options). TURN credentials are only valid on the
 instance that issued them: with several instances, use `turn: false` or an external TURN server.
 
 ## Upgrading
@@ -111,6 +112,14 @@ npm update dynamo-proxy   # then restart the server
 `sw.js` is never cached without revalidation, and a new worker takes over immediately (in-flight
 requests of the old one get five seconds). Open proxied pages keep their old in-page runtime until
 they are reloaded. Visitors keep their cookies and storage.
+
+### To 0.8
+
+- Rebuild (`npm run build`) and restart the server together: a new service worker needs the new server.
+- Servers behind one load balancer need the same [`secret`](server.md#options), or they refuse each
+  other's clients.
+- Pages on other sites that load proxied URLs (`<img src="https://proxy.example/dynamo/~/…">`) are
+  answered `403`: name them in [`origins`](server.md#websockets-from-other-origins).
 
 ### To 0.7
 

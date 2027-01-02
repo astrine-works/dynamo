@@ -26,7 +26,7 @@
 // .name back.
 //
 // The scanner never walks the script char by char. V8's regex engine jumps
-// straight to the next quote, slash, `[` or one of the trigger words; strings,
+// straight to the next quote, slash or `[`, and to the next trigger word; strings,
 // comments, templates and regex literals are skipped with indexOf and their
 // spans recorded, and the few decisions that need context (is this `/` a
 // regex? is this `location` an object key?) look backwards from the spot,
@@ -97,18 +97,20 @@ const R_HEAD = 3; // `...${
 const R_MID = 4; // }...${
 const R_TAIL = 5; // }...`
 
-// quotes, slashes, brackets, backslashes (outside strings, comments and regex
-// literals one only spells an identifier with \u escapes) and the trigger words
-const WORDS = String.raw`\b(?:location|top|eval|import|postMessage|__proto__)\b`;
+// quotes, slashes, brackets and backslashes (outside strings, comments and regex
+// literals one only spells an identifier with \u escapes)
 // (an empty or numeric subscript needs no look at all)
-const jumper = (chars, comments = '') => new RegExp(`[${chars}]|\\[(?!\\d*\\])|${comments}${WORDS}`, 'gm');
+const jumper = (chars, comments = '') => new RegExp(`[${chars}]|\\[(?!\\d*\\])${comments}`, 'gm');
+// the trigger words are searched for on their own: in one expression with the
+// punctuation they cost V8 its character-class scan
+const WORD = /\b(?:location|top|eval|import|postMessage|__proto__)\b/g;
 // outside a template expression we never need braces
 const PLAIN = '"\'`/\\\\';
 const JUMP = jumper(PLAIN);
 const JUMP_TPL = jumper(`${PLAIN}{}`);
 // a classic script's HTML comments: `<!--` anywhere, `-->` at the start of a
 // line (only scripts with one opening a line pay for looking)
-const HTML_COMMENTS = String.raw`<!--|^[ \t]*-->|`;
+const HTML_COMMENTS = String.raw`|<!--|^[ \t]*-->`;
 const JUMP_HTML = jumper(PLAIN, HTML_COMMENTS);
 const JUMP_HTML_TPL = jumper(`${PLAIN}{}`, HTML_COMMENTS);
 const ESCAPE = /\\u(?:([0-9a-fA-F]{4})|\{([0-9a-fA-F]+)\})/y;
@@ -294,10 +296,15 @@ export function rewriteJs(src, spec, origin) {
 	// with no semicolons or commas at top level are walked once too)
 	let askedAt = -1;
 	let askedFound = -1;
+	// closing bracket -> its opener, for long pairs: a later walk steps over a
+	// function body or a big literal instead of through it
+	let pairs = null;
+	const passed = []; // closing brackets not yet matched on this walk
 	const opener = (p) => {
 		let depth = 0;
 		let k = spansEnding(p);
 		let commas = null;
+		passed.length = 0;
 		let found = -1;
 		for (let j = p - 1; j >= 0; j--) {
 			while (k >= 0 && rS[k] > j) k--;
@@ -317,13 +324,23 @@ export function rewriteJs(src, spec, origin) {
 				continue;
 			}
 			const c = s.charCodeAt(j);
-			if (c === 41 || c === 93 || c === 125) depth++;
-			else if (c === 40 || c === 91 || c === 123) {
+			if (c === 41 || c === 93 || c === 125) {
+				const open = pairs?.get(j);
+				if (open === undefined) {
+					depth++;
+					passed.push(j);
+				} else {
+					j = open;
+					k = spansEnding(open);
+				}
+			} else if (c === 40 || c === 91 || c === 123) {
 				if (depth === 0) {
 					found = j;
 					break;
 				}
 				depth--;
+				const close = passed.pop();
+				if (close - j > 64) (pairs ??= new Map()).set(close, j);
 			} else if (j === askedAt && depth === 0) {
 				found = askedFound;
 				break;
@@ -616,11 +633,33 @@ export function rewriteJs(src, spec, origin) {
 	// open template expressions: brace depth inside each
 	const tpl = [];
 	let re = plain;
+	// the next punctuation and the next trigger word at or after i, by where
+	// each ends (n + 1: there is none)
+	let mark = 0;
+	let markRe = re;
+	let wordFrom = -1;
+	let wordEnd = 0;
 
 	while (i < n) {
-		re.lastIndex = i;
-		if (!re.test(s)) break;
-		const end = re.lastIndex;
+		// (a word the scan has passed, in a string or a comment, is not one)
+		if (wordFrom < i) {
+			WORD.lastIndex = i;
+			if (WORD.test(s)) {
+				wordEnd = WORD.lastIndex;
+				const last = s.charCodeAt(wordEnd - 1);
+				wordFrom = wordEnd - (last === 110 ? 8 : last === 112 ? 3 : last === 108 ? 4 : last === 101 ? 11 : last === 95 ? 9 : 6);
+			} else {
+				wordEnd = n + 1;
+				wordFrom = n;
+			}
+		}
+		if (mark <= i || markRe !== re) {
+			re.lastIndex = i;
+			mark = re.test(s) ? re.lastIndex : n + 1;
+			markRe = re;
+		}
+		const end = wordEnd < mark ? wordEnd : mark;
+		if (end > n) break;
 		const c = s.charCodeAt(end - 1);
 
 		if (c === 34 || c === 39) {
@@ -942,9 +981,8 @@ export function rewriteJs(src, spec, origin) {
 				if (regexAt(q)) return;
 			} else if (c !== 93) {
 				// {[k]: v} = window, a computed key of a pattern, reads too
+				// (the ] and : first: opener() may walk a long way back)
 				if (c !== 123 && c !== 44) return;
-				const o = opener(p);
-				if (o < 0 || s.charCodeAt(o) !== 123) return;
 				const close = closing(p);
 				if (close < 0 || s.charCodeAt(nextSig(close + 1)) !== 58 || !patternAround(p)) return;
 			}

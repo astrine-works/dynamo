@@ -11,11 +11,15 @@
 // GET|POST|... <base>r?u=<url> with the page's request headers in `x-dy`
 // (the ones that may change a response) and `x-dy-n` (the ones that may not:
 // referer, sec-fetch-*). The upstream response comes back with its status,
-// its cache headers and its Content-Encoding as real headers, so the
-// browser's own HTTP cache and decompressor do their work, and with every
-// header it had, Set-Cookie included, listed in `x-dy-h` for the worker.
+// its cache headers as real headers, so the browser's own HTTP cache does its
+// work, and with every header it had, Set-Cookie included, listed in `x-dy-h`
+// for the worker. (Unsealed, Content-Encoding is a real header too.)
 // Redirects are answered with 200 and `x-dy-status`, so the worker decides
 // what a redirect means for the page.
+//
+// The worker seals all of this (./seal.js): `u`, the headers both ways and the
+// bodies are encrypted with a key it agrees with this server on through
+// <base>k, so that what sits between the two reads none of it.
 //
 // Everything relayed is a stranger's bytes on the proxy's own origin, which
 // holds every site's cookies: <base>r answers the worker's fetches only, and
@@ -35,6 +39,7 @@ import { createCodec } from '../src/shared/url.js';
 import { createGuard, isOwn, isPrivate } from './guard.js';
 import { acceptWebSocket, serveMux } from './mux.js';
 import { createRewriting } from './rewriting.js';
+import { createSealer } from './seal.js';
 import { createUpstream, requestPath, MAX_HEADER_SIZE } from './upstream.js';
 import { createImpersonating } from './impersonate.js';
 import { serveWisp } from './wisp.js';
@@ -163,8 +168,10 @@ const UNSANDBOXED = /^(?:(?:text|application)\/(?:x-)?(?:java|ecma)script|applic
  *   default where its curl_firefoxNN / curl_chromeNN commands are in PATH)
  * @param {(url: URL, req: import('node:http').IncomingMessage) => boolean} [opts.filter]
  *   return false to refuse a destination (at once: a promise refuses it)
- * @param {string[]} [opts.origins] other origins whose pages may open WebSockets here ('https://app.example.com'): a page of the server's own always may
+ * @param {string[]} [opts.origins] other origins whose pages may open WebSockets here and load proxied URLs ('https://app.example.com'): a page of the server's own always may
  * @param {number} [opts.maxBody] bytes a request body may have (256 MB): it is held in memory
+ * @param {string} [opts.secret] what the sealed relay's key comes from: give
+ *   servers behind one load balancer the same (random at each start without)
  */
 export function dynamo(opts = {}) {
 	const base = opts.base ?? '/dynamo/';
@@ -176,6 +183,7 @@ export function dynamo(opts = {}) {
 	const timeout = opts.timeout ?? 30000;
 	const maxBody = opts.maxBody ?? MAX_BODY;
 	const origins = new Set(opts.origins);
+	const sealer = createSealer(opts.secret);
 	const guard = createGuard({ allowPrivate, filter: opts.filter });
 	const { lookup } = guard;
 	const rewriting = createRewriting();
@@ -370,13 +378,34 @@ export function dynamo(opts = {}) {
 		});
 	}
 
-	/** `uncontrolled`: the codec of a proxied URL asked for without the worker, else null (the worker's own fetch) */
-	function relay(req, res, target, uncontrolled = null, inert = false) {
+	/**
+	 * the target and header lists of a sealed relay request, or null when they
+	 * were not sealed for this server's key
+	 */
+	function unseal(req, target) {
+		try {
+			const session = sealer.session(req.headers['x-dy-s']);
+			const list = (name, label) => headerList(JSON.parse(session.openText(req.headers[name], label)));
+			const keyed = list('x-dy', 'h');
+			const loose = list('x-dy-n', 'n');
+			return keyed && loose ? { session, target: session.openText(target, 'u'), keyed, loose } : null;
+		} catch {
+			return null;
+		}
+	}
+
+	/**
+	 * `uncontrolled`: the codec of a proxied URL asked for without the worker, else null (the worker's own fetch)
+	 * `sealed`: what unseal() read, from a worker that seals
+	 */
+	function relay(req, res, target, uncontrolled = null, inert = false, sealed = null) {
 		const direct = uncontrolled !== null;
 		// what such a context runs or applies has to be rewritten here
 		const source = direct && /^(?:script|style)$/.test(req.headers['sec-fetch-dest']) ? req.headers['sec-fetch-dest'] : null;
 		const sends = req.method !== 'GET' && req.method !== 'HEAD';
-		if (sends && Number(req.headers['content-length']) > maxBody) return fail(res, 413, 'request body too large');
+		// (a sealed body is an iv and a tag longer than what it holds)
+		const overhead = sealed ? 28 : 0;
+		if (sends && Number(req.headers['content-length']) > maxBody + overhead) return fail(res, 413, 'request body too large');
 		let url;
 		try {
 			url = new URL(target);
@@ -394,8 +423,8 @@ export function dynamo(opts = {}) {
 			for (const h of ['accept', 'range', 'content-type', 'accept-language', 'user-agent', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform'])
 				if (req.headers[h]) addHeader(headers, h, req.headers[h]);
 		} else {
-			const keyed = parseMeta(req.headers['x-dy']);
-			const loose = parseMeta(req.headers['x-dy-n']);
+			const keyed = sealed ? sealed.keyed : parseMeta(req.headers['x-dy']);
+			const loose = sealed ? sealed.loose : parseMeta(req.headers['x-dy-n']);
 			if (!keyed || !loose) return fail(res, 400, 'bad request metadata');
 			for (const [k, v] of keyed) addHeader(headers, k, v);
 			for (const [k, v] of loose) addHeader(headers, k, v);
@@ -405,12 +434,13 @@ export function dynamo(opts = {}) {
 		if (!headers['accept-language'] && req.headers['accept-language'])
 			headers['accept-language'] = req.headers['accept-language'];
 		// (what is rewritten here has to arrive as text)
-		headers['accept-encoding'] = inert || source ? 'identity' : req.headers['accept-encoding'] || 'gzip, deflate, br';
+		// (sealed, the worker decompresses: it says what it can)
+		headers['accept-encoding'] = inert || source ? 'identity' : sealed ? headers['accept-encoding'] || 'identity' : req.headers['accept-encoding'] || 'gzip, deflate, br';
 		// the browser revalidating its cached copy of this relay response
 		const browserConditional = !!(req.headers['if-none-match'] || req.headers['if-modified-since']);
 		if (req.headers['if-none-match']) headers['if-none-match'] = req.headers['if-none-match'];
 		if (req.headers['if-modified-since']) headers['if-modified-since'] = req.headers['if-modified-since'];
-		if (req.headers['content-length'] && sends) headers['content-length'] = req.headers['content-length'];
+		if (req.headers['content-length'] && sends) headers['content-length'] = String(Math.max(0, req.headers['content-length'] - overhead));
 		if (req.headers['content-type'] && !headers['content-type']) headers['content-type'] = req.headers['content-type'];
 		headers.host = url.host;
 
@@ -433,8 +463,10 @@ export function dynamo(opts = {}) {
 				else if (PASS.has(lower)) out[lower] = value;
 			}
 			out.vary = vary.join(', ');
-			out['x-dy-h'] = encodeURIComponent(JSON.stringify(raw));
-			if (r.statusMessage) out['x-dy-st'] = encodeURIComponent(r.statusMessage);
+			// (sealed, they are encrypted instead of percent-encoded)
+			const text = sealed ? String : encodeURIComponent;
+			out['x-dy-h'] = text(JSON.stringify(raw));
+			if (r.statusMessage) out['x-dy-st'] = text(r.statusMessage);
 			let code = status;
 			if (direct) {
 				delete out['x-dy-h'];
@@ -467,29 +499,52 @@ export function dynamo(opts = {}) {
 			if (inert && code === 200 && req.method === 'GET' && /(?:html|xml)/i.test(type)) return rewritten(up, r, res, url, 'plain', 'document', out);
 			if (source && code === 200 && req.method === 'GET') return rewritten(up, r, res, url, uncontrolled, source, out);
 			// a HEAD's or a 204/304's body is empty; keep content-length honest
+			const body = sealed && req.method !== 'HEAD' && code !== 204 && code !== 304 ? sealed.session.body(r) : null;
 			try {
-				res.writeHead(code, out);
+				res.writeHead(code, sealed ? sealedHead(sealed.session, out) : out);
 			} catch {
 				return fail(res, 502, 'bad upstream headers');
 			}
-			r.pipe(res);
+			if (body) r.pipe(body).pipe(res);
+			else r.pipe(res);
 			r.on('error', () => res.destroy());
 		});
 		// (bodies are small enough to hand over whole, which HTTP/2 prefers)
 		if (!sends) up.end();
 		else {
+			const finish = (body) => {
+				if (!sealed) return up.end(body);
+				try {
+					body = sealed.session.open(body);
+				} catch {
+					up.destroy();
+					return fail(res, 400, 'key');
+				}
+				up.end(body);
+			};
 			const chunks = [];
 			let size = 0;
 			req.on('data', (c) => {
 				chunks.push(c);
 				// (one that did not say how long it is)
-				if ((size += c.length) > maxBody) req.destroy();
+				if ((size += c.length) > maxBody + overhead) req.destroy();
 			});
-			req.on('end', () => up.end(Buffer.concat(chunks)));
+			req.on('end', () => finish(Buffer.concat(chunks)));
 		}
 		res.on('close', () => {
 			if (!res.writableFinished) up.destroy();
 		});
+	}
+
+	// what stays readable on a sealed response: what the HTTP cache goes by
+	const CLEAR = ['cache-control', 'expires', 'etag', 'last-modified', 'age', 'date', 'pragma', 'vary', 'content-security-policy', 'x-dy-status'];
+	function sealedHead(session, out) {
+		const head = { 'content-type': 'application/octet-stream' };
+		for (const name of CLEAR) if (out[name] !== undefined) head[name] = out[name];
+		// (a 304 to the browser's revalidation carries neither)
+		if (out['x-dy-h'] !== undefined) head['x-dy-h'] = session.sealText(out['x-dy-h'], 'h');
+		if (out['x-dy-st'] !== undefined) head['x-dy-st'] = session.sealText(out['x-dy-st'], 't');
+		return head;
 	}
 
 	// --- the multiplexed relay (one WebSocket, many requests) --------------
@@ -633,6 +688,14 @@ export function dynamo(opts = {}) {
 		});
 	}
 	function takeTicket(req, res) {
+		let session = null;
+		if (req.headers['x-dy-s'] !== undefined) {
+			try {
+				session = sealer.session(req.headers['x-dy-s']);
+			} catch {
+				return fail(res, 400, 'key');
+			}
+		}
 		const chunks = [];
 		let size = 0;
 		req.on('data', (c) => {
@@ -641,7 +704,15 @@ export function dynamo(opts = {}) {
 		});
 		req.on('end', () => {
 			try {
-				const grant = JSON.parse(Buffer.concat(chunks).toString());
+				let body = Buffer.concat(chunks);
+				if (session) {
+					try {
+						body = session.open(body);
+					} catch {
+						return fail(res, 400, 'key');
+					}
+				}
+				const grant = JSON.parse(body.toString());
 				if (typeof grant?.t === 'string') grantTicket(grant);
 			} catch {}
 			res.writeHead(204, { 'cache-control': 'no-store' }).end();
@@ -699,25 +770,43 @@ export function dynamo(opts = {}) {
 		up.end();
 	}
 
+	/** is this URL's host this server's own, or its origin one named in `origins`? */
+	function ours(url, req) {
+		const { host = '', 'x-forwarded-host': forwarded = '' } = req.headers;
+		let from;
+		try {
+			from = new URL(url);
+		} catch {
+			return false;
+		}
+		// (a proxy in front may leave the port out of the Host it passes on)
+		return (
+			origins.has(from.origin) ||
+			[host, ...forwarded.split(',')].some((h) => {
+				h = h.trim().toLowerCase();
+				return h !== '' && (h === from.host || h === from.hostname);
+			})
+		);
+	}
+
 	/**
 	 * Is this WebSocket another site's page's? No same-origin policy keeps one
 	 * from opening it, with the visitor's cookies and from inside their network.
 	 * Browsers write these headers themselves; what sends no Origin is no page.
 	 */
 	function foreign(req) {
-		const { origin, host = '', 'x-forwarded-host': forwarded = '' } = req.headers;
-		if (origin === undefined || req.headers['sec-fetch-site'] === 'same-origin' || origins.has(origin)) return false;
-		let from;
-		try {
-			from = new URL(origin);
-		} catch {
-			return true;
-		}
-		// (a proxy in front may leave the port out of the Host it passes on)
-		return ![host, ...forwarded.split(',')].some((h) => {
-			h = h.trim().toLowerCase();
-			return h !== '' && (h === from.host || h === from.hostname);
-		});
+		const { origin } = req.headers;
+		return origin !== undefined && req.headers['sec-fetch-site'] !== 'same-origin' && !ours(origin, req);
+	}
+
+	/**
+	 * Is another site's page loading this proxied URL, as an image or a script
+	 * of its own? Those come with no Origin. A sandboxed frame of a proxied page
+	 * is "cross-site" too: its Referer, which no page can forge, tells them apart.
+	 */
+	function hotlinked(req) {
+		const from = req.headers['sec-fetch-site'];
+		return from !== undefined && from !== 'same-origin' && from !== 'none' && !ours(req.headers.referer, req);
 	}
 
 	/** handle a request under base; returns false when it is not ours */
@@ -734,7 +823,17 @@ export function dynamo(opts = {}) {
 				return true;
 			}
 			const params = new URLSearchParams(q === -1 ? '' : u.slice(q + 1));
-			relay(req, res, params.get('u'));
+			if (req.headers['x-dy-s'] === undefined) relay(req, res, params.get('u'));
+			else {
+				const sealed = unseal(req, params.get('u'));
+				if (sealed === null) fail(res, 400, 'key');
+				else relay(req, res, sealed.target, null, false, sealed);
+			}
+			return true;
+		}
+		if (name === 'k' && req.method === 'GET') {
+			res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' });
+			res.end(sealer.publicKey);
 			return true;
 		}
 		if (name === 'wt' && req.method === 'POST') {
@@ -778,6 +877,10 @@ export function dynamo(opts = {}) {
 				);
 				return true;
 			}
+			if (hotlinked(req)) {
+				fail(res, 403, 'not from this site');
+				return true;
+			}
 			let real = null;
 			let codec = null;
 			for (const c of ['plain', 'xor']) if ((real = codecFor((codec = c)).decode(u)) !== null) break;
@@ -803,8 +906,16 @@ export function dynamo(opts = {}) {
 			socket.on('error', () => socket.destroy());
 			socket.end('HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
 		} else if (name === 'm') {
+			const k = new URLSearchParams(u.slice(base.length + 2)).get('k');
+			let session = null;
+			try {
+				if (k !== null) session = sealer.session(k);
+			} catch {
+				socket.destroy();
+				return true;
+			}
 			const ws = acceptWebSocket(req, socket);
-			if (ws) serveMux(ws, (meta, body, out) => muxStart(req, meta, body, out), { maxBody });
+			if (ws) serveMux(ws, (meta, body, out) => muxStart(req, meta, body, out), { maxBody, session });
 		} else if (name === 'w') wsUpgrade(req, socket, head, new URLSearchParams(u.slice(base.length + 2)));
 		else {
 			const ws = acceptWebSocket(req, socket, ['wisp-v2', 'wisp-v1']);

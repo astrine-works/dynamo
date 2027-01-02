@@ -3,13 +3,16 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, get as httpGet, request as httpRequest } from 'node:http';
 import { createSecureServer } from 'node:http2';
+import { connect, createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { brotliDecompressSync, gunzipSync, gzipSync } from 'node:zlib';
 import { dynamo, isPrivate } from '../server/index.js';
+import { createSealer } from '../server/seal.js';
 import { createUpstream } from '../server/upstream.js';
 import { createCodec } from '../src/shared/url.js';
+import { createSeal } from '../src/sw/seal.js';
 import { createTransport } from '../src/sw/transport.js';
 
 const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', () => r(server.address().port)));
@@ -592,4 +595,156 @@ test('a rewritten script or stylesheet is compressed as the browser asks', async
 	const style = await fetched('/s.css', 'style', 'br');
 	assert.equal(style.headers['content-encoding'], 'br');
 	assert.match(brotliDecompressSync(style.body).toString(), /\/dynamo\/~\/https:cdn\.example\/a\.png/);
+});
+
+/** a TCP hop in front of `port` that keeps every byte both ways, as a proxy ending TLS would see them */
+async function tap(port) {
+	const seen = [];
+	const server = createTcpServer((client) => {
+		const onward = connect(port, '127.0.0.1');
+		client.on('data', (c) => seen.push(c)).pipe(onward);
+		onward.on('data', (c) => seen.push(c)).pipe(client);
+		client.on('error', () => onward.destroy());
+		onward.on('error', () => client.destroy());
+	});
+	return { port: await listen(server), server, text: () => Buffer.concat(seen).toString('latin1') };
+}
+
+test('what sits between the worker and the server reads no URL, header or body', async (t) => {
+	const upstream = createServer((req, res) => {
+		let b = '';
+		req.on('data', (c) => (b += c));
+		req.on('end', () => {
+			res.writeHead(200, { 'content-type': 'text/x-very-private', 'set-cookie': 'session=HUSHHUSH', 'content-encoding': 'gzip' });
+			res.end(gzipSync(`REPLYSECRET ${req.headers.cookie} ${req.headers.referer} ${b}`));
+		});
+	});
+	const up = await listen(upstream);
+	const dy = dynamo({ allowPrivate: true });
+	const proxy = createServer((req, res) => dy.handle(req, res) || res.writeHead(404).end());
+	proxy.on('upgrade', (req, socket, head) => dy.upgrade(req, socket, head) || socket.destroy());
+	const hop = await tap(await listen(proxy));
+	const base = `127.0.0.1:${hop.port}/dynamo/`;
+	t.after(() => {
+		dy.close();
+		proxy.closeAllConnections();
+		proxy.close();
+		hop.server.close();
+		upstream.close();
+	});
+	for (const mode of ['http', 'mux']) {
+		const transport = createTransport({ relay: `http://${base}r`, mux: `ws://${base}m`, mode });
+		const res = await transport.request(`http://127.0.0.1:${up}/HIDDENPATH?q=HIDDENQUERY`, {
+			method: 'POST',
+			keyed: [['cookie', 'auth=KEYEDSECRET']],
+			loose: [['referer', 'https://REFERERSECRET.example/']],
+			body: new TextEncoder().encode('PASSWORDSECRET').buffer,
+			cache: 'no-store',
+		});
+		assert.equal(new TextDecoder().decode(await res.arrayBuffer()), 'REPLYSECRET auth=KEYEDSECRET https://REFERERSECRET.example/ PASSWORDSECRET', mode);
+		assert.ok(res.headers.some(([k, v]) => k === 'set-cookie' && v === 'session=HUSHHUSH'), mode);
+		transport.close();
+	}
+	const wire = hop.text();
+	for (const secret of ['HIDDENPATH', 'HIDDENQUERY', 'KEYEDSECRET', 'REFERERSECRET', 'PASSWORDSECRET', 'REPLYSECRET', 'HUSHHUSH', 'very-private']) assert.ok(!wire.includes(secret), secret);
+});
+
+test('a restarted server is asked for its new key, over http and over the mux', async (t) => {
+	const upstream = createServer((req, res) => {
+		let b = '';
+		req.on('data', (c) => (b += c));
+		req.on('end', () => res.end(`${req.method} ${b}`));
+	});
+	const up = await listen(upstream);
+	let dy = dynamo({ allowPrivate: true });
+	const proxy = createServer((req, res) => dy.handle(req, res) || res.writeHead(404).end());
+	proxy.on('upgrade', (req, socket, head) => dy.upgrade(req, socket, head) || socket.destroy());
+	const base = `127.0.0.1:${await listen(proxy)}/dynamo/`;
+	t.after(() => {
+		dy.close();
+		proxy.closeAllConnections();
+		proxy.close();
+		upstream.close();
+	});
+	for (const mode of ['http', 'mux']) {
+		const transport = createTransport({ relay: `http://${base}r`, mux: `ws://${base}m`, mode });
+		const post = async () => {
+			const res = await transport.request(`http://127.0.0.1:${up}/`, { method: 'POST', keyed: [], loose: [], body: new TextEncoder().encode('once').buffer, cache: 'no-store' });
+			return new TextDecoder().decode(await res.arrayBuffer());
+		};
+		// (over the mux, the socket opened after the restart meets the old key)
+		if (mode === 'http') assert.equal(await post(), 'POST once');
+		else await transport.request(`http://127.0.0.1:${up}/`, { method: 'GET', keyed: [], loose: [], cache: 'no-store' }).then((r) => r.arrayBuffer()), transport.close(), await new Promise((r) => setTimeout(r, 100));
+		dy.close();
+		dy = dynamo({ allowPrivate: true });
+		assert.equal(await post(), 'POST once', mode);
+		transport.close();
+	}
+});
+
+test('servers given the same secret accept each other’s clients', async () => {
+	const [a, b, c] = [createSealer('shared'), createSealer('shared'), createSealer('other')];
+	assert.deepEqual(a.publicKey, b.publicKey);
+	assert.notDeepEqual(a.publicKey, c.publicKey);
+});
+
+test('a sealed body cut short is an error, not a shorter body', async (t) => {
+	const sealer = createSealer();
+	const proxyKey = createServer((req, res) => res.end(sealer.publicKey));
+	const port = await listen(proxyKey);
+	t.after(() => proxyKey.close());
+	const client = await createSeal({ url: `http://127.0.0.1:${port}/k` }).session();
+	const stream = sealer.session(client.id).body();
+	const chunks = [];
+	stream.on('data', (c) => chunks.push(c));
+	const ended = new Promise((r) => stream.on('end', r));
+	stream.end(Buffer.alloc(200_000, 'x'));
+	await ended;
+	const whole = Buffer.concat(chunks);
+	const open = async (bytes) => (await new Response(new Response(bytes).body.pipeThrough(client.body())).arrayBuffer()).byteLength;
+	assert.equal(await open(whole), 200_000);
+	// (without its last record: 4 bytes of length and an empty record's tag)
+	await assert.rejects(open(whole.subarray(0, whole.length - 20)));
+});
+
+test('another site cannot load through the proxied URLs', async (t) => {
+	let asked = 0;
+	const upstream = createServer((req, res) => res.end(`${++asked}`));
+	const up = await listen(upstream);
+	const dy = dynamo({ allowPrivate: true, origins: ['https://app.example.com'] });
+	const proxy = createServer((req, res) => dy.handle(req, res) || res.writeHead(404).end());
+	const port = await listen(proxy);
+	t.after(() => {
+		dy.close();
+		proxy.closeAllConnections();
+		proxy.close();
+		upstream.close();
+	});
+	const get = (headers) =>
+		new Promise((resolve) => httpGet(`http://127.0.0.1:${port}/dynamo/~/http:127.0.0.1:${up}/`, { headers }, (res) => res.resume().on('end', () => resolve(res.statusCode))));
+	const own = `http://127.0.0.1:${port}/dynamo/~/http:x.test/`;
+	const image = { 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'image' };
+
+	for (const headers of [
+		{ ...image, 'sec-fetch-site': 'cross-site' },
+		{ ...image, 'sec-fetch-site': 'cross-site', referer: 'https://other.test/' },
+		{ ...image, 'sec-fetch-site': 'same-site', referer: `http://127.0.0.1:${port + 1}/` },
+		{ 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'object' },
+	])
+		assert.equal(await get(headers), 403, JSON.stringify(headers));
+	assert.equal(asked, 0);
+
+	for (const headers of [
+		{},
+		{ ...image, 'sec-fetch-site': 'same-origin' },
+		{ ...image, 'sec-fetch-site': 'none' },
+		{ ...image, 'sec-fetch-site': 'cross-site', referer: own }, // a sandboxed frame
+		{ ...image, 'sec-fetch-site': 'cross-site', referer: 'https://app.example.com/' },
+	])
+		assert.equal(await get(headers), 200, JSON.stringify(headers));
+	assert.equal(asked, 5);
+
+	// (a link from elsewhere still opens: the page that loads the worker fetches nothing)
+	assert.equal(await get({ 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' }), 200);
+	assert.equal(asked, 5);
 });

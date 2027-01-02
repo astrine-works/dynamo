@@ -44,6 +44,7 @@ const PAINT = new Set(['fill', 'stroke', 'filter', 'clip-path', 'mask', 'marker'
 // the type a <script type=speculationrules> gets, here and in html.js
 const SPECULATION = 'text/dy-speculationrules';
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
 
 export function installDom(env) {
 	const { win, h, rw, codec } = env;
@@ -145,7 +146,14 @@ export function installDom(env) {
 		configurable: false,
 		enumerable: false,
 	});
-	const fragment = (html) => rw.fragment(env.blobInAll(String(html)), env.baseHref(), true);
+	// `el`: the element the markup is parsed for, which in SVG and MathML
+	// changes how it is read
+	const markupContext = (el) => {
+		if (el?.namespaceURI === SVG_NS) return /^(?:foreignObject|desc|title)$/.test(el.localName) ? undefined : 'svg';
+		if (el?.namespaceURI === MATHML_NS) return /^(?:mi|mo|mn|ms|mtext)$/.test(el.localName) ? undefined : 'math';
+		return undefined;
+	};
+	const fragment = (html, el) => rw.fragment(env.blobInAll(String(html)), env.baseHref(), true, markupContext(el));
 	// a srcdoc document: rewritten whole (no worker controls it), with the
 	// runtime, its base and referrer the creator's
 	const srcdocMarkup = (html) => {
@@ -714,13 +722,14 @@ export function installDom(env) {
 			function (s, v) {
 				if (isScript(this)) return s.call(this, rw.js(String(v)));
 				if (isStyle(this)) return s.call(this, subCss(String(v)));
-				s.call(this, this.localName === 'template' || !(this instanceof win.HTMLElement || this instanceof win.ShadowRoot) ? fragment(v) : fragment(v));
+				// (a shadow root's markup is parsed for its host)
+				s.call(this, fragment(v, this.host && this.nodeType === 11 ? this.host : this));
 				adoptFrames(this);
 			},
 		);
 		if (P.setHTMLUnsafe)
 			method(h, P, 'setHTMLUnsafe', function (n, html, ...rest) {
-				return n.call(this, fragment(html), ...rest);
+				return n.call(this, fragment(html, this.host && this.nodeType === 11 ? this.host : this), ...rest);
 			});
 	}
 	accessor(
@@ -731,17 +740,19 @@ export function installDom(env) {
 			return unHtml(g.call(this));
 		},
 		function (s, v) {
-			s.call(this, fragment(v));
+			s.call(this, fragment(v, this.parentNode));
 		},
 	);
 	method(h, E, 'insertAdjacentHTML', function (n, pos, html) {
-		const r = n.call(this, pos, fragment(html));
+		const outside = /^(?:beforebegin|afterend)$/i.test(pos);
+		const r = n.call(this, pos, fragment(html, outside ? this.parentNode : this));
 		adoptFrames(this.parentNode || this);
 		return r;
 	});
 	if (win.Range)
 		method(h, win.Range.prototype, 'createContextualFragment', function (n, html) {
-			return n.call(this, fragment(html));
+			const start = this.startContainer;
+			return n.call(this, fragment(html, start.nodeType === 1 ? start : start.parentNode));
 		});
 	if (win.DOMParser)
 		method(h, win.DOMParser.prototype, 'parseFromString', function (n, str, type) {

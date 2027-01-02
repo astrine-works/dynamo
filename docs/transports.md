@@ -16,6 +16,7 @@ flowchart LR
 |---|---|---|
 | TLS to the site is done by | the browser, using [Epoxy](https://github.com/MercuryWorkshop/epoxy-tls) or [libcurl.js](#libcurljs) | your server |
 | Your server can read the traffic | no, only host and port | yes |
+| A CDN or reverse proxy in front can read it | no, only host and port | no, it is [sealed](#what-the-relay-hides) |
 | Handshake the site sees | Epoxy's or libcurl's | Node's, or your visitor's browser with [curl-impersonate](#tls-fingerprints) |
 | HTTP cache | dynamo's own, in CacheStorage (256 MB) | the browser's |
 | Server CPU | a byte pipe | parses and forwards HTTP |
@@ -45,6 +46,16 @@ readable by your server**, so do not promise visitors otherwise:
 - A page that refuses conduit with a 403 is retried through the relay, and if that works the site
   stays on the relay.
 - A site whose connection fails in the browser's client is sent to the relay for ten minutes.
+
+If your server must never read anything, turn the fallback off. What conduit cannot load then does not
+load, and `ready` rejects where conduit cannot start at all:
+
+```js
+new Dynamo({ conduit: { fallback: false } });
+```
+
+Requests from contexts no service worker controls (see [Troubleshooting](troubleshooting.md#known-limitations))
+still reach your server as ordinary requests for a proxied URL.
 
 To use a Wisp server or an Epoxy build of your own:
 
@@ -88,6 +99,26 @@ new Dynamo({ transport: 'auto' });
 opens only six connections per host, it moves overflow onto one multiplexed WebSocket. `'http'` and
 `'mux'` force one or the other. Over HTTP/2, which you should be using in production, `'auto'` stays
 on plain requests.
+
+### What the relay hides
+
+The service worker and your server agree on a key (ECDH on P-256, then AES-256-GCM) and encrypt what
+they say to each other, on top of HTTPS: target URLs, request and response headers, cookies and bodies,
+over plain requests and the multiplexed socket alike. A CDN or reverse proxy that ends TLS in front of
+dynamo, and its logs, see sizes, timing, status codes, cache headers and which site-independent route
+was asked.
+
+It does not hide anything from:
+
+- **your dynamo server**, which makes the request to the site. Use conduit for that.
+- **something that changes what it forwards.** A proxy that rewrites responses could serve its own
+  service worker. Sealing is against reading, not tampering.
+- **proxied pages' WebSockets** under the relay, whose address and frames pass as they are (under
+  conduit they are TLS from the browser).
+- requests from contexts no service worker controls, which ask for a proxied URL directly.
+
+The server makes a new key each time it starts. Servers behind one load balancer need the same one:
+see the [`secret`](server.md#options) option.
 
 ## TLS fingerprints
 

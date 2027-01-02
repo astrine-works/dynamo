@@ -12,7 +12,7 @@ const SEARCH = 'https://duckduckgo.com/?q=%s';
 
 export class Dynamo {
 	/**
-	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'conduit' | 'auto' | 'http' | 'mux', directWebSockets?: string[], webrtc?: { iceServers?: { urls: string | string[], username?: string, credential?: string }[], direct?: boolean }, conduit?: { client?: 'epoxy' | 'libcurl', wisp?: string, module?: string } }} [opts]
+	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'conduit' | 'auto' | 'http' | 'mux', directWebSockets?: string[], webrtc?: { iceServers?: { urls: string | string[], username?: string, credential?: string }[], direct?: boolean }, conduit?: { client?: 'epoxy' | 'libcurl', wisp?: string, module?: string, fallback?: boolean } }} [opts]
 	 *   `transport`: 'conduit' (the default) does TLS in the browser, through Epoxy or
 	 *   (`conduit: { client: 'libcurl' }`) libcurl.js, and reaches the server over Wisp;
 	 *   it falls back to the relay (`'auto'`) where the server does not serve that client or the browser has no SharedWorker. 'auto' | 'http' | 'mux'
@@ -37,6 +37,7 @@ export class Dynamo {
 			// Conduit needs a SharedWorker and its client's module (an optional
 			// dependency, which the server serves when it is installed)
 			const conduit = wanted === 'conduit' && typeof SharedWorker !== 'undefined' && (await Dynamo.reachable(config.module));
+			if (!conduit && opts.conduit?.fallback === false) throw new Error('dynamo: conduit is unavailable here, and conduit.fallback is false');
 			if (wanted === 'conduit' && !conduit) console.warn(`dynamo: conduit is unavailable here (no SharedWorker, or no ${config.client} at`, config.module, '); using the relay');
 			if (conduit) {
 				params.set('conduit', opts.conduit ? JSON.stringify(opts.conduit) : '1');
@@ -45,6 +46,7 @@ export class Dynamo {
 				try {
 					conduitPage(window, this.base, config).connect();
 				} catch (err) {
+					if (opts.conduit?.fallback === false) throw err;
 					console.warn('dynamo: conduit setup failed, using the relay:', err);
 				}
 			} else if (wanted !== 'conduit' && wanted !== 'auto') params.set('transport', wanted);

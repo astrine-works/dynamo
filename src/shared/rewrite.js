@@ -17,6 +17,13 @@ const BYTE_RUNS = /[\uf780-\uf7ff]+/g;
 const percentDecode = (s) => s.replace(/(?:%[0-9a-fA-F]{2})+/g, safeDecode);
 // a path segment that climbs: "..", with either dot possibly written %2e
 const DOTDOT = /^(?:\.|%2e){2}$/i;
+// An http(s) URL (or a path) the URL parser would hand back as written: a
+// lower-case DNS name with no port or userinfo, no dot segments, and nothing it
+// percent-encodes or turns into '/'. Most URLs in a page are these, and parsing
+// them is most of what rewriting them costs.
+const PLAIN_TAIL = String.raw`(?:\/(?!\.|%2[eE])(?:[\w\-.~!$&()*+,;=:@%?#]|\/(?!\.|%2[eE]))*)?`;
+const PLAIN_URL = new RegExp(String.raw`^(https?):\/\/((?!xn--|[^/?#]*\.xn--)(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*)(${PLAIN_TAIL})$`);
+const PLAIN_PATH = new RegExp(`^${PLAIN_TAIL}$`);
 const safeDecode = (s) => {
 	try {
 		return decodeURIComponent(s);
@@ -56,6 +63,23 @@ export function createRewriter(codec, opts = {}) {
 		return /^https?:/.test(base) ? new URL(new URL(base).origin + u.href.slice(origin.length)) : u;
 	}
 
+	// the http(s) origin of the base last asked about (a document's scripts and
+	// root-relative URLs all share one)
+	let lastBase;
+	let lastOrigin = null;
+	function originOf(base) {
+		if (base !== lastBase) {
+			lastBase = base;
+			try {
+				const u = new URL(base);
+				lastOrigin = u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : null;
+			} catch {
+				lastOrigin = null;
+			}
+		}
+		return lastOrigin;
+	}
+
 	/** does this relative URL climb above the root of `base`? */
 	function climbs(v, base) {
 		let depth;
@@ -85,22 +109,47 @@ export function createRewriter(codec, opts = {}) {
 	// (base: the script's real URL, where it has one of its own)
 	const js = (code, base) => {
 		if (base === undefined) return rewriteJs(code, spec);
-		let from;
-		try {
-			const u = new URL(base);
-			if (u.protocol === 'http:' || u.protocol === 'https:') from = u.origin;
-		} catch {}
-		return rewriteJs(code, (u) => spec(u, base), from);
+		return rewriteJs(code, (u) => spec(u, base), originOf(base) ?? undefined);
 	};
 	// URL attribute selectors, against URLs in proxy form
 	const selectors = createSelectors(codec);
 	const select = (selector, base) => selectors.translate(selector, base);
+
+	// what the URLs written under one base came to: a page names the same ones
+	// over and over
+	// (where they do not repeat, keeping them costs more than it saves: a base
+	// whose first few hundred were mostly new is no longer kept for)
+	const seen = new Map();
+	let seenBase;
+	let hits = 0;
+	let misses = 0;
 
 	/**
 	 * a navigation URL as written in a document whose real base is `base`:
 	 * its proxy form, or null when it can stay as it is
 	 */
 	function nav(value, base, kind) {
+		// (a frame's is rewritten differently, and opts.frame is told of each;
+		// a long one, a data: URL mostly, is not worth holding on to)
+		if (typeof value !== 'string' || value.length > 2048 || FRAMEISH.has(kind)) return resolve(value, base, kind);
+		if (base !== seenBase) {
+			seen.clear();
+			seenBase = base;
+			hits = misses = 0;
+		}
+		if (misses >= 256 && hits < misses >> 2) return resolve(value, base, kind);
+		let r = seen.get(value);
+		if (r !== undefined) hits++;
+		else {
+			misses++;
+			r = resolve(value, base, kind);
+			if (seen.size >= 1024) seen.clear();
+			seen.set(value, r);
+		}
+		return r;
+	}
+
+	function resolve(value, base, kind) {
 		const v = String(value).replace(TRIM, '').replace(STRIP, '');
 		if (BYTES.test(v) && !/^(?:javascript|data):/i.test(v)) return navBytes(v, base, kind);
 		// a frame's address: whoever answers its navigation has to know it is a
@@ -131,12 +180,18 @@ export function createRewriter(codec, opts = {}) {
 				return `${codec.full}!/data?u=${encodeURIComponent(v)}`;
 			}
 			if (scheme !== 'http' && scheme !== 'https') return null;
+			const plain = PLAIN_URL.exec(v);
+			if (plain !== null && plain[2] !== host) return codec.full + codec.token(`${scheme}://${plain[2]}`) + (plain[3] || '/');
 			const u = target(v, base);
 			return u && codec.encode(u);
 		}
 		const c0 = v.charCodeAt(0);
 		const c1 = v.charCodeAt(1);
 		if (c0 === 47 || c0 === 92) {
+			if (c1 !== 47 && c1 !== 92 && !v.startsWith(prefix) && PLAIN_PATH.test(v)) {
+				const from = originOf(base);
+				if (from !== null && from !== origin) return prefix + codec.token(from) + v;
+			}
 			const u = target(v, base);
 			if (u === null) return null;
 			const p = codec.path(u);
@@ -235,9 +290,9 @@ export function createRewriter(codec, opts = {}) {
 		document(url, extra) {
 			return new HtmlRewriter(htmlContext(url, extra));
 		},
-		/** one-shot rewrite of a fragment (no injection); full: every URL */
-		fragment(html, base, full) {
-			return rewriteHtml(html, { ...htmlContext(base, { inject: '', full }), inject: '' });
+		/** one-shot rewrite of a fragment (no injection); full: every URL; context: 'svg' or 'math' when it is for such an element */
+		fragment(html, base, full, context) {
+			return rewriteHtml(html, { ...htmlContext(base, { inject: '', full }), inject: '', context });
 		},
 		/** a URL a document no worker controls asks for */
 		sub(value, base) {

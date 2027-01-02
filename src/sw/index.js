@@ -18,6 +18,7 @@ import { createRewriter } from '../shared/rewrite.js';
 import { createCodec } from '../shared/url.js';
 import { bytesDecoder, charsetOf, encodeBytes, isUtf8, readScript, readStyle } from '../shared/charset.js';
 import { createTransport } from './transport.js';
+import { createSeal } from './seal.js';
 import { createConduitTransport, withFallback } from '../conduit/index.js';
 import { conduitConfig } from '../conduit/page.js';
 
@@ -34,7 +35,14 @@ const clientUrl = `${origin}${base}client.js?v=${typeof __CLIENT_VERSION__ === '
 // responses vary on, so a page asking the browser's HTTP cache for one (with the
 // Set-Cookie lines it lists) does not get it
 let secrets = { realm: crypto.randomUUID(), relay: crypto.randomUUID() };
+// what is said to the server is sealed; the key pair is kept, or the HTTP
+// cache would know none of the requests of the worker before this one
+const seal = createSeal({
+	url: `${origin}${base}k`,
+	keep: { get: () => read('seal'), put: (pair) => store('seal', pair) },
+});
 const relayTransport = createTransport({
+	seal,
 	key: () => secrets.relay,
 	relay: `${origin}${base}r`,
 	mux: `${origin.replace(/^http/, 'ws')}${base}m`,
@@ -71,7 +79,11 @@ async function conduitPort() {
 }
 const holderLeft = async () => holder !== null && !(await sw.clients.get(holder));
 const conduit = conduitCfg ? createConduitTransport(conduitPort, { left: holderLeft }) : null;
-const transport = conduit ? withFallback(conduit, relayTransport) : relayTransport;
+// (fallback: false: the server never gets to read anything, so what conduit
+// cannot load is not loaded)
+const transport = !conduit ? relayTransport : conduitCfg.fallback === false ? conduit : withFallback(conduit, relayTransport);
+// (the key is agreed while the worker installs, not while a page waits)
+if (!conduit) seal.session().catch(() => {});
 
 // ?rtc=<json>: the operator's TURN servers for WebRTC ({ iceServers })
 let rtc = null;
@@ -235,15 +247,20 @@ async function store(key, value) {
 		d.transaction('kv', 'readwrite').objectStore('kv').put(value, key);
 	} catch {}
 }
-const ready = (async () => {
+async function read(key) {
 	try {
 		const d = await db();
-		const read = (key) =>
-			new Promise((resolve) => {
-				const r = d.transaction('kv').objectStore('kv').get(key);
-				r.onsuccess = () => resolve(r.result);
-				r.onerror = () => resolve(null);
-			});
+		return await new Promise((resolve) => {
+			const r = d.transaction('kv').objectStore('kv').get(key);
+			r.onsuccess = () => resolve(r.result);
+			r.onerror = () => resolve(null);
+		});
+	} catch {
+		return null;
+	}
+}
+const ready = (async () => {
+	try {
 		const [cookies, seen, kept] = await Promise.all([read('cookies'), read('tops'), read('secrets')]);
 		for (const [k, v] of seen || []) tops.set(k, v);
 		if (kept) secrets = kept;
@@ -325,6 +342,16 @@ async function hear(d, known) {
 	}
 }
 
+/** a socket's cookies to the server, sealed; again under its new key if it restarted */
+async function sendGrant(text, again = false) {
+	const session = await seal.session();
+	const res = await fetch(`${origin}${base}wt`, { method: 'POST', headers: { 'x-dy': '1', 'x-dy-s': session.id }, body: await session.seal(new TextEncoder().encode(text)), credentials: 'omit', cache: 'no-store' });
+	if (!again && res.headers.get('x-dy-error') === 'key') {
+		await seal.forget(session);
+		return sendGrant(text, true);
+	}
+}
+
 /**
  * A page's WebSocket: the cookies of its handshake, HttpOnly ones among them,
  * are handed to whoever makes it, never to the page. `from` is the origin of
@@ -345,7 +372,7 @@ async function grantSocket({ url, x, t, c }, from) {
 	} catch {}
 	const grant = { url, cookie, origin: from };
 	if (c) await conduit?.post({ type: 'ws-grant', ticket: t, ws: grant });
-	else await fetch(`${origin}${base}wt`, { method: 'POST', headers: { 'x-dy': '1' }, body: JSON.stringify({ t, ...grant }), credentials: 'omit', cache: 'no-store' }).catch(() => {});
+	else await sendGrant(JSON.stringify({ t, ...grant })).catch(() => {});
 }
 
 // --- routing -----------------------------------------------------------------

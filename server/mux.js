@@ -8,6 +8,9 @@
 //                     3 REQ_END, 8 CANCEL
 //   server -> client: 4 HEAD (JSON { s, t, h }), 5 DATA (bytes), 6 END,
 //                     7 ERR (JSON { e })
+// Sealed (`session`, server/seal.js), every payload there is gets encrypted,
+// with the frame's first five bytes as AAD. (END, REQ_END and CANCEL have none:
+// sealing is against reading, not against what can forge frames.)
 import { createHash } from 'node:crypto';
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -145,18 +148,18 @@ export function acceptWebSocket(req, socket, prefer = []) {
  * @param {(meta: object, body: Buffer | null, out: object) => void} start
  *   starts an upstream request; out has head(obj), data(buf), end(), error(msg)
  *   and onabort
- * @param {{ maxBody?: number }} [o]  bytes of request bodies held at once, all streams together
+ * @param {{ maxBody?: number, session?: object }} [o]  `maxBody`: bytes of request bodies held at once, all streams together
  */
-export function serveMux(ws, start, { maxBody = Infinity } = {}) {
+export function serveMux(ws, start, { maxBody = Infinity, session = null } = {}) {
 	const streams = new Map();
 	let held = 0;
 	const send = (type, id, payload) => {
-		const p = typeof payload === 'string' ? Buffer.from(payload) : (payload ?? Buffer.alloc(0));
-		const b = Buffer.allocUnsafe(5 + p.length);
-		b[0] = type;
-		b.writeUInt32BE(id, 1);
-		p.copy(b, 5);
-		return ws.send(b);
+		let p = typeof payload === 'string' ? Buffer.from(payload) : (payload ?? Buffer.alloc(0));
+		const head = Buffer.allocUnsafe(5);
+		head[0] = type;
+		head.writeUInt32BE(id, 1);
+		if (session && p.length) p = session.seal(p, head);
+		return ws.send(Buffer.concat([head, p], 5 + p.length));
 	};
 	const drop = (id) => {
 		const s = streams.get(id);
@@ -173,7 +176,15 @@ export function serveMux(ws, start, { maxBody = Infinity } = {}) {
 		if (msg.length < 5) return;
 		const type = msg[0];
 		const id = msg.readUInt32BE(1);
-		const payload = msg.subarray(5);
+		let payload = msg.subarray(5);
+		if (session && payload.length) {
+			try {
+				payload = session.open(payload, msg.subarray(0, 5));
+			} catch {
+				// (a key from before a restart: 4001 has the client ask again)
+				return ws.close(4001);
+			}
+		}
 		if (type === 1) {
 			// (an id in use is its first request's)
 			if (streams.has(id)) return;

@@ -21,16 +21,19 @@
 import { maskTrail, unmaskTrail } from './charset.js';
 import { ATTRIBUTE, ATTRIBUTE_HINT, cssUnescape } from './selector.js';
 
-const ATTR_NAV = {
-	base: 'href',
-	a: 'href',
-	area: 'href',
-	form: 'action',
-	iframe: 'src',
-	frame: 'src',
-	object: 'data',
-	embed: 'src',
-};
+// (Maps: a page names its elements, <constructor> included)
+const ATTR_NAV = new Map(
+	Object.entries({
+		base: 'href',
+		a: 'href',
+		area: 'href',
+		form: 'action',
+		iframe: 'src',
+		frame: 'src',
+		object: 'data',
+		embed: 'src',
+	}),
+);
 const RAW = new Set([
 	'script',
 	'style',
@@ -105,6 +108,8 @@ export function decodeAttr(v) {
 	);
 }
 
+const ESCAPABLE = /[&"\u0080-\uffff]/;
+
 /**
  * escape a value for a double-quoted attribute; characters outside ASCII
  * that are not byte stand-ins (U+F780-U+F7FF) become references, so the
@@ -113,6 +118,8 @@ export function decodeAttr(v) {
  * and stay references.
  */
 export function escapeAttr(v, raw) {
+	// (most values: nothing to escape, without the Unicode-aware replace)
+	if (!ESCAPABLE.test(v)) return v;
 	let kept = null;
 	if (raw !== undefined && raw.indexOf('&') !== -1)
 		kept = raw
@@ -125,13 +132,54 @@ export function escapeAttr(v, raw) {
 }
 
 /**
- * the text of a <script> or <style> in SVG, MathML or XML, where it is ordinary
- * character data: references are decoded, CDATA sections taken as they are
+ * In SVG, MathML and XML a <script> or <style> holds markup like any other
+ * element: this reads its character data from s[i] to the next tag, as the
+ * text the browser joins it into (references decoded, CDATA sections taken as
+ * they are, comments left out). Null when more of it may be on the way.
  */
-function decodeText(text) {
-	const parts = text.split(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/);
-	for (let i = 0; i < parts.length; i += 2) parts[i] = decodeAttr(parts[i]);
-	return parts.join('');
+function characterData(s, i, final) {
+	const n = s.length;
+	let text = '';
+	let at = i;
+	let from = i;
+	for (;;) {
+		const lt = s.indexOf('<', at);
+		if (lt === -1) {
+			if (!final) return null;
+			return { end: n, text: text + decodeAttr(s.slice(from)) };
+		}
+		// (what the '<' opens has to be here to be told)
+		if (!final && n - lt < 9) return null;
+		const c = s.charCodeAt(lt + 1);
+		if (isAlpha(c) || (c === 47 && isAlpha(s.charCodeAt(lt + 2)))) return { end: lt, text: text + decodeAttr(s.slice(from, lt)) };
+		if (c !== 33 && c !== 63 && c !== 47) {
+			at = lt + 1;
+			continue;
+		}
+		text += decodeAttr(s.slice(from, lt));
+		let e;
+		if (s.startsWith('<![CDATA[', lt)) {
+			e = s.indexOf(']]>', lt + 9);
+			text += s.slice(lt + 9, e === -1 ? n : e);
+			if (e !== -1) e += 3;
+		} else if (s.startsWith('<!--', lt)) e = commentEnd(s, lt);
+		else {
+			e = s.indexOf('>', lt + 2);
+			if (e !== -1) e += 1;
+		}
+		if (e === -1) {
+			if (!final) return null;
+			e = n;
+		}
+		at = from = e;
+	}
+}
+
+// is the tag at s[lt] the end tag of `name`?
+function closes(s, lt, name) {
+	if (s.charCodeAt(lt + 1) !== 47 || s.substr(lt + 2, name.length).toLowerCase() !== name) return false;
+	const c = s.charCodeAt(lt + 2 + name.length);
+	return isSpace(c) || c === 47 || c === 62;
 }
 
 const isAlpha = (c) => (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
@@ -230,6 +278,7 @@ function attrValue(s, a) {
  * @property {(html: string, base: string) => string} [srcdoc] rewrite a srcdoc document
  * @property {string} [charset] the document's charset (else its <meta>'s)
  * @property {(selector: string, base: string) => string} [select] translate URL attribute selectors
+ * @property {'svg' | 'math'} [context] the kind of element a fragment is for, when it is not HTML
  */
 
 export class HtmlRewriter {
@@ -242,6 +291,12 @@ export class HtmlRewriter {
 		// [name, its children are foreign, 'svg' | 'math' when they are]
 		this.ns = [];
 		this.open = new Map(); // HTML elements open around it: name -> how many
+		// a fragment for an SVG or MathML element is read as its content, and no
+		// tag in it closes that element
+		if (ctx.context) this.ns.push([ctx.context, true, ctx.context]);
+		this.floor = this.ns.length;
+		// the <script> and <style> elements of SVG, MathML or XML open around it
+		this.data = [];
 		this.foreign = false; // the tag being rewritten is SVG or MathML
 		this.charset = ctx.charset;
 		this.buf = '';
@@ -249,7 +304,6 @@ export class HtmlRewriter {
 		this.rawJs = false; // ... and it is a script to rewrite
 		this.rawCss = false; // ... a style sheet
 		this.rawMap = false; // ... an import map
-		this.rawForeign = false; // ... in SVG or MathML
 		this.injected = !ctx.inject;
 		this.plain = false; // after <plaintext>
 	}
@@ -262,7 +316,8 @@ export class HtmlRewriter {
 	end() {
 		let out = this.run(true);
 		// (at the end: what came before is already on its way, and may be a doctype)
-		if (!this.injected) out += (this.raw === null ? '' : `</${this.raw}>`) + this.inject();
+		const open = this.raw ?? this.data[this.data.length - 1]?.name;
+		if (!this.injected) out += (open === undefined ? '' : `</${open}>`) + this.inject();
 		return out;
 	}
 
@@ -276,7 +331,9 @@ export class HtmlRewriter {
 		const s = this.buf;
 		const n = s.length;
 		let i = 0;
+		// the source is copied only around what changes: out + s.slice(from, i)
 		let out = '';
+		let from = 0;
 		let eq = 0; // the next '=', looked up only once passed
 		if (this.plain) {
 			this.buf = '';
@@ -294,35 +351,61 @@ export class HtmlRewriter {
 						let keep = Math.max(i, n - this.raw.length - 2);
 						// (not splitting a surrogate pair: each half alone encodes as U+FFFD)
 						if (keep > i && (s.charCodeAt(keep - 1) & 0xfc00) === 0xd800) keep--;
-						out += s.slice(i, keep);
 						i = keep;
 						break;
 					}
-					out += this.rawText(s.slice(i));
-					i = n;
-					break;
 				}
-				out += this.rawText(s.slice(i, close));
-				i = close;
+				const end = close === -1 ? n : close;
+				if (this.rawJs || this.rawCss || this.rawMap) {
+					const text = s.slice(i, end);
+					const r = this.rawText(text);
+					if (r !== text) {
+						out += s.slice(from, i) + r;
+						from = end;
+					}
+				}
+				i = end;
+				if (close === -1) break;
 				this.raw = null;
 				this.rawJs = false;
 				this.rawCss = false;
 				this.rawMap = false;
 				continue;
 			}
+			// is the tag at i the end of the script or style its text is in?
+			let closing = false;
+			// (indexing an empty array at -1 on every tag is slow)
+			const d = this.data.length ? this.data[this.data.length - 1] : undefined;
+			// (a tag that broke out of the SVG has closed it)
+			if (d?.node !== undefined && this.ns[d.depth - 1] !== d.node) {
+				this.data.pop();
+				continue;
+			}
+			// (text inside an element of its own is that element's)
+			if (d !== undefined && (d.node === undefined || this.ns.length === d.depth)) {
+				const data = characterData(s, i, final);
+				if (data === null) break;
+				const { end, text } = data;
+				closing = end < n && closes(s, end, d.name);
+				if (end < n && !closing) d.mixed = true;
+				if (end > i) {
+					const r = this.dataText(d, text, s.slice(i, end));
+					if (r !== null) {
+						out += s.slice(from, i) + r;
+						from = end;
+					}
+					i = end;
+					if (i >= n) break;
+				}
+			}
 			const lt = s.indexOf('<', i);
 			if (lt === -1) {
-				out += s.slice(i);
 				i = n;
 				break;
 			}
-			if (lt > i) out += s.slice(i, lt);
 			i = lt;
 			if (lt + 1 >= n) {
-				if (final) {
-					out += '<';
-					i = n;
-				}
+				if (final) i = n;
 				break;
 			}
 			const c = s.charCodeAt(lt + 1);
@@ -331,7 +414,8 @@ export class HtmlRewriter {
 				let e;
 				if (s.startsWith('<!--', lt)) {
 					e = commentEnd(s, lt);
-				} else if (s.startsWith('<![CDATA[', lt) && this.isForeign()) {
+				} else if (s.startsWith('<![CDATA[', lt) && this.isForeign() && !(this.floor && lt === 0)) {
+					// (Chrome reads one that opens a fragment as a bogus comment)
 					e = s.indexOf(']]>', lt + 9);
 					if (e !== -1) e += 3;
 				} else {
@@ -340,12 +424,14 @@ export class HtmlRewriter {
 				}
 				if (e === -1) {
 					if (final) {
-						out += this.inject() + s.slice(lt);
+						if (!this.injected) {
+							out += s.slice(from, lt) + this.inject();
+							from = lt;
+						}
 						i = n;
 					}
 					break;
 				}
-				out += s.slice(lt, e);
 				i = e;
 				continue;
 			}
@@ -357,45 +443,65 @@ export class HtmlRewriter {
 				if (e !== -1 && eq !== -1 && eq < e) e = (parseTag(s, lt + 1)?.end ?? 0) - 1;
 				if (e < 0) {
 					if (final) {
-						out += this.inject() + s.slice(lt);
+						if (!this.injected) {
+							out += s.slice(from, lt) + this.inject();
+							from = lt;
+						}
 						i = n;
 					}
 					break;
 				}
-				if (!this.injected && /^<\/(?:head|body|html)[\s>/]/i.test(s.slice(lt, e + 1)))
-					out += this.inject();
-				this.leave(s.slice(lt + 2, e));
-				out += s.slice(lt, e + 1);
+				if (!this.injected && /^<\/(?:head|body|html)[\s>/]/i.test(s.slice(lt, e + 1))) {
+					out += s.slice(from, lt) + this.inject();
+					from = lt;
+				}
+				this.leave(s, lt + 2, e);
+				if (closing) this.data.pop();
 				i = e + 1;
 				continue;
 			}
 			if (!isAlpha(c)) {
-				out += '<';
 				i = lt + 1;
 				continue;
 			}
 			const tag = parseTag(s, lt);
 			if (tag === null) {
 				if (final) {
-					out += this.inject() + s.slice(lt);
+					if (!this.injected) {
+						out += s.slice(from, lt) + this.inject();
+						from = lt;
+					}
 					i = n;
 				}
 				break;
 			}
-			if (!this.injected && !BEFORE_INJECT.has(tag.name)) out += this.inject();
+			if (!this.injected && !BEFORE_INJECT.has(tag.name)) {
+				out += s.slice(from, lt) + this.inject();
+				from = lt;
+			}
 			this.foreign = this.enter(s, tag);
-			out += this.tag(s, lt, tag);
+			const rewritten = this.tag(s, lt, tag);
+			if (rewritten !== null) {
+				out += s.slice(from, lt) + rewritten;
+				from = tag.end;
+			}
 			i = tag.end;
-			// in foreign content only scripts and style sheets are taken whole, and
-			// <x/> closes itself; in HTML the '/' means nothing
-			if (
-				RAW.has(tag.name) &&
-				((!this.foreign && !this.ctx.xml) ||
-					(!tag.selfClose && (tag.name === 'script' || tag.name === 'style')))
-			) {
+			// raw text elements are HTML's only: in SVG, MathML and XML a script or
+			// style sheet has markup inside, and <x/> closes itself
+			if (this.foreign || this.ctx.xml) {
+				if (!tag.selfClose && (tag.name === 'script' || tag.name === 'style')) {
+					this.data.push({
+						name: tag.name,
+						node: this.foreign ? this.ns[this.ns.length - 1] : undefined,
+						depth: this.ns.length,
+						js: tag.name === 'script' && this.scriptIsJs,
+						css: tag.name === 'style' && !!this.ctx.full,
+						mixed: false,
+					});
+				}
+			} else if (RAW.has(tag.name)) {
 				if (tag.name === 'plaintext') {
 					this.plain = true;
-					out += s.slice(i);
 					i = n;
 					break;
 				}
@@ -404,11 +510,10 @@ export class HtmlRewriter {
 				this.rawCss = tag.name === 'style' && !!this.ctx.full;
 				// (import maps in any mode: module specifiers are rewritten in any)
 				this.rawMap = tag.name === 'script' && this.scriptIsMap;
-				this.rawForeign = this.foreign;
 			}
 		}
 		this.buf = i < n ? s.slice(i) : '';
-		return out;
+		return out + s.slice(from, i);
 	}
 
 	/** the text of a raw element, rewritten */
@@ -417,13 +522,26 @@ export class HtmlRewriter {
 		const map = (u) => this.ctx.nav(u, this.base, 'sub');
 		// (root-relative in an import map: the site's, as in the scripts)
 		if (this.rawMap) return importMap(text, (u) => (u.charCodeAt(0) === 47 ? this.ctx.spec(u, this.base) : map(u)));
+		return this.rawJs ? this.js(text) : this.css(text);
+	}
+
+	css(text) {
 		const { select } = this.ctx;
-		const fn = this.rawJs ? (v) => this.js(v) : (v) => css(v, map, select && ((sel) => select(sel, this.base)));
-		if (!(this.rawForeign || this.ctx.xml) || (text.indexOf('&') === -1 && text.indexOf('<![CDATA[') === -1))
-			return fn(text);
-		const v = decodeText(text);
-		const r = fn(v);
-		return r === v ? text : escapeAttr(r, text).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+		return css(text, (u) => this.ctx.nav(u, this.base, 'sub'), select && ((sel) => select(sel, this.base)));
+	}
+
+	/**
+	 * what replaces `source`, the markup of the character data `text` of the
+	 * script or style `d`, or null to leave it
+	 */
+	dataText(d, text, source) {
+		if (!d.js && !d.css) return null;
+		// a script with elements inside runs the pieces joined up, whatever
+		// they were apart (`loc<g/>ation`), and no real one has them: it is
+		// left nothing to run
+		if (d.js && d.mixed) return /\S/.test(text) ? '' : null;
+		const r = d.js ? this.js(text) : this.css(text);
+		return r === text ? null : escapeAttr(r, source).replace(/</g, '&lt;').replace(/>/g, '&gt;');
 	}
 
 	/** the script rewriter, not misled by a legacy charset's second bytes */
@@ -445,7 +563,7 @@ export class HtmlRewriter {
 			(BREAKOUT.has(name) ||
 				(name === 'font' && attrs.some((a) => a.name === 'color' || a.name === 'face' || a.name === 'size')))
 		) {
-			while (this.isForeign()) this.ns.pop();
+			while (this.ns.length > this.floor && this.isForeign()) this.ns.pop();
 			foreign = false;
 		}
 		// (inside the other root it is one more element of that one, but for
@@ -472,37 +590,49 @@ export class HtmlRewriter {
 	 * an end tag closes the element it names and all inside it: one that names
 	 * an HTML element around an unclosed <svg> or <math> ends that too
 	 */
-	leave(text) {
-		const name = /^[^\s/>]*/.exec(text)[0].toLowerCase();
+	leave(s, from, to) {
+		let e = from;
+		while (e < to) {
+			const c = s.charCodeAt(e);
+			if (isSpace(c) || c === 47 || c === 62) break;
+			e++;
+		}
+		const name = s.slice(from, e).toLowerCase();
 		if (this.ns.length) {
 			// (</p> and </br> end foreign content, as their start tags do)
-			if (name === 'p' || name === 'br') while (this.isForeign()) this.ns.pop();
-			for (let k = this.ns.length - 1; k >= 0; k--)
+			if (name === 'p' || name === 'br') while (this.ns.length > this.floor && this.isForeign()) this.ns.pop();
+			for (let k = this.ns.length - 1; k >= this.floor; k--)
 				if (this.ns[k][0] === name) {
 					this.ns.length = k;
 					return;
 				}
 			if (!this.open.get(name) || KEEPS_OPEN.has(name)) return;
-			this.ns.length = 0;
+			this.ns.length = this.floor;
 		}
 		const open = this.open.get(name);
 		if (open) this.open.set(name, open - 1);
 	}
 
-	/** a start tag, rewritten */
+	/** the attribute's text, replaced */
+	set(a, text) {
+		(this.edits ||= []).push([a, text]);
+	}
+
+	/** the attribute with a new value */
+	put(s, a, value) {
+		this.set(a, `${s.slice(a.start, a.start + a.name.length)}="${escapeAttr(value, s.slice(a.vs, a.ve))}"`);
+	}
+
+	/** a start tag rewritten, or null when it stays as written */
 	tag(s, lt, tag) {
 		const { name, attrs } = tag;
-		const ctx = this.ctx;
-		let edits = null; // [attr, newRawAttributeText]
-		const set = (a, text) => {
-			(edits ||= []).push([a, text]);
-		};
-		// the attribute with a new value
-		const put = (a, value) =>
-			set(a, `${s.slice(a.start, a.start + a.name.length)}="${escapeAttr(value, s.slice(a.vs, a.ve))}"`);
-		const navAttr = ATTR_NAV[name];
 		this.scriptIsJs = false;
 		this.scriptIsMap = false;
+		// (a <script> with no attributes still has a text to rewrite)
+		if (attrs.length === 0 && name !== 'script') return null;
+		const ctx = this.ctx;
+		this.edits = null;
+		const navAttr = ATTR_NAV.get(name);
 
 		let scriptType = null;
 		let metaEquiv = null;
@@ -514,7 +644,7 @@ export class HtmlRewriter {
 				if (a.vs >= 0) {
 					const v = attrValue(s, a);
 					const r = this.js(v);
-					if (r !== v) put(a, r);
+					if (r !== v) this.put(s, a, r);
 				}
 				continue;
 			}
@@ -522,7 +652,7 @@ export class HtmlRewriter {
 				if (a.vs >= 0) {
 					const v = attrValue(s, a);
 					const r = ctx.nav(v, this.base, name);
-					if (r !== null && r !== v) put(a, r);
+					if (r !== null && r !== v) this.put(s, a, r);
 				}
 				continue;
 			}
@@ -535,20 +665,20 @@ export class HtmlRewriter {
 							.filter(Boolean)
 							.map((u) => ctx.nav(u, this.base, 'ping') ?? u)
 							.join(' ');
-						if (r !== v) put(a, r);
+						if (r !== v) this.put(s, a, r);
 					}
 					break;
 				case 'srcdoc':
 					if ((name === 'iframe' || name === 'frame') && ctx.srcdoc) {
 						const v = attrValue(s, a);
-						put(a, ctx.srcdoc(v, this.base));
+						this.put(s, a, ctx.srcdoc(v, this.base));
 					}
 					break;
 				case 'sandbox':
 					if (name === 'iframe' || name === 'frame') {
 						const v = attrValue(s, a);
 						if (!/(?:^|\s)allow-same-origin(?:\s|$)/i.test(v))
-							put(a, `${v}${SANDBOX_MARK}`);
+							this.put(s, a, `${v}${SANDBOX_MARK}`);
 					}
 					break;
 				case 'type':
@@ -564,8 +694,8 @@ export class HtmlRewriter {
 		}
 
 		if (ctx.full) {
-			const sub = ATTR_SUB[name];
-			const map = (u) => ctx.nav(u, this.base, 'sub');
+			const sub = ATTR_SUB.get(name);
+			let map;
 			const animates =
 				this.foreign &&
 				(name === 'set' || name === 'animate') &&
@@ -578,11 +708,12 @@ export class HtmlRewriter {
 				const url = href || (sub && sub.includes(an));
 				if (!url && !list && an !== 'style' && !(this.foreign && PAINT.has(an))) continue;
 				const v = attrValue(s, a);
+				map ??= (u) => ctx.nav(u, this.base, 'sub');
 				let r;
 				if (list) r = v.split(';').map((u) => map(u) ?? u).join(';');
 				else if (!url) r = css(v, map);
 				else r = an === 'srcset' || an === 'imagesrcset' ? srcset(v, map) : map(v);
-				if (r !== null && r !== v) put(a, r);
+				if (r !== null && r !== v) this.put(s, a, r);
 			}
 		}
 
@@ -601,17 +732,17 @@ export class HtmlRewriter {
 			this.scriptIsJs = js;
 			if (js) {
 				for (const a of attrs) {
-					if (a.name === 'integrity') set(a, '');
+					if (a.name === 'integrity') this.set(a, '');
 					else if (a.name === 'src' && a.vs >= 0) {
 						// a data: script runs code no worker sees
 						const r = dataScript(attrValue(s, a), ctx.js);
-						if (r !== null) put(a, r);
+						if (r !== null) this.put(s, a, r);
 					}
 				}
 			} else if (scriptType && /^\s*importmap\s*$/i.test(scriptType)) {
 				this.scriptIsMap = true;
 			} else if (scriptType && /^\s*speculationrules\s*$/i.test(scriptType)) {
-				for (const a of attrs) if (a.name === 'type') set(a, 'type="text/dy-speculationrules"');
+				for (const a of attrs) if (a.name === 'type') this.set(a, 'type="text/dy-speculationrules"');
 			}
 		} else if (name === 'meta' && metaEquiv) {
 			for (const a of attrs)
@@ -619,12 +750,12 @@ export class HtmlRewriter {
 					const v = attrValue(s, a);
 					if (metaEquiv === 'refresh') {
 						const r = refresh(v, (u) => ctx.nav(u, this.base, 'refresh'));
-						if (r !== v) put(a, r);
+						if (r !== v) this.put(s, a, r);
 					} else if (
 						metaEquiv === 'content-security-policy' ||
 						metaEquiv === 'content-security-policy-report-only'
 					) {
-						set(a, 'content=""');
+						this.set(a, 'content=""');
 					}
 				}
 		} else if (name === 'link' && linkRel) {
@@ -638,8 +769,8 @@ export class HtmlRewriter {
 				if (proxy && !ctx.full && a.name === 'href' && a.vs >= 0) {
 					const v = attrValue(s, a);
 					const r = ctx.nav(v, this.base, 'prefetch');
-					if (r !== null && r !== v) put(a, r);
-				} else if (integ && a.name === 'integrity') set(a, '');
+					if (r !== null && r !== v) this.put(s, a, r);
+				} else if (integ && a.name === 'integrity') this.set(a, '');
 			}
 		}
 
@@ -655,7 +786,8 @@ export class HtmlRewriter {
 			}
 		}
 
-		if (edits === null) return s.slice(lt, tag.end);
+		const edits = this.edits;
+		if (edits === null) return null;
 		let out = '';
 		let last = lt;
 		edits.sort((x, y) => x[0].start - y[0].start);
@@ -671,27 +803,29 @@ export const SANDBOX_MARK = '\t allow-same-origin';
 
 // in full mode (documents no service worker controls) subresource URLs are
 // rewritten too
-const ATTR_SUB = {
-	img: ['src', 'srcset'],
-	image: ['src', 'srcset', 'href', 'xlink:href'], // <image> in HTML is <img>
-	feimage: ['href', 'xlink:href'],
-	source: ['src', 'srcset'],
-	script: ['src'],
-	video: ['src', 'poster'],
-	audio: ['src'],
-	track: ['src'],
-	input: ['src'],
-	link: ['href', 'imagesrcset'],
-	use: ['href', 'xlink:href'],
-	body: ['background'],
-	table: ['background'],
-	thead: ['background'],
-	tbody: ['background'],
-	tfoot: ['background'],
-	tr: ['background'],
-	th: ['background'],
-	td: ['background'],
-};
+const ATTR_SUB = new Map(
+	Object.entries({
+		img: ['src', 'srcset'],
+		image: ['src', 'srcset', 'href', 'xlink:href'], // <image> in HTML is <img>
+		feimage: ['href', 'xlink:href'],
+		source: ['src', 'srcset'],
+		script: ['src'],
+		video: ['src', 'poster'],
+		audio: ['src'],
+		track: ['src'],
+		input: ['src'],
+		link: ['href', 'imagesrcset'],
+		use: ['href', 'xlink:href'],
+		body: ['background'],
+		table: ['background'],
+		thead: ['background'],
+		tbody: ['background'],
+		tfoot: ['background'],
+		tr: ['background'],
+		th: ['background'],
+		td: ['background'],
+	}),
+);
 
 /**
  * a <script src="data:…"> runs code no worker sees: its URL with the source
@@ -772,8 +906,13 @@ export function importMap(text, map) {
 
 // what bounds or hides a URL: comments, strings, escapes, at-rules and the
 // punctuation (names are only read where a '(' or '@' calls for it), and the
-// '[' of an attribute selector
-const CSS_TOKEN = /\/\*[\s\S]*?(?:\*\/|$)|"(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*"?|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*'?|\\[\s\S]|[@(){};[]/g;
+// '[' of an attribute selector. Between rules and declarations only some of
+// it can matter: CSS_IDLE passes over braces and over every other function
+const CSS_TOKEN = /\/\*|["'\\@(){};[]/g;
+const CSS_IDLE = /\/\*|["'@[]|[lLtT]\(/g;
+// (with escapes about, a function's name can end in anything)
+const CSS_IDLE_ESCAPED = /\/\*|["'\\@([]/g;
+const CSS_STRING = /"(?:[^"\\\n\r\f]|\\(?:\r\n|[\s\S]))*"?|'(?:[^'\\\n\r\f]|\\(?:\r\n|[\s\S]))*'?/y;
 const CSS_NAME = /(?:[-\w\u0080-\uffff]|\\(?:[0-9a-fA-F]{1,6}(?:\r\n|[ \t\n\r\f])?|[^0-9a-fA-F\n\r\f]))*/y;
 // the functions whose arguments are URLs, as the name before a '('
 const CSS_FUNCTION = /(?:^|[^-\w\u0080-\uffff])(url|(?:-webkit-)?image-set)$/i;
@@ -802,22 +941,32 @@ export function css(text, map, select) {
 		out += text.slice(done, start) + r.replace(escape, (c) => (c < ' ' ? `\\${c.charCodeAt(0).toString(16)} ` : `\\${c}`));
 		done = end;
 	};
-	CSS_TOKEN.lastIndex = 0;
-	for (let m; (m = CSS_TOKEN.exec(text)); ) {
-		const t = m[0];
-		const c = t.charCodeAt(0);
-		if (c === 47 /* comment */) continue;
+	const idle = text.indexOf('\\') === -1 ? CSS_IDLE : CSS_IDLE_ESCAPED;
+	for (let i = 0; ; ) {
+		const re = stack.length || namespace || imports ? CSS_TOKEN : idle;
+		re.lastIndex = i;
+		if (!re.test(text)) break;
+		i = re.lastIndex;
+		const p = i - 1; // where the token starts (a comment aside)
+		const c = text.charCodeAt(p);
+		if (c === 42 /* a comment */) {
+			const e = text.indexOf('*/', i);
+			i = e === -1 ? text.length : e + 2;
+			continue;
+		}
 		const wasImport = imports;
 		imports = false;
 		if (c === 34 || c === 39) {
+			CSS_STRING.lastIndex = p;
+			CSS_STRING.test(text);
+			i = CSS_STRING.lastIndex;
 			const top = stack[stack.length - 1];
 			if (!namespace && (wasImport || top === 'url' || top === 'set')) {
-				const closed = t.length > 1 && t.charCodeAt(t.length - 1) === c;
-				edit(m.index + 1, m.index + t.length - (closed ? 1 : 0), c === 34 ? /["\\\n\r\f]/g : /['\\\n\r\f]/g);
+				const closed = i - p > 1 && text.charCodeAt(i - 1) === c;
+				edit(p + 1, i - (closed ? 1 : 0), c === 34 ? /["\\\n\r\f]/g : /['\\\n\r\f]/g);
 			}
 		} else if (c === 40 /* ( */) {
 			// (url and image-set end in l or t, unless the end is an escape)
-			const p = m.index;
 			const last = text.charCodeAt(p - 1) | 32;
 			let name = '';
 			// an escape is at most "\hhhhhh " long
@@ -827,36 +976,40 @@ export function css(text, map, select) {
 				name = CSS_FUNCTION.exec(text.slice(Math.max(0, p - 20), p))?.[1] ?? '';
 			name = name.toLowerCase();
 			if (name === 'url') {
-				CSS_URL.lastIndex = CSS_TOKEN.lastIndex;
+				CSS_URL.lastIndex = i;
 				const u = CSS_URL.exec(text);
 				if (u) {
-					const start = CSS_TOKEN.lastIndex + u[1].length;
+					const start = i + u[1].length;
 					if (!namespace && u[2]) edit(start, start + u[2].length, /["'()\\ \x00-\x1f]/g);
-					CSS_TOKEN.lastIndex = CSS_URL.lastIndex;
+					i = CSS_URL.lastIndex;
 					continue;
 				}
 				stack.push('url');
-			} else stack.push(name === 'image-set' || name === '-webkit-image-set' ? 'set' : '');
+			} else if (name === 'image-set' || name === '-webkit-image-set') stack.push('set');
+			// (outside url() and image-set() another function's strings are no URLs either way)
+			else if (stack.length) stack.push('');
 		} else if (c === 64 /* @ */) {
-			CSS_NAME.lastIndex = CSS_TOKEN.lastIndex;
+			CSS_NAME.lastIndex = i;
 			const name = cssUnescape(CSS_NAME.exec(text)[0]).toLowerCase();
-			CSS_TOKEN.lastIndex = CSS_NAME.lastIndex;
+			i = CSS_NAME.lastIndex;
 			imports = name === 'import';
 			namespace = name === 'namespace';
 		} else if (c === 91 /* [ */) {
-			ATTRIBUTE.lastIndex = m.index;
+			ATTRIBUTE.lastIndex = p;
 			const a = select && ATTRIBUTE.exec(text);
 			if (a) {
-				CSS_TOKEN.lastIndex = ATTRIBUTE.lastIndex;
+				i = ATTRIBUTE.lastIndex;
 				const r = select(a[0]);
 				if (r !== a[0]) {
-					out += text.slice(done, m.index) + r;
-					done = CSS_TOKEN.lastIndex;
+					out += text.slice(done, p) + r;
+					done = i;
 				}
 			}
 		} else if (c === 41 /* ) */) stack.pop();
-		else if (c === 92 /* an escape */) escaped = m.index;
-		else {
+		else if (c === 92 /* an escape */) {
+			escaped = p;
+			i = p + 2;
+		} else {
 			stack.length = 0;
 			namespace = false;
 		}

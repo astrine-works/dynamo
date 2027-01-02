@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
+import { createSealer } from '../server/seal.js';
 
 const code = (
 	await build({
@@ -37,11 +38,11 @@ function fakeIdb(store = new Map()) {
 }
 
 /** a running worker. `upstream(url, init)` answers { status, headers, body } */
-function start({ idb = fakeIdb(), upstream = () => ({}) } = {}) {
+function start({ idb = fakeIdb(), upstream = () => ({}), query = '' } = {}) {
 	const listeners = {};
 	const sent = [];
 	const self = {
-		location: { href: `${ORIGIN}/dynamo/sw.js` },
+		location: { href: `${ORIGIN}/dynamo/sw.js${query}` },
 		navigator: { userAgent: 'Mozilla/5.0 Chrome/150' },
 		clients: { get: async () => undefined, matchAll: async () => [], claim: async () => {} },
 		addEventListener: (type, fn) => (listeners[type] = fn),
@@ -66,8 +67,10 @@ function start({ idb = fakeIdb(), upstream = () => ({}) } = {}) {
 		}
 		close() {}
 	}
+	const sealer = createSealer();
 	new Function('self', 'indexedDB', 'BroadcastChannel', 'fetch', code)(self, idb, Channel, async (url, init) => {
-		if (url.endsWith('/wt')) granted.push(JSON.parse(init.body));
+		if (url.endsWith('/k')) return new Response(sealer.publicKey);
+		if (url.endsWith('/wt')) granted.push(JSON.parse(sealer.session(init.headers['x-dy-s']).open(Buffer.from(init.body))));
 		return new Response(RUNTIME);
 	});
 	delete globalThis.dynamoTransport;
@@ -450,4 +453,13 @@ test('the relay and the worker’s own routes are no way around it for a page', 
 	assert.equal((await data('data:text/html,x')).status, 200);
 	assert.equal((await sw.fetch(`${P}!/log`)).status, 404);
 	assert.equal((await sw.fetch(`${P}!/log`, { mode: 'navigate', destination: 'document' })).status, 200);
+});
+
+test('conduit with fallback: false sends the relay nothing', async () => {
+	// (no page is there to give the worker a conduit port)
+	for (const [conduit, relayed] of [['1', 1], [JSON.stringify({ fallback: false }), 0]]) {
+		const sw = start({ query: `?conduit=${encodeURIComponent(conduit)}` });
+		await sw.fetch(at('https://bank.test/'), { mode: 'navigate', destination: 'iframe', clientId: '' }).catch(() => {});
+		assert.equal(sw.sent.length, relayed, conduit);
+	}
 });

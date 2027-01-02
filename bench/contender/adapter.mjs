@@ -1,7 +1,7 @@
 // dynamo, for powerMouse's bench harness (bench/contenders/dynamo -> here).
-// dynamo's relay runs in Node next to the host page (one origin, as its
-// README sets it up), so like stompV1 and powerMouseV1 it fetches from Node
-// with the harness DNS shim preloaded rather than through holyWisp.
+// dynamo's server runs in Node next to the host page (one origin, as its
+// README sets it up), so like stompV1 and powerMouseV1 it reaches sites from
+// Node with the harness DNS shim preloaded rather than through holyWisp.
 import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -28,17 +28,20 @@ export async function describe() {
 	return {
 		repo: REPO,
 		sha,
-		transport: "dynamo's own HTTP relay (server/index.js) in Node, same origin as the host page",
-		config: ['codec plain, prefix /dynamo/~/, service worker /dynamo/sw.js', 'relay allowPrivate on (fixtures are on 127.0.0.1), harness DNS shim preloaded'],
+		transport: "the default, conduit: Epoxy in the browser over the Wisp endpoint of server/index.js in Node, same origin as the host page",
+		config: ['codec plain, prefix /dynamo/~/, service worker /dynamo/sw.js', 'server allowPrivate on (fixtures are on 127.0.0.1), harness DNS shim preloaded'],
 	};
 }
 
+// everything the default setup downloads: Epoxy is served from node_modules
 export async function assets() {
 	return [
-		['sw.js', 'sw'],
-		['client.js', 'client'],
-		['host.js', 'client'],
-	].map(([name, role]) => ({ file: join(REPO, 'dist', name), url: `/dynamo/${name}`, role }));
+		['sw.js', 'sw', join(REPO, 'dist', 'sw.js')],
+		['client.js', 'client', join(REPO, 'dist', 'client.js')],
+		['host.js', 'client', join(REPO, 'dist', 'host.js')],
+		['conduit-worker.js', 'transport', join(REPO, 'dist', 'conduit-worker.js')],
+		['epoxy.js', 'transport', fileURLToPath(import.meta.resolve('@mercuryworkshop/epoxy-tls/epoxy-bundled'))],
+	].map(([name, role, file]) => ({ file, url: `/dynamo/${name}`, role }));
 }
 
 export async function start(ctx) {
