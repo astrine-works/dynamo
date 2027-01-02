@@ -132,7 +132,7 @@ over WebSocket, GraphQL, video playback), Google's homepage.
 | [Getting started](docs/getting-started.md) | install, a minimal server and page, Express |
 | [Page API](docs/page-api.md) | `new Dynamo()` options, frames, navigation |
 | [Server](docs/server.md) | `dynamo()` options, access control, routes |
-| [Site isolation](docs/isolation.md) | an origin per site: setup and limits |
+| [Site isolation](docs/isolation.md) | an origin per site (experimental): setup and limits |
 | [Transports](docs/transports.md) | conduit and the relay, TLS fingerprints, WebSockets, WebRTC |
 | [Deployment](docs/deployment.md) | HTTPS, reverse proxies, security, capacity |
 | [Troubleshooting](docs/troubleshooting.md) | debugging, common problems, known limitations |

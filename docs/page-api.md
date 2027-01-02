@@ -31,7 +31,7 @@ await dy.ready;
 | `conduit` | Epoxy, own server | `{ client, wisp, module, fallback }`: `'epoxy'` or [`'libcurl'`](transports.md#libcurljs), another Wisp server URL, another URL for the client's module; `fallback: false` [never uses the relay](transports.md#conduit). |
 | `directWebSockets` | `[]` | Hosts whose WebSockets the browser opens itself. See [WebSockets](transports.md#websockets). |
 | `webrtc` | built-in TURN | `{ iceServers }` or `{ direct: true }`. See [WebRTC](transports.md#webrtc). |
-| `isolation` | `false` | Put every site on an origin of its own. See [site isolation](isolation.md). |
+| `isolation` | `false` | Put every site on an origin of its own. Experimental: see [site isolation](isolation.md). |
 | `cookies` | `false` | Let this page read and write the proxied sites' cookies: [`dy.cookies`](#dycookies). |
 | `debug` | `false` | Report every request the service worker refuses. See [Troubleshooting](troubleshooting.md#debugging). |
 

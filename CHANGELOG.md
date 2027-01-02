@@ -25,7 +25,7 @@ now need the same `secret` option: see [upgrading to 0.8](docs/deployment.md#to-
 ### Added
 
 - `secret` server option.
-- [Site isolation](docs/isolation.md), off by default: `isolation` on the server and on
+- [Site isolation](docs/isolation.md), experimental and off by default: `isolation` on the server and on
   `new Dynamo()` serves every site from a subdomain of its own, so that a site cannot read another's
   data. Tabs are isolated; frames inside a tab are not yet.
 - `cookies: true` on `new Dynamo()`: `dy.cookies` lets your page read, write and watch the proxied

@@ -1,5 +1,9 @@
 # Site isolation
 
+> [!WARNING]
+> Experimental. It isolates tabs only, has been tested in Chrome alone, and its speed has not been
+> measured. Its options and behaviour may change.
+
 Without it, every proxied site shares one browser origin: dynamo keeps their cookies and storage
 apart, but a page written to attack the proxy can still reach another site's data. With it, each site
 (registrable domain) is served from a subdomain of its own, `bank.com` from
