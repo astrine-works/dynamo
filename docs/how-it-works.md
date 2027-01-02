@@ -46,7 +46,7 @@ surrounding context. Every edit can be reversed, so a page reading its own sourc
 - hooks DOM APIs that would reveal or lose the proxy: URL-reading properties, markup insertion,
   CSSOM, `postMessage`, workers, WebSockets, WebRTC, history, performance entries;
 - partitions `localStorage`, `IndexedDB`, caches and channels per site, since all sites share your
-  origin;
+  origin (unless [site isolation](isolation.md) is on);
 - makes hooked functions look native to `Function.prototype.toString` and to stack traces.
 
 Cookies are stored by the service worker in IndexedDB and mirrored to pages for `document.cookie`.
@@ -56,7 +56,8 @@ Cookies are stored by the service worker in IndexedDB and mirrored to pages for 
 | Path | Contents |
 |---|---|
 | `src/host/` | the page API (`host.js`) |
-| `src/sw/` | the service worker and relay transport |
+| `src/sw/` | the engine that answers requests, its service worker and the relay transport |
+| `src/hub/` | [site isolation](isolation.md): a SharedWorker running one engine per site, and what connects the sites' origins to it |
 | `src/client/` | the in-page runtime |
 | `src/conduit/` | Epoxy or libcurl.js in a SharedWorker, and the fallback logic |
 | `src/shared/` | URL codec, cookie jar, JavaScript and HTML rewriters |
