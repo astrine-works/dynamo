@@ -67,6 +67,9 @@ export async function loadEpoxy({ module, wisp }) {
 	await epoxy.default();
 	if (!watching) watchStreams();
 	watching = true;
+	// (loaded again for another Wisp URL: no client of the old one is kept)
+	own.clear();
+	stale.clear();
 	const connect = () => {
 		const opts = new epoxy.EpoxyClientOptions();
 		opts.wisp_v2 = true;

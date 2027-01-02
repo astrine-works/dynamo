@@ -15,12 +15,13 @@ const SEARCH = 'https://duckduckgo.com/?q=%s';
 
 export class Dynamo {
 	/**
-	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'conduit' | 'auto' | 'http' | 'mux', directWebSockets?: string[], webrtc?: { iceServers?: { urls: string | string[], username?: string, credential?: string }[], direct?: boolean }, conduit?: { client?: 'epoxy' | 'libcurl', wisp?: string, module?: string, fallback?: boolean }, isolation?: boolean }} [opts]
+	 * @param {{ base?: string, codec?: 'plain' | 'xor', search?: string, debug?: boolean, transport?: 'conduit' | 'auto' | 'http' | 'mux', directWebSockets?: string[], webrtc?: { iceServers?: { urls: string | string[], username?: string, credential?: string }[], direct?: boolean }, conduit?: { client?: 'epoxy' | 'libcurl', wisp?: string, module?: string, fallback?: boolean }, isolation?: boolean, cookies?: boolean }} [opts]
 	 *   `transport`: 'conduit' (the default) does TLS in the browser, through Epoxy or
 	 *   (`conduit: { client: 'libcurl' }`) libcurl.js, and reaches the server over Wisp;
 	 *   it falls back to the relay (`'auto'`) where the server does not serve that client or the browser has no SharedWorker. 'auto' | 'http' | 'mux'
 	 *   pick how the relay itself is spoken to. `isolation`: every site on an origin of its own, a subdomain of this
-	 *   page's host (the server's `isolation` option has to name that host)
+	 *   page's host (the server's `isolation` option has to name that host). `cookies`: let this page read and write
+	 *   the proxy's cookies (`dy.cookies`)
 	 */
 	constructor(opts = {}) {
 		this.base = opts.base ?? '/dynamo/';
@@ -28,6 +29,10 @@ export class Dynamo {
 		this.codec = createCodec({ prefix: this.prefix, origin: location.origin, codec: opts.codec ?? 'plain' });
 		this.searchUrl = opts.search ?? SEARCH;
 		this.isolation = !!opts.isolation;
+		/** the proxied sites' cookies, HttpOnly ones and all; null unless asked for */
+		this.cookies = opts.cookies ? this.cookieApi() : null;
+		/** gives the conduit SharedWorker another Wisp URL; null without conduit */
+		this.wisp = null;
 		const params = new URLSearchParams();
 		if (opts.codec && opts.codec !== 'plain') params.set('codec', opts.codec);
 		if (opts.debug) params.set('debug', '1');
@@ -36,6 +41,7 @@ export class Dynamo {
 		// the TURN servers WebRTC may relay through (relay-only, never anything else)
 		// (direct: the browser makes WebRTC connections itself, with the page's own servers, and so shows its addresses to them)
 		if (opts.webrtc?.iceServers?.length || opts.webrtc?.direct) params.set('rtc', JSON.stringify({ iceServers: opts.webrtc.iceServers ?? [], ...(opts.webrtc.direct ? { direct: true } : {}) }));
+		if (opts.cookies) params.set('cookies', '1');
 		const wanted = opts.transport ?? 'conduit';
 		const config = conduitConfig(location.origin, this.base, opts.conduit);
 		this.ready = (async () => {
@@ -49,7 +55,13 @@ export class Dynamo {
 				// answers the worker when it asks for a port, and starts the client now
 				// (the SharedWorker lives as long as a page that started it)
 				try {
-					conduitPage(window, this.base, config).connect();
+					const page = conduitPage(window, this.base, config);
+					page.connect();
+					// (the config too: what connects from here on is told the new one)
+					this.wisp = (url) => {
+						config.wisp = url;
+						page.connect().postMessage({ type: 'wisp', wisp: url });
+					};
 				} catch (err) {
 					if (opts.conduit?.fallback === false) throw err;
 					console.warn('dynamo: conduit setup failed, using the relay:', err);
@@ -59,6 +71,53 @@ export class Dynamo {
 			const q = params.size ? `?${params}` : '';
 			return Dynamo.register(`${this.base}sw.js${q}`, this.prefix);
 		})();
+	}
+
+	/**
+	 * another Wisp URL for the conduit transport, as when a token in it is
+	 * renewed. Connections made from now on use it
+	 */
+	async setWisp(url) {
+		await this.ready;
+		if (!this.wisp) throw new Error('dynamo: setWisp() needs the conduit transport');
+		this.wisp(url);
+	}
+
+	cookieApi() {
+		const listeners = new Set();
+		this.cookiesChanged = () => {
+			for (const fn of listeners) fn();
+		};
+		navigator.serviceWorker?.addEventListener('message', (e) => e.data?.dy === 'jar-changed' && this.cookiesChanged());
+		navigator.serviceWorker?.startMessages();
+		const ask = async (op, arg) => {
+			const reg = await this.ready;
+			if (this.isolation) return this.askHub({ t: 'jar', op, arg });
+			const { port1, port2 } = new MessageChannel();
+			return new Promise((resolve) => {
+				port1.onmessage = (e) => {
+					port1.close();
+					resolve(e.data);
+				};
+				reg.active.postMessage({ dy: 'jar', op, arg }, [port2]);
+			});
+		};
+		const set = (list) => ask('set', list);
+		return {
+			/** every cookie: { name, value, domain, hostOnly, path, expires, secure, httpOnly, sameSite } */
+			list: () => ask('list'),
+			/** add or replace cookies ({ name, value, domain, ... }; `expires` in the past removes); how many were taken */
+			set,
+			/** remove every cookie, or those of a site ('example.com') */
+			clear: (site) => ask('clear', site).then(() => {}),
+			/** set() what Scramjet's `cookieJar.dump()` gave */
+			importScramjet: (dump) => set(Object.values(typeof dump === 'string' ? JSON.parse(dump) : dump).map((c) => ({ ...c, hostOnly: !!c.hostOnly }))),
+			/** called after cookies change, whoever changed them */
+			onchange(fn) {
+				listeners.add(fn);
+				return () => listeners.delete(fn);
+			},
+		};
 	}
 
 	/**
@@ -98,13 +157,27 @@ export class Dynamo {
 				w.port.postMessage({ type: 'init', config: conduit });
 				return w.port;
 			};
+			this.wisp = (url) => {
+				conduit.wisp = url;
+				conduitSocket().postMessage({ type: 'wisp', wisp: url });
+			};
 		}
 
 		/** what the hub has been asked and not answered */
 		const asked = new Map();
 		let nextAsk = 1;
+		this.askHub = (message) =>
+			new Promise((resolve) => {
+				const n = nextAsk++;
+				asked.set(n, (answer) => {
+					asked.delete(n);
+					resolve(answer);
+				});
+				hub.postMessage({ ...message, n });
+			});
 		hub.onmessage = async ({ data: d }) => {
 			if (d.t === 'answer') asked.get(d.n)?.(d.ok);
+			else if (d.t === 'jar-changed') this.cookiesChanged?.();
 			else if (d.t === 'prepare') {
 				await bridge(d.origin);
 				hub.postMessage({ t: 'answer', n: d.n });
@@ -125,13 +198,7 @@ export class Dynamo {
 			// a frame of this page's own asking to be let in (src/sw/engine.js: gate)
 			if (e.data?.dy !== 'confirm' || e.source?.parent !== window) return;
 			const from = e.source;
-			const n = nextAsk++;
-			const ok = await new Promise((resolve) => {
-				asked.set(n, resolve);
-				hub.postMessage({ t: 'confirm', n, origin: e.origin, token: e.data.token });
-			});
-			asked.delete(n);
-			if (!ok) return;
+			if (!(await this.askHub({ t: 'confirm', origin: e.origin, token: e.data.token }))) return;
 			bridge(e.origin);
 			from.postMessage({ dy: 'go' }, e.origin);
 		});

@@ -32,6 +32,7 @@ await dy.ready;
 | `directWebSockets` | `[]` | Hosts whose WebSockets the browser opens itself. See [WebSockets](transports.md#websockets). |
 | `webrtc` | built-in TURN | `{ iceServers }` or `{ direct: true }`. See [WebRTC](transports.md#webrtc). |
 | `isolation` | `false` | Put every site on an origin of its own. See [site isolation](isolation.md). |
+| `cookies` | `false` | Let this page read and write the proxied sites' cookies: [`dy.cookies`](#dycookies). |
 | `debug` | `false` | Report every request the service worker refuses. See [Troubleshooting](troubleshooting.md#debugging). |
 
 Options are passed to the service worker in its script URL, so changing one installs a new worker,
@@ -64,6 +65,39 @@ Convert between real and proxied URLs. `decode` returns `null` for something tha
 ```js
 dy.encode('https://example.com/a?b#c'); // 'https://your.host/dynamo/~/https:example.com/a?b#c'
 dy.decode(location.href);               // null on the host page itself
+```
+
+### `dy.cookies`
+
+With `cookies: true`, the host page reads and writes every proxied site's cookies, `HttpOnly` ones
+included, to keep them with a user's account, say:
+
+```js
+const dy = new Dynamo({ cookies: true });
+await dy.cookies.set(await loadFromMyServer());
+dy.cookies.onchange(async () => saveToMyServer(await dy.cookies.list()));
+```
+
+| Method | |
+|---|---|
+| `list()` | Every cookie: `{ name, value, domain, hostOnly, path, expires, secure, httpOnly, sameSite }`. `expires` is in ms, or `null` for a session cookie. |
+| `set(list)` | Add or replace cookies; only `domain` is required. One that has expired is removed. Returns how many were taken. |
+| `clear(site?)` | Remove all cookies, or a site's (`'example.com'`). |
+| `importScramjet(dump)` | `set()` what Scramjet's `cookieJar.dump()` returned. |
+| `onchange(fn)` | Call `fn` after cookies change. Returns a function that stops it. |
+
+This hands your page every sign-in your users have made through the proxy: anything that can run
+script on your page can take them. Without [site isolation](isolation.md), a hostile proxied page can
+run script there. With isolation, it cannot, and `list()` has the cookies each site has as a tab, not
+what another site's frames kept.
+
+### `dy.setWisp(url)`
+
+Give the conduit transport another Wisp URL, when a token in it is renewed. Connections made from
+then on use it. It fails where the page is not using conduit.
+
+```js
+setInterval(async () => dy.setWisp(`wss://wisp.example.com/${await newToken()}/`), 10 * 60_000);
 ```
 
 ## Frames

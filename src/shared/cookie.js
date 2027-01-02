@@ -190,7 +190,7 @@ export class CookieJar {
 			// which then keeps the cookie to itself
 			if (isPublicSuffix(domain)) {
 				if (domain !== host) return false;
-			} else if (domain !== host) hostOnly = false;
+			} else hostOnly = false;
 		}
 		if (hostOnly) domain = host;
 		if (path === null) path = defaultPath(u);
@@ -236,6 +236,46 @@ export class CookieJar {
 		if (!old) this.evict(domain);
 		this.changed(domain);
 		return true;
+	}
+
+	/**
+	 * store a cookie given by its parts, as dump() gives them, under the rules a
+	 * Set-Cookie line is held to. One that has expired removes the one there is
+	 * @param {{ name?: string, value?: string, domain: string, hostOnly?: boolean, path?: string, expires?: number | string | null, secure?: boolean, httpOnly?: boolean, sameSite?: string, sameSiteGiven?: boolean }} c
+	 */
+	put(c) {
+		const name = String(c.name ?? '');
+		const value = String(c.value ?? '');
+		const host = String(c.domain ?? '').replace(/^\./, '').toLowerCase();
+		const path = typeof c.path === 'string' && c.path.startsWith('/') ? c.path : '/';
+		// (none of these may become an attribute of its own)
+		if (name.includes('=') || /;/.test(name + value + path + host)) return false;
+		let url;
+		try {
+			url = new URL(`https://${host}/`);
+		} catch {
+			return false;
+		}
+		if (url.hostname !== host) return false;
+		let line = `${name}=${value}; Path=${path}`;
+		if (!c.hostOnly) line += `; Domain=${host}`;
+		const expires = c.expires === null || c.expires === undefined ? NaN : new Date(c.expires).getTime();
+		if (!Number.isNaN(expires)) line += `; Expires=${new Date(expires).toUTCString()}`;
+		if (c.secure) line += '; Secure';
+		if (c.httpOnly) line += '; HttpOnly';
+		const sameSite = String(c.sameSite ?? '').toLowerCase();
+		// (Lax unsaid is not quite Lax said: see LAX_UNSAFE_MS)
+		if (sameSite && (sameSite !== 'lax' || c.sameSiteGiven)) line += `; SameSite=${sameSite}`;
+		return this.set(line, url);
+	}
+
+	/** remove every cookie, or a site's */
+	clear(reg) {
+		for (const [key, c] of this.map) {
+			if (reg && site(c.domain) !== reg) continue;
+			this.map.delete(key);
+			this.changed(c.domain);
+		}
 	}
 
 	/** keep a site within its share: the least recently used go, insecure first */

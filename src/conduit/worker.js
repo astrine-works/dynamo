@@ -9,6 +9,19 @@ import { loadLibcurl } from './libcurl.js';
 let client = null;
 // resolves once the client is loaded; a failed start is tried again by the next init
 let starting = null;
+// what the pages' inits said, and the Wisp URL a host page has said since
+// (Dynamo.setWisp), which holds over any page's older one
+let config = null;
+let wisp = null;
+
+function start(port) {
+	const loading = init(wisp === null ? config : { ...config, wisp });
+	starting = loading;
+	loading.catch((e) => {
+		if (starting === loading) starting = null;
+		port.postMessage({ type: 'error', error: String(e) });
+	});
+}
 
 async function init(config) {
 	client = await (config.client === 'libcurl' ? loadLibcurl : loadEpoxy)(config);
@@ -70,12 +83,17 @@ function getSockets(port) {
 function handleMessage(port, msg) {
 	if (msg.type === 'init') {
 		if (!starting) {
-			starting = init(msg.config);
-			starting.catch((e) => {
-				starting = null;
-				port.postMessage({ type: 'error', error: String(e) });
-			});
+			config = msg.config;
+			start(port);
 		}
+		return;
+	}
+
+	// a new client for the new URL: what is running on the old one finishes there
+	if (msg.type === 'wisp') {
+		if (msg.wisp === wisp) return;
+		wisp = msg.wisp;
+		if (config) start(port);
 		return;
 	}
 

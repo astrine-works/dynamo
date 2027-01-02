@@ -126,3 +126,11 @@ test('a site is capped, least recently used and insecure cookies going first', (
 	for (const name of ['other', 'neighbour', 'secure', 'used', 'last', 'c177']) assert.ok(left.has(name), name);
 	assert.ok(!left.has('c0'));
 });
+
+test('a Domain that names the host itself still takes in its subdomains', () => {
+	const jar = new CookieJar();
+	jar.set('wide=1; Domain=example.com', 'https://example.com/');
+	jar.set('own=1', 'https://example.com/');
+	assert.equal(jar.header('https://api.example.com/'), 'wide=1');
+	assert.equal(jar.set('__Host-a=1; Secure; Path=/; Domain=example.com', 'https://example.com/'), false);
+});

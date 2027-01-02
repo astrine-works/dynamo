@@ -122,7 +122,7 @@ function start({ idb = fakeIdb(), upstream = () => ({}), query = '', isolation =
 		return sent.at(-1).headers;
 	};
 	const cookie = (line, url) => message({ dy: 'cookie', line, url });
-	return { fetch, message, navigate, cookie, sent, idb, published, granted, engine: () => engine };
+	return { fetch, message, navigate, cookie, sent, idb, published, granted, listeners, engine: () => engine };
 }
 
 test('pages are sent their own site’s script cookies, never an HttpOnly one', async () => {
@@ -527,4 +527,32 @@ test('isolation: the host page and this origin need no word', async () => {
 		await sw.fetch(at('https://a.test/x'), { ...tab, referrer });
 		assert.equal(sw.sent.length, 1, referrer);
 	}
+});
+
+// what the worker answers to a {dy:'jar'} from a client at `url`, or null
+const jar = async (sw, url, op, arg) => {
+	let answer = null;
+	let done;
+	sw.listeners.message({ data: { dy: 'jar', op, arg }, source: { id: 'h', url }, ports: [{ postMessage: (r) => (answer = r) }], waitUntil: (p) => (done = p) });
+	await done;
+	return answer;
+};
+
+test('every cookie is read and written by the host page alone, where it asked', async () => {
+	const sw = start({ query: '?cookies=1' });
+	const given = [
+		{ name: 'sid', value: 'x', domain: 'a.test', httpOnly: true },
+		{ name: 'evil', value: 'x; Domain=b.test', domain: 'a.test' },
+		{ name: 'wide', value: 'x', domain: 'com' },
+		{ name: '__Host-no', value: 'x', domain: 'a.test', path: '/p', secure: true },
+	];
+	assert.equal(await jar(sw, `${ORIGIN}/`, 'set', given), 2); // `wide` becomes host-only on "com"
+	assert.deepEqual((await jar(sw, `${ORIGIN}/app`, 'list')).map((c) => [c.name, c.domain, c.hostOnly, c.httpOnly]), [['sid', 'a.test', false, true], ['wide', 'com', true, false]]);
+	// a proxied page, one with no http URL, and another origin's
+	for (const url of [at('https://a.test/'), 'about:blank', 'about:srcdoc', `blob:${ORIGIN}/1`, 'https://other.test/', ''])
+		assert.equal(await jar(sw, url, 'list'), null, url);
+	assert.equal(await jar(start(), `${ORIGIN}/`, 'list'), null, 'not asked for');
+	await jar(sw, `${ORIGIN}/`, 'set', [{ name: 'sid', value: '', domain: 'a.test', expires: 0 }]);
+	await jar(sw, `${ORIGIN}/`, 'clear', 'com');
+	assert.deepEqual(await jar(sw, `${ORIGIN}/`, 'list'), []);
 });

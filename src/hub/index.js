@@ -57,6 +57,7 @@ function ask(message, ms) {
 
 function fromHost(port, d, ports) {
 	if (d.t === 'answer') asked.get(d.n)?.(ports[0] ?? true);
+	else if (d.t === 'jar') jar(d.op, d.arg).then((ok) => port.postMessage({ t: 'answer', n: d.n, ok }));
 	else if (d.t === 'confirm') {
 		const s = originSite(apex, d.origin);
 		port.postMessage({ t: 'answer', n: d.n, ok: !!sites.get(s)?.engine?.confirm(d.token) });
@@ -73,9 +74,43 @@ function stateOf(s) {
 	return st;
 }
 
+// every site there has been an engine for: each has a jar to answer for
+const known = stored('readonly', (s) => s.get('sites')).then((list) => new Set(list));
+async function remember(s) {
+	const all = await known;
+	if (all.has(s)) return;
+	all.add(s);
+	stored('readwrite', (store) => store.put([...all], 'sites'));
+}
+
+/**
+ * the host page's cookies: those each site has as a tab, which for one is what
+ * it has when you go there. What frames of other sites kept is left out
+ */
+async function jar(op, arg) {
+	const engine = (s) => engineOf(s, stateOf(s));
+	if (op === 'set') {
+		const bySite = new Map();
+		for (const c of arg) {
+			const s = site(String(c.domain ?? '').replace(/^\./, '').toLowerCase());
+			if (siteOrigin(apex, s)) bySite.set(s, [...(bySite.get(s) ?? []), c]);
+		}
+		const taken = await Promise.all([...bySite].map(async ([s, list]) => (await engine(s)).cookies('set', list)));
+		return taken.reduce((a, b) => a + b, 0);
+	}
+	const lists = await Promise.all(
+		[...(await known)].map(async (s) => {
+			const list = await (await engine(s)).cookies(op, arg);
+			return op === 'list' ? list.filter((c) => site(c.domain) === s) : [];
+		}),
+	);
+	return op === 'list' ? lists.flat() : true;
+}
+
 /** the engine of a site: the worker's own code, told it is that site's worker */
 function engineOf(s, st) {
 	st.starting ??= settled.then((query) => {
+		remember(s);
 		const origin = siteOrigin(apex, s);
 		const handlers = {};
 		let nextGet = 1;
@@ -100,7 +135,10 @@ function engineOf(s, st) {
 					}),
 			},
 		};
-		const { confirm } = createEngine(worker, {
+		const { confirm, cookies } = createEngine(worker, {
+			changed() {
+				for (const port of hosts) port.postMessage({ t: 'jar-changed' });
+			},
 			ns: `${s} `,
 			server: apex,
 			caches: { open: (name) => caches.open(`${s} ${name}`) },
@@ -137,7 +175,7 @@ function engineOf(s, st) {
 			// what is not a proxied page's is the site's worker's to fetch
 			passthrough: () => PASS,
 		});
-		st.engine = { handlers, confirm };
+		st.engine = { handlers, confirm, cookies };
 		return st.engine;
 	});
 	return st.starting;

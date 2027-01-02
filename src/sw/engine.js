@@ -26,7 +26,7 @@ import { originSite } from '../shared/isolation.js';
 
 /**
  * @param {any} sw  the service worker's global, or the hub's stand-in for one
- * @param {{ ns: string, BroadcastChannel: any, isolation: null | { apex: string, site: string, prepare(site: string): Promise<string | null>, handover(site: string, url: string, ref: string): void, handed(url: string): string | undefined }, server?: string, conduitPort?: () => Promise<MessagePort | null>, caches?: any, passthrough?: (req: any) => any }} env
+ * @param {{ changed?: () => void, ns: string, BroadcastChannel: any, isolation: null | { apex: string, site: string, prepare(site: string): Promise<string | null>, handover(site: string, url: string, ref: string): void, handed(url: string): string | undefined }, server?: string, conduitPort?: () => Promise<MessagePort | null>, caches?: any, passthrough?: (req: any) => any }} env
  *   `ns`: what this one's stored state is kept under; `server`: the origin dynamo's
  *   server is asked on, where it is not the pages'; `isolation`: with site isolation
  */
@@ -156,6 +156,25 @@ export function createEngine(sw, env) {
 		channel.close();
 	};
 	const dirty = new Set();
+	// --- the host page's cookies (`cookies: true`) ----------------------------------
+	// A page of the app's own, by its URL: no proxied one, which is under the
+	// prefix or (about:, blob:) names no http URL at all
+	const hostPage = (c) => !!c.url?.startsWith(`${origin}/`) && !c.url.startsWith(`${origin}${prefix}`);
+	const tellHost =
+		env.changed ??
+		(opts.cookies
+			? async () => {
+					for (const c of await sw.clients.matchAll({ type: 'window', includeUncontrolled: true })) if (hostPage(c)) c.postMessage({ dy: 'jar-changed' });
+				}
+			: null);
+	/** @param {'list' | 'set' | 'clear'} op */
+	async function cookies(op, arg) {
+		await ready;
+		if (op === 'set') return arg.filter((c) => jar.put(c)).length;
+		if (op === 'clear') return jar.clear(arg);
+		const now = Date.now();
+		return jar.dump().filter((c) => c.expires === null || c.expires > now);
+	}
 	jar.onchange = (domain) => {
 		const s = site(domain);
 		versions.set(s, Math.max(Date.now(), versionOf(s) + 1));
@@ -163,6 +182,7 @@ export function createEngine(sw, env) {
 			queueMicrotask(() => {
 				for (const d of dirty) publish(d);
 				dirty.clear();
+				tellHost?.();
 			});
 		dirty.add(s);
 		clearTimeout(saveTimer);
@@ -306,6 +326,11 @@ export function createEngine(sw, env) {
 		const d = e.data;
 		const from = e.source;
 		if (!d || typeof d !== 'object' || !d.dy || !from) return;
+		if (d.dy === 'jar') {
+			// HttpOnly ones and all: only where asked for, and only to the host page
+			if (opts.cookies && e.ports?.[0] && hostPage(from)) e.waitUntil(cookies(d.op, d.arg).then((result) => e.ports[0].postMessage(result)));
+			return;
+		}
 		const known = originOf(from);
 		if (d.dy === 'hello' && from.id) {
 			let url = String(d.url);
@@ -1269,5 +1294,5 @@ export function createEngine(sw, env) {
 		);
 	}
 
-	return { confirm };
+	return { confirm, cookies };
 }

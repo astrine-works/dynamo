@@ -5,17 +5,6 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ## [Unreleased]
 
-### Added
-
-- [Site isolation](docs/isolation.md), off by default: `isolation` on the server and on
-  `new Dynamo()` serves every site from a subdomain of its own, so that a site cannot read another's
-  data. Tabs are isolated; frames inside a tab are not yet.
-
-### Fixed
-
-- A proxied page's `postMessage` to a window of another real origin, such as out of a sandboxed
-  frame, was handed to the browser with the page's own `targetOrigin`.
-
 ## [0.8.0] - 2027-01-01
 
 Rebuild (`npm run build`) and restart the server together. Several servers behind one load balancer
@@ -36,6 +25,12 @@ now need the same `secret` option: see [upgrading to 0.8](docs/deployment.md#to-
 ### Added
 
 - `secret` server option.
+- [Site isolation](docs/isolation.md), off by default: `isolation` on the server and on
+  `new Dynamo()` serves every site from a subdomain of its own, so that a site cannot read another's
+  data. Tabs are isolated; frames inside a tab are not yet.
+- `cookies: true` on `new Dynamo()`: `dy.cookies` lets your page read, write and watch the proxied
+  sites' cookies, and `importScramjet()` brings over what Scramjet saved.
+- `dy.setWisp(url)` renews the Wisp URL, token and all, without a reload.
 
 ### Fixed
 
@@ -45,6 +40,10 @@ now need the same `secret` option: see [upgrading to 0.8](docs/deployment.md#to-
   there with elements between its text is now emptied.
 - A page with an element named like an object property, such as `<constructor>`, failed to load.
 - The JavaScript, HTML and CSS rewriters are faster, with unchanged output.
+- A cookie set with a `Domain` naming the host itself (`Domain=example.com` from `example.com`) was
+  not sent to subdomains.
+- A proxied page's `postMessage` to a window of another real origin, such as out of a sandboxed
+  frame, was handed to the browser with the page's own `targetOrigin`.
 
 ## [0.7.0] - 2026-12-27
 
