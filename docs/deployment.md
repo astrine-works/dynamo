@@ -21,7 +21,8 @@ rewriting and by hooking the DOM, not with the browser's own origin boundary. So
 - Do not keep your application's session in `localStorage` or in script-readable cookies there.
 - Make your authentication cookie `HttpOnly` and `Secure`.
 
-What this does not protect against is listed under
+[Site isolation](isolation.md) puts each proxied site on an origin of its own, given wildcard DNS and
+a wildcard certificate. What this does not protect against is listed under
 [known limitations](troubleshooting.md#known-limitations).
 
 ## Behind a reverse proxy

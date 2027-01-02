@@ -17,6 +17,8 @@ import { installStorage } from './storage.js';
 import { installMisc } from './misc.js';
 import { installBlob } from './blob.js';
 import { conduitPage } from '../conduit/page.js';
+import { originSite, within } from '../shared/isolation.js';
+import { site } from '../shared/cookie.js';
 
 // a runtime that dies while starting leaves its realm half-made (hooks without
 // the helpers the rewritten code calls): say where, then let it propagate
@@ -103,6 +105,10 @@ function start(g) {
 	install(g, cfg, null);
 	if (isWindow) refuseFraming(g, cfg);
 }
+
+// (as it is before the runtime hooks it: a page's own Proxy hands a handler the
+// names the rewriter hides, not the keys asked for)
+const NativeProxy = Proxy;
 
 /**
  * The origin the proxy's files are served from. location.origin is the URL's,
@@ -202,7 +208,15 @@ export function install(win, cfg, parentEnv) {
 	// conduit, likewise: this page hands the worker a port when it asks
 	if (cfg.conduit && isWindow) {
 		try {
-			env.conduit = parentEnv ? parentEnv.conduit : conduitPage(win, `${proxyOrigin}${cfg.b}`, cfg.conduit);
+			// (site isolation: by way of the hub, through the site's worker)
+			const link = cfg.iso && env.swc
+				? () => {
+						const channel = new win.MessageChannel();
+						env.swc.postMessage({ dy: 'sockets' }, [channel.port2]);
+						return channel.port1;
+					}
+				: null;
+			env.conduit = parentEnv ? parentEnv.conduit : conduitPage(win, `${proxyOrigin}${cfg.b}`, cfg.conduit, link);
 		} catch {}
 	}
 	env.peer = peerOf(env);
@@ -426,7 +440,7 @@ export function install(win, cfg, parentEnv) {
 				if (typeof k !== 'symbol') return null;
 				return k === env.pmSym ? env : (env.symFor?.(k) ?? null);
 			};
-			p = new Proxy(Object.create(null), {
+			p = new NativeProxy(Object.create(null), {
 				get(_, k) {
 					const owner = poster(k);
 					if (owner) return owner.postFrom(w);
@@ -448,6 +462,7 @@ export function install(win, cfg, parentEnv) {
 		}
 		return p;
 	};
+	env.crossWindow = crossWindow;
 	env.view = (target, viewer) => {
 		if (target === null || target === undefined || typeof target !== 'object') return target;
 		let te;
@@ -759,6 +774,19 @@ export function install(win, cfg, parentEnv) {
 			env.swc?.postMessage({ dy: 'hello', url: env.href(), origin: env.origin(), top: env.isTop() });
 		} catch {}
 	}
+	// With site isolation, a tab runs the pages of the site its origin is for
+	// and no other. The worker sends it where it belongs before asking for
+	// anything; one it took for a frame is sent there here
+	if (cfg.iso && isWindow && !parentEnv && env.isTop()) {
+		const mine = originSite(cfg.iso, nativeLocation.origin);
+		const at = codec.decode(nativeLocation.href);
+		const url = at === null ? null : new URL(at);
+		if (mine !== null && url && !within(url.hostname, mine) && site(url.hostname) !== mine) {
+			nativeLocation.replace(`${cfg.iso}${codec.path(url)}`);
+			win.stop();
+		}
+	}
+
 	if (isWindow && !parentEnv) {
 		hello();
 		// (history.pushState renames the document)
@@ -787,7 +815,8 @@ function installWindow(env, nParent, nOpener, nFrameElement) {
 		try {
 			if (!o[KEY] && !o.document) return null;
 		} catch {
-			return null;
+			// (with site isolation, another site's window is another origin's)
+			if (!env.cfg.iso) return null;
 		}
 		return env.view(o, env);
 	});

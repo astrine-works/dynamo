@@ -34,6 +34,7 @@ const dy = dynamo({
 | [`allowPrivate`](#private-addresses) | `false` | Allow loopback, private and link-local destinations, and the machine's own addresses. |
 | [`origins`](#websockets-from-other-origins) | `[]` | Other origins whose pages may open WebSockets here, and load proxied URLs. |
 | `maxBody` | 256 MB | Largest request body, in bytes. Bodies are held in memory. |
+| `isolation` | off | Your proxy's own host, `'proxy.example'`: serve every site from a subdomain of it. See [site isolation](isolation.md). |
 | `secret` | random | What the [sealed relay](transports.md#what-the-relay-hides)'s key comes from. Give servers behind one load balancer the same long random string. |
 | `timeout` | `30000` | Upstream connect/response timeout, in ms. |
 | [`impersonate`](transports.md#tls-fingerprints) | `true` | Use curl-impersonate, when installed, so HTTPS requests look like the visitor's browser. |

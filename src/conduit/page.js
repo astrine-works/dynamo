@@ -13,19 +13,20 @@ const VERSION = typeof __CONDUIT_VERSION__ === 'string' ? __CONDUIT_VERSION__ : 
  * @param {Window & typeof globalThis} win  the realm, before anything in it is hooked
  * @param {string} base  the URL directory dynamo is served from, absolute
  * @param {{ wisp: string, module: string }} config
+ * @param {(() => MessagePort) | null} [link]  site isolation: a port for this page's sockets from elsewhere
  */
-export function conduitPage(win, base, config) {
+export function conduitPage(win, base, config, link = null) {
 	const { SharedWorker, MessageChannel, ArrayBuffer } = win;
-	if (!SharedWorker) return null;
-	const container = win.navigator.serviceWorker;
+	if (!SharedWorker && !link) return null;
+	// (the hub has the conduit ports it needs from the host)
+	const container = link ? null : win.navigator.serviceWorker;
 	const sockets = new Map();
 	let port = null;
 	let nextId = 1;
 
 	const connect = () => {
 		if (port) return port;
-		const worker = new SharedWorker(`${base}conduit-worker.js?v=${VERSION}`, { type: 'module', name: `dynamo-conduit-${config.client}-${VERSION}` });
-		port = worker.port;
+		port = link ? link() : new SharedWorker(`${base}conduit-worker.js?v=${VERSION}`, { type: 'module', name: `dynamo-conduit-${config.client}-${VERSION}` }).port;
 		port.onmessage = (e) => {
 			const msg = e.data;
 			if (msg.type === 'error') return console.warn('dynamo: conduit failed to start:', msg.error);
@@ -35,7 +36,7 @@ export function conduitPage(win, base, config) {
 			if (msg.event === 'close') sockets.delete(msg.id);
 			on(msg);
 		};
-		port.postMessage({ type: 'init', config });
+		if (!link) port.postMessage({ type: 'init', config });
 		return port;
 	};
 

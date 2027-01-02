@@ -5,6 +5,17 @@ versions follow [semver](https://semver.org/) (0.x: minor releases may change be
 
 ## [Unreleased]
 
+### Added
+
+- [Site isolation](docs/isolation.md), off by default: `isolation` on the server and on
+  `new Dynamo()` serves every site from a subdomain of its own, so that a site cannot read another's
+  data. Tabs are isolated; frames inside a tab are not yet.
+
+### Fixed
+
+- A proxied page's `postMessage` to a window of another real origin, such as out of a sandboxed
+  frame, was handed to the browser with the page's own `targetOrigin`.
+
 ## [0.8.0] - 2027-01-01
 
 Rebuild (`npm run build`) and restart the server together. Several servers behind one load balancer

@@ -18,6 +18,18 @@ const code = (
 	})
 ).outputFiles[0].text;
 
+// the engine as the hub runs it, speaking for one site
+const isolated = (
+	await build({
+		stdin: { contents: "import { createEngine } from './engine.js';\nglobalThis.dynamoEngine = createEngine(self, { ns: 'a ', BroadcastChannel, isolation: self.isolation });", resolveDir: fileURLToPath(new URL('../src/sw/', import.meta.url)) },
+		bundle: true,
+		write: false,
+		format: 'iife',
+		define: { __CLIENT_VERSION__: '"test"' },
+		logLevel: 'silent',
+	})
+).outputFiles[0].text;
+
 const ORIGIN = 'https://proxy.test';
 const P = `${ORIGIN}/dynamo/~/`;
 const at = (url) => P + url.replace('://', ':');
@@ -38,7 +50,7 @@ function fakeIdb(store = new Map()) {
 }
 
 /** a running worker. `upstream(url, init)` answers { status, headers, body } */
-function start({ idb = fakeIdb(), upstream = () => ({}), query = '' } = {}) {
+function start({ idb = fakeIdb(), upstream = () => ({}), query = '', isolation = null } = {}) {
 	const listeners = {};
 	const sent = [];
 	const self = {
@@ -47,6 +59,7 @@ function start({ idb = fakeIdb(), upstream = () => ({}), query = '' } = {}) {
 		clients: { get: async () => undefined, matchAll: async () => [], claim: async () => {} },
 		addEventListener: (type, fn) => (listeners[type] = fn),
 		skipWaiting() {},
+		isolation,
 	};
 	globalThis.dynamoTransport = {
 		async request(url, init) {
@@ -68,12 +81,13 @@ function start({ idb = fakeIdb(), upstream = () => ({}), query = '' } = {}) {
 		close() {}
 	}
 	const sealer = createSealer();
-	new Function('self', 'indexedDB', 'BroadcastChannel', 'fetch', code)(self, idb, Channel, async (url, init) => {
+	new Function('self', 'indexedDB', 'BroadcastChannel', 'fetch', isolation ? isolated : code)(self, idb, Channel, async (url, init) => {
 		if (url.endsWith('/k')) return new Response(sealer.publicKey);
 		if (url.endsWith('/wt')) granted.push(JSON.parse(sealer.session(init.headers['x-dy-s']).open(Buffer.from(init.body))));
 		return new Response(RUNTIME);
 	});
 	delete globalThis.dynamoTransport;
+	const engine = globalThis.dynamoEngine;
 
 	const fetch = (url, { method = 'GET', mode = 'cors', destination = '', headers = {}, referrer = '', referrerPolicy = '', redirect = 'follow', clientId = 'c1', resultingClientId = '' } = {}) => {
 		let answer;
@@ -108,7 +122,7 @@ function start({ idb = fakeIdb(), upstream = () => ({}), query = '' } = {}) {
 		return sent.at(-1).headers;
 	};
 	const cookie = (line, url) => message({ dy: 'cookie', line, url });
-	return { fetch, message, navigate, cookie, sent, idb, published, granted };
+	return { fetch, message, navigate, cookie, sent, idb, published, granted, engine: () => engine };
 }
 
 test('pages are sent their own site’s script cookies, never an HttpOnly one', async () => {
@@ -461,5 +475,56 @@ test('conduit with fallback: false sends the relay nothing', async () => {
 		const sw = start({ query: `?conduit=${encodeURIComponent(conduit)}` });
 		await sw.fetch(at('https://bank.test/'), { mode: 'navigate', destination: 'iframe', clientId: '' }).catch(() => {});
 		assert.equal(sw.sent.length, relayed, conduit);
+	}
+});
+
+// (a site's origin is a subdomain of the proxy's: here the engine's own stands
+// for 127.0.0.1's site, under https://apex.test)
+const isolation = () => {
+	const prepared = [];
+	return {
+		prepared,
+		apex: 'https://apex.test',
+		site: 'a.test',
+		prepare: async (s) => (prepared.push(s), `https://${s}.origin`),
+		handover() {},
+		handed: () => undefined,
+	};
+};
+const tab = { mode: 'navigate', destination: 'iframe', clientId: '' };
+
+test('isolation: a tab going to another site is sent to its origin before anything is asked', async () => {
+	const iso = isolation();
+	const sw = start({ isolation: iso });
+	const res = await sw.fetch(at('https://www.b.test/login'), { ...tab, method: 'POST', referrer: 'https://apex.test/' });
+	assert.equal(res.status, 307);
+	assert.equal(res.headers.get('location'), 'https://b.test.origin/dynamo/~/https:www.b.test/login');
+	assert.deepEqual(iso.prepared, ['b.test']);
+	assert.equal(sw.sent.length, 0);
+});
+
+test('isolation: a frame sent here from elsewhere is asked for once the host says it is its own', async () => {
+	const sw = start({ isolation: isolation() });
+	const url = at('https://a.test/transfer');
+	for (const referrer of ['https://other.origin/', '']) {
+		const page = await (await sw.fetch(url, { ...tab, referrer })).text();
+		assert.match(page, /dy:'confirm'/, referrer);
+	}
+	assert.equal(sw.sent.length, 0);
+	// (a token nobody was given opens nothing)
+	assert.equal(sw.engine().confirm('guessed'), false);
+	const page = await (await sw.fetch(url, { ...tab, referrer: '' })).text();
+	assert.equal(sw.engine().confirm(/token:"([^"]+)"/.exec(page)[1]), true);
+	await sw.fetch(url, { ...tab, referrer: url });
+	assert.equal(sw.sent.length, 1);
+	// what it was sent with is what counts: nobody's, so not a same-site request
+	assert.equal(sw.sent[0].headers.get('sec-fetch-site'), 'cross-site');
+});
+
+test('isolation: the host page and this origin need no word', async () => {
+	for (const referrer of ['https://apex.test/', at('https://a.test/')]) {
+		const sw = start({ isolation: isolation() });
+		await sw.fetch(at('https://a.test/x'), { ...tab, referrer });
+		assert.equal(sw.sent.length, 1, referrer);
 	}
 });

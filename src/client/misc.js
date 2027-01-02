@@ -2,6 +2,8 @@
 // say about URLs.
 import { CSS_URL_PROPS, KEY, accessor, construct, method, hidden, domException, replace, trustedScript } from './core.js';
 import { postForm } from '../shared/post.js';
+import { originSite, siteOrigin, within } from '../shared/isolation.js';
+import { site } from '../shared/cookie.js';
 
 export function installMisc(env) {
 	const { win, h, codec, rw } = env;
@@ -76,6 +78,15 @@ export function installMisc(env) {
 			return true; // a cross-origin WindowProxy
 		}
 	};
+	const isAway = (w) => {
+		try {
+			void w.location.href;
+			return false;
+		} catch {
+			return true;
+		}
+	};
+	const posted = (d) => env.cfg.iso && d !== null && typeof d === 'object' && typeof d.$dyx === 'string' && 'd' in d;
 	/** postMessage to window `target`, from this realm */
 	env.postTo = (target, message, a2, a3) => {
 		// (message, targetOrigin, transfer) or (message, options): the second
@@ -94,6 +105,14 @@ export function installMisc(env) {
 			if (a3 !== undefined) transfer = a3;
 		}
 		const want = targetOriginOf(to);
+		// site isolation: a window of another real origin. The browser is given
+		// the origin the target site's pages are on, and holds to it; the message
+		// says which of that site's origins sent it
+		if (env.cfg.iso && isAway(target)) {
+			const real = want === '*' || want === 'null' ? want : siteOrigin(env.cfg.iso, site(new URL(want).hostname));
+			if (!real || real === 'null') return;
+			return nPost.call(target, { $dyx: env.origin(), d: message }, { targetOrigin: real, transfer });
+		}
 		let te = null;
 		try {
 			te = target[KEY];
@@ -215,9 +234,25 @@ export function installMisc(env) {
 	if (win.MessageEvent) {
 		const ME = win.MessageEvent.prototype;
 		const nSource = Object.getOwnPropertyDescriptor(ME, 'source').get;
+		const nData = Object.getOwnPropertyDescriptor(ME, 'data').get;
+		if (env.cfg.iso)
+			accessor(h, ME, 'data', function (g) {
+				const d = g.call(this);
+				return posted(d) ? d.d : d;
+			});
 		accessor(h, ME, 'origin', function (g) {
 			const o = g.call(this);
 			const src = nSource.call(this);
+			// from another site's real origin: the browser says which site, the
+			// message which of its origins
+			const from = env.cfg.iso && o !== env.nativeOrigin ? originSite(env.cfg.iso, o) : null;
+			if (from !== null) {
+				const d = nData.call(this);
+				try {
+					if (posted(d) && within(new URL(d.$dyx).hostname, from)) return d.$dyx;
+				} catch {}
+				return `https://${from}`;
+			}
 			if (src && isWin(src)) {
 				try {
 					const se = src[KEY];
@@ -357,9 +392,21 @@ export function installMisc(env) {
 			if (u === last || host === win) return;
 			last = u;
 			try {
-				nPost.call(host, { dynamo: 'url', url: u, title: win.document.title }, '*');
+				nPost.call(host, { dynamo: 'url', url: u, title: win.document.title }, env.cfg.iso ?? '*');
 			} catch {}
 		};
+		// (site isolation: the host can neither read where the frame is nor move it)
+		if (env.cfg.iso && host !== win) {
+			tell();
+			win.addEventListener('message', (e) => {
+				if (e.origin !== env.cfg.iso || e.data?.dynamo !== 'history') return;
+				e.stopImmediatePropagation();
+				const { command } = e.data;
+				if (command === 'back') win.history.back();
+				else if (command === 'forward') win.history.forward();
+				else env.nativeLocation.reload();
+			});
+		}
 		win.addEventListener('popstate', tell);
 		win.addEventListener('hashchange', tell);
 		win.navigation?.addEventListener('navigatesuccess', tell);

@@ -64,7 +64,8 @@ itself. Code that looks very closely can notice:
 
 **Security.**
 
-- **Sites are not isolated from a hostile page.** All proxied sites share one real origin. The runtime
+- **Sites are not isolated from a hostile page**, unless you turn on [site isolation](isolation.md),
+  which isolates tabs (not the frames inside one). Without it, all proxied sites share one real origin. The runtime
   keeps cookies and storage apart, but a page written to attack the proxy itself, not merely a buggy
   one, can reach other sites' data. For one, it can read another site's frame through `window[0]` or
   `frames[0]`, which browsers do not let a script hook. Do not sign in to anything sensitive through a

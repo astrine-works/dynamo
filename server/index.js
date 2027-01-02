@@ -40,6 +40,7 @@ import { createGuard, isOwn, isPrivate } from './guard.js';
 import { acceptWebSocket, serveMux } from './mux.js';
 import { createRewriting } from './rewriting.js';
 import { createSealer } from './seal.js';
+import { labelSite, loadingPage, siteLabel } from '../src/shared/isolation.js';
 import { createUpstream, requestPath, MAX_HEADER_SIZE } from './upstream.js';
 import { createImpersonating } from './impersonate.js';
 import { serveWisp } from './wisp.js';
@@ -183,6 +184,13 @@ export function dynamo(opts = {}) {
 	const timeout = opts.timeout ?? 30000;
 	const maxBody = opts.maxBody ?? MAX_BODY;
 	const origins = new Set(opts.origins);
+	// site isolation: the proxy's own host ('proxy.example', or with its port),
+	// whose subdomains are the sites'
+	const isolation = opts.isolation?.toLowerCase() ?? null;
+	/** is `host` a site's, under `isolation`? */
+	const isSiteHost = (host) => host.endsWith(`.${isolation}`) && labelSite(host.slice(0, -isolation.length - 1)) !== null;
+	/** was this asked of a site's origin? */
+	const onSiteHost = (req) => [req.headers.host ?? '', ...String(req.headers['x-forwarded-host'] ?? '').split(',')].some((h) => isSiteHost(h.trim().toLowerCase()));
 	const sealer = createSealer(opts.secret);
 	const guard = createGuard({ allowPrivate, filter: opts.filter });
 	const { lookup } = guard;
@@ -282,7 +290,7 @@ export function dynamo(opts = {}) {
 		// the service worker must always be checked; the rest is versioned by etag
 		res.setHeader(
 			'cache-control',
-			name === 'sw.js' ? 'no-cache' : versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=60, stale-while-revalidate=3600',
+			name === 'sw.js' || name === 'site-sw.js' ? 'no-cache' : versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=60, stale-while-revalidate=3600',
 		);
 		if (name === 'sw.js') res.setHeader('service-worker-allowed', base);
 		if (req.headers['if-none-match'] === f.etag) {
@@ -806,7 +814,15 @@ export function dynamo(opts = {}) {
 	 */
 	function hotlinked(req) {
 		const from = req.headers['sec-fetch-site'];
-		return from !== undefined && from !== 'same-origin' && from !== 'none' && !ours(req.headers.referer, req);
+		if (from === undefined || from === 'same-origin' || from === 'none') return false;
+		const { referer } = req.headers;
+		if (ours(referer, req)) return false;
+		// (with site isolation the app page and the other sites are ours too)
+		if (isolation !== null && URL.canParse(referer)) {
+			const { host } = new URL(referer);
+			if (host === isolation || isSiteHost(host)) return false;
+		}
+		return true;
 	}
 
 	/** handle a request under base; returns false when it is not ours */
@@ -867,8 +883,28 @@ export function dynamo(opts = {}) {
 			// (<object> and <embed> never reach a service worker: a page that
 			// registers one and reloads would reload for ever)
 			const embedded = req.headers['sec-fetch-dest'] === 'object' || req.headers['sec-fetch-dest'] === 'embed';
+			// with site isolation nothing proxied is ever answered on the proxy's
+			// own origin: a navigation there is sent to its site's
+			if (isolation !== null && !onSiteHost(req)) {
+				let to = null;
+				if (req.headers['sec-fetch-mode'] === 'navigate' && !embedded)
+					for (const c of ['plain', 'xor']) {
+						const real = codecFor(c).decode(u);
+						if (real === null) continue;
+						const label = siteLabel(site(new URL(real).hostname));
+						if (label !== null) to = `//${label}.${isolation}${u}`;
+						break;
+					}
+				if (to === null) res.writeHead(404).end();
+				else res.writeHead(307, { location: to, 'cache-control': 'no-store' }).end();
+				return true;
+			}
 			if (req.headers['sec-fetch-mode'] === 'navigate' && !embedded) {
 				res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+				if (isolation !== null) {
+					res.end(loadingPage(base));
+					return true;
+				}
 				// (a registration already there carries the host page's options in
 				// its URL, `sw.js?conduit=1`: registering a bare one would replace it)
 				const scope = JSON.stringify(prefix);

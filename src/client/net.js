@@ -2,6 +2,7 @@
 // one request kind a service worker never sees), workers, popups, WebRTC.
 import { KEY, accessor, construct, method, domException, replace } from './core.js';
 import { PARTITION } from './storage.js';
+import { site } from '../shared/cookie.js';
 
 /**
  * navigator.serviceWorker without service workers: registering answers with a
@@ -706,6 +707,12 @@ export function installNet(env) {
 				try {
 					env.adopt(w);
 				} catch {}
+				// site isolation: a window bound for another site is soon another
+				// origin's, and has to be the same object then as its messages name
+				if (env.cfg.iso && url) {
+					const u = env.resolve(String(url));
+					if (/^https?:$/.test(u.protocol) && site(u.hostname) !== site(new URL(env.href()).hostname)) return env.crossWindow(w);
+				}
 				return env.view(w, env);
 			}
 			return w;
